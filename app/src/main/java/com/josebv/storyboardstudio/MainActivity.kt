@@ -6674,7 +6674,7 @@ class DrawingView(context: android.content.Context) : View(context) {
         val indices = (frameBitmaps.keys + frameBitmapFiles.keys + frames.keys + notes.keys + importedImages.keys +
             backgroundFrameBitmaps.keys + backgroundFrameBitmapFiles.keys + referenceFrameBitmaps.keys +
             referenceFrameBitmapFiles.keys + referenceImageVisibleByFrame.keys + referenceImageOpacityByFrame.keys +
-            framePaperColors.keys).toSet().sorted()
+            foregroundVisibleByFrame.keys + backgroundVisibleByFrame.keys + framePaperColors.keys).toSet().sorted()
         indices.forEach { index ->
             bakeLegacyFrame(index)
             zip.putNextEntry(ZipEntry("frames/frame_" + index + ".png"))
