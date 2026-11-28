@@ -7,11 +7,11 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.opengl.Matrix
 import android.os.Build
+import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
 import kotlin.math.abs
 import kotlin.math.acos
-import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
@@ -19,26 +19,19 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * Lightweight articulated 3D mannequin rendered into the normal Android view hierarchy.
- *
- * Unlike GLSurfaceView, this is not a separate Surface. Its transparent pixels reveal the
- * drawing canvas below it. Finger gestures manipulate the mannequin; stylus events are
- * deliberately passed through to DrawingView.
+ * Articulated mannequin rendered into the normal Android view hierarchy.
+ * The view stays transparent so the drawing canvas remains visible underneath.
  */
 class Mannequin3DView(context: Context) : View(context) {
     private data class Vec3(val x: Float, val y: Float, val z: Float)
-
+    private data class JointRotation(val x: Float = 0f, val y: Float = 0f, val z: Float = 0f)
     private data class Face(
         val depth: Float,
-        val x1: Float,
-        val y1: Float,
-        val x2: Float,
-        val y2: Float,
-        val x3: Float,
-        val y3: Float,
+        val x1: Float, val y1: Float,
+        val x2: Float, val y2: Float,
+        val x3: Float, val y3: Float,
         val color: Int
     )
-
     private data class JointHandle(
         val key: String,
         var point: Vec3,
@@ -51,21 +44,19 @@ class Mannequin3DView(context: Context) : View(context) {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
         style = Paint.Style.FILL
     }
-
     private val sphere = Mesh.createSphere()
     private val capsule = Mesh.createCapsule()
+    private val bodyMesh = Mesh.createBody()
     private val viewMatrix = FloatArray(16)
     private val modelMatrix = FloatArray(16)
     private val modelViewMatrix = FloatArray(16)
     private val cameraPoint = FloatArray(4)
     private val transformPoint = FloatArray(4)
-
-    private val faces = ArrayList<Face>(9000)
+    private val faces = ArrayList<Face>(22000)
     private var batchVertices = FloatArray(0)
     private var batchColors = IntArray(0)
     private val jointHandles = linkedMapOf<String, JointHandle>()
-    private val jointAngles = HashMap<String, Float>()
-    private val jointDepthAngles = HashMap<String, Float>()
+    private val jointRotations = HashMap<String, JointRotation>()
 
     private var cameraYaw = -18f
     private var cameraPitch = 5f
@@ -75,36 +66,54 @@ class Mannequin3DView(context: Context) : View(context) {
     private var targetZ = 0f
     private var focalLength = 1f
 
+    private var selectedJoint: String? = null
     private var activeJoint: String? = null
+    private var activeControlAxis: Char? = null
     private var lastTouchX = 0f
     private var lastTouchY = 0f
     private var previousPointerDistance = 0f
     private var previousPointerCenterX = 0f
     private var previousPointerCenterY = 0f
     private var multiTouchActive = false
-
     private var lastTapUptime = 0L
+    private var stylusManipulationEnabled = false
+
     private val cameraFovRadians = Math.toRadians(38.0).toFloat()
-    private val modelTint = Color.rgb(192, 199, 205)
-    private val modelLight = Color.rgb(218, 223, 228)
-    private val modelShade = Color.rgb(164, 173, 182)
-    private val jointTint = Color.rgb(141, 151, 161)
-    private val selectedTint = Color.rgb(255, 188, 74)
+    private val modelTint = Color.rgb(190, 199, 207)
+    private val modelLight = Color.rgb(211, 218, 224)
+    private val modelShade = Color.rgb(158, 169, 179)
+    private val jointTint = Color.rgb(169, 179, 188)
+    private val selectedTint = Color.rgb(255, 183, 65)
+    private val axisXColor = Color.rgb(235, 91, 87)
+    private val axisYColor = Color.rgb(96, 206, 131)
+    private val axisZColor = Color.rgb(91, 157, 245)
 
     init {
         setBackgroundColor(Color.TRANSPARENT)
         isClickable = true
         isFocusable = false
         setWillNotDraw(false)
-        jointAngles["head"] = 0f
-        jointAngles["shoulderL"] = 0f
-        jointAngles["elbowL"] = 0f
-        jointAngles["shoulderR"] = 0f
-        jointAngles["elbowR"] = 0f
-        jointAngles["hipL"] = 0f
-        jointAngles["kneeL"] = 0f
-        jointAngles["hipR"] = 0f
-        jointAngles["kneeR"] = 0f
+        listOf("head", "shoulderL", "elbowL", "shoulderR", "elbowR",
+            "hipL", "kneeL", "hipR", "kneeR").forEach {
+            jointRotations[it] = JointRotation()
+        }
+    }
+
+    fun setStylusManipulationEnabled(enabled: Boolean) {
+        stylusManipulationEnabled = enabled
+        if (!enabled) {
+            activeJoint = null
+            activeControlAxis = null
+        }
+    }
+
+    fun isStylusManipulationEnabled(): Boolean = stylusManipulationEnabled
+
+    fun clearJointSelection() {
+        selectedJoint = null
+        activeJoint = null
+        activeControlAxis = null
+        invalidate()
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -114,7 +123,6 @@ class Mannequin3DView(context: Context) : View(context) {
         faces.clear()
         jointHandles.values.forEach { it.visible = false }
         focalLength = (height * 0.5f) / max(0.25f, kotlin.math.tan(cameraFovRadians * 0.5f))
-
         updateCameraMatrix()
         buildHumanModel()
         faces.sortByDescending { it.depth }
@@ -136,6 +144,7 @@ class Mannequin3DView(context: Context) : View(context) {
             }
         }
         drawJointHandles(canvas)
+        drawRotationPanel(canvas)
         drawGestureHint(canvas)
         canvas.restore()
     }
@@ -147,7 +156,6 @@ class Mannequin3DView(context: Context) : View(context) {
         val eyeX = targetX + sin(yaw) * horizontal
         val eyeY = targetY + sin(pitch) * cameraDistance
         val eyeZ = targetZ + cos(yaw) * horizontal
-
         Matrix.setLookAtM(
             viewMatrix, 0,
             eyeX, eyeY, eyeZ,
@@ -156,7 +164,37 @@ class Mannequin3DView(context: Context) : View(context) {
         )
     }
 
-    private fun angle(key: String): Float = jointAngles[key] ?: 0f
+    private fun rotation(key: String): JointRotation = jointRotations[key] ?: JointRotation()
+
+    private fun combined(first: JointRotation, second: JointRotation): JointRotation =
+        JointRotation(first.x + second.x, first.y + second.y, first.z + second.z)
+
+    private fun rotateVector(vector: Vec3, rotation: JointRotation): Vec3 {
+        val rx = Math.toRadians(rotation.x.toDouble()).toFloat()
+        val ry = Math.toRadians(rotation.y.toDouble()).toFloat()
+        val rz = Math.toRadians(rotation.z.toDouble()).toFloat()
+
+        val cy = cos(rx); val sy = sin(rx)
+        val y1 = vector.y * cy - vector.z * sy
+        val z1 = vector.y * sy + vector.z * cy
+
+        val cp = cos(ry); val sp = sin(ry)
+        val x2 = vector.x * cp + z1 * sp
+        val z2 = -vector.x * sp + z1 * cp
+
+        val cz = cos(rz); val sz = sin(rz)
+        val x3 = x2 * cz - y1 * sz
+        val y3 = x2 * sz + y1 * cz
+        return Vec3(x3, y3, z2)
+    }
+
+    private fun add(first: Vec3, second: Vec3): Vec3 =
+        Vec3(first.x + second.x, first.y + second.y, first.z + second.z)
+
+    private fun limbEnd(start: Vec3, length: Float, rotation: JointRotation): Vec3 {
+        val direction = rotateVector(Vec3(0f, -length, 0f), rotation)
+        return add(start, direction)
+    }
 
     private fun rememberJoint(key: String, point: Vec3) {
         val handle = jointHandles.getOrPut(key) { JointHandle(key, point) }
@@ -170,123 +208,111 @@ class Mannequin3DView(context: Context) : View(context) {
     }
 
     private fun buildHumanModel() {
-        val skin = modelTint
-        val light = modelLight
-        val shadow = modelShade
-        val joints = jointTint
+        // One continuous chest, waist and pelvis surface replaces the former stack of ellipsoids.
+        Matrix.setIdentityM(modelMatrix, 0)
+        addMeshFaces(bodyMesh, modelTint)
 
-        // Main body mass: overlapping smooth forms create a continuous human silhouette.
-        drawEllipsoid(Vec3(0f, 0.56f, 0f), 0.315f, 0.285f, 0.175f, light, 0f)
-        drawEllipsoid(Vec3(0f, 0.37f, 0f), 0.285f, 0.255f, 0.155f, skin, 0f)
-        drawEllipsoid(Vec3(0f, 0.145f, 0f), 0.225f, 0.245f, 0.145f, skin, 0f)
-        drawEllipsoid(Vec3(0f, -0.075f, 0f), 0.295f, 0.195f, 0.18f, shadow, 0f)
-        drawEllipsoid(Vec3(0f, -0.055f, 0.025f), 0.275f, 0.17f, 0.175f, skin, 0f)
+        // Shoulder and chest transitions are deliberately restrained to avoid visible seams.
+        drawEllipsoid(Vec3(-0.145f, 0.555f, 0.105f), 0.158f, 0.112f, 0.066f, modelLight)
+        drawEllipsoid(Vec3(0.145f, 0.555f, 0.105f), 0.158f, 0.112f, 0.066f, modelLight)
+        drawSegment(Vec3(0f, 0.705f, 0f), Vec3(0f, 0.895f, 0f), 0.086f, 0.078f, modelShade)
 
-        // Subtle pectoral masses and shoulder caps help the figure read as a mannequin.
-        drawEllipsoid(Vec3(-0.145f, 0.58f, 0.115f), 0.165f, 0.135f, 0.075f, skin, -5f)
-        drawEllipsoid(Vec3(0.145f, 0.58f, 0.115f), 0.165f, 0.135f, 0.075f, skin, 5f)
-
-        // Neck, jaw and head.
-        drawSegment(Vec3(0f, 0.745f, 0f), Vec3(0f, 0.91f, 0f), 0.09f, 0.085f, skin)
-        val headRadians = Math.toRadians(angle("head").toDouble()).toFloat()
-        val headOffsetX = sin(headRadians) * 0.075f
-        val headOffsetY = (cos(headRadians) - 1f) * 0.055f
-        drawEllipsoid(Vec3(headOffsetX, 1.045f + headOffsetY, 0f), 0.15f, 0.195f, 0.137f, light, angle("head"))
-        drawEllipsoid(Vec3(headOffsetX, 0.963f + headOffsetY, 0.012f), 0.125f, 0.105f, 0.126f, skin, angle("head"))
-        drawEllipsoid(Vec3(-0.151f, 1.025f, 0f), 0.027f, 0.057f, 0.037f, shadow, angle("head"))
-        drawEllipsoid(Vec3(0.151f, 1.025f, 0f), 0.027f, 0.057f, 0.037f, shadow, angle("head"))
-
-        val headPivot = Vec3(0f, 0.89f, 0f)
+        // Head: smooth cranium, jaw and simple sculpted facial landmarks.
+        val headRotation = rotation("head")
+        val headPivot = Vec3(0f, 0.88f, 0f)
+        val headCenter = add(headPivot, rotateVector(Vec3(0f, 0.19f, 0f), headRotation))
+        drawEllipsoid(headCenter, 0.151f, 0.196f, 0.137f, modelLight,
+            headRotation.x, headRotation.y, headRotation.z)
+        val jawCenter = add(headCenter, rotateVector(Vec3(0f, -0.108f, 0.014f), headRotation))
+        drawEllipsoid(jawCenter, 0.119f, 0.096f, 0.122f, modelTint,
+            headRotation.x, headRotation.y, headRotation.z)
+        val noseCenter = add(headCenter, rotateVector(Vec3(0f, -0.005f, 0.132f), headRotation))
+        drawEllipsoid(noseCenter, 0.023f, 0.043f, 0.031f, modelShade,
+            headRotation.x, headRotation.y, headRotation.z)
+        val earLeft = add(headCenter, rotateVector(Vec3(-0.151f, -0.005f, 0f), headRotation))
+        val earRight = add(headCenter, rotateVector(Vec3(0.151f, -0.005f, 0f), headRotation))
+        drawEllipsoid(earLeft, 0.027f, 0.052f, 0.034f, modelShade)
+        drawEllipsoid(earRight, 0.027f, 0.052f, 0.034f, modelShade)
         rememberJoint("head", headPivot)
 
-        // Arms: shoulder and elbow angles are articulated independently.
+        // Arms. Each upper arm and forearm follows the full XYZ rotation of its parent joints.
         for (side in listOf(-1f, 1f)) {
             val suffix = if (side < 0f) "L" else "R"
-            val shoulder = Vec3(side * 0.315f, 0.69f, 0f)
-            val shoulderAngle = angle("shoulder$suffix")
-            val elbowAngle = angle("elbow$suffix")
-            val shoulderDepth = depthAngle("shoulder$suffix")
-            val elbowDepth = depthAngle("elbow$suffix")
-            val elbow = limbEnd3D(shoulder, 0.385f, shoulderAngle, shoulderDepth, side)
-            val wrist = limbEnd3D(elbow, 0.335f, shoulderAngle + elbowAngle,
-                shoulderDepth + elbowDepth, side)
-            val palm = limbEnd3D(wrist, 0.105f, shoulderAngle + elbowAngle,
-                shoulderDepth + elbowDepth, side)
+            val shoulder = Vec3(side * 0.315f, 0.665f, 0f)
+            val shoulderRotation = rotation("shoulder" + suffix)
+            val elbowRotation = rotation("elbow" + suffix)
+            val elbow = limbEnd(shoulder, 0.37f, shoulderRotation)
+            val forearmRotation = combined(shoulderRotation, elbowRotation)
+            val wrist = limbEnd(elbow, 0.33f, forearmRotation)
+            val palm = add(wrist, rotateVector(Vec3(0f, -0.105f, 0f), forearmRotation))
 
-            drawEllipsoid(shoulder, 0.135f, 0.145f, 0.13f, light, shoulderAngle)
-            drawSegment(shoulder, elbow, 0.112f, 0.087f, skin)
-            drawEllipsoid(elbow, 0.078f, 0.078f, 0.078f, joints, 0f)
-            drawSegment(elbow, wrist, 0.086f, 0.057f, light)
-            drawEllipsoid(wrist, 0.057f, 0.06f, 0.058f, joints, 0f)
-            drawSegment(wrist, palm, 0.059f, 0.052f, skin)
-            drawEllipsoid(palm, 0.078f, 0.105f, 0.052f, shadow, shoulderAngle + elbowAngle)
+            drawEllipsoid(shoulder, 0.122f, 0.13f, 0.118f, modelLight)
+            drawSegment(shoulder, elbow, 0.105f, 0.083f, modelTint)
+            drawEllipsoid(elbow, 0.073f, 0.073f, 0.073f, jointTint)
+            drawSegment(elbow, wrist, 0.083f, 0.056f, modelLight)
+            drawEllipsoid(wrist, 0.054f, 0.054f, 0.054f, jointTint)
+            drawEllipsoid(palm, 0.071f, 0.105f, 0.046f, modelTint,
+                forearmRotation.x, forearmRotation.y, forearmRotation.z)
 
-            // Four fingers and a thumb give the hand a recognizably human shape.
-            val fingerLengths = floatArrayOf(0.108f, 0.13f, 0.125f, 0.103f)
+            val fingerLengths = floatArrayOf(0.105f, 0.126f, 0.12f, 0.098f)
             for (finger in 0..3) {
-                val spread = (finger - 1.5f) * 0.034f
-                val start = Vec3(palm.x + spread, palm.y - 0.055f, palm.z + 0.008f)
-                val end = Vec3(start.x + spread * 0.08f, start.y - fingerLengths[finger], start.z + 0.004f)
-                drawSegment(start, end, 0.021f, 0.014f, skin)
-                drawEllipsoid(end, 0.015f, 0.022f, 0.016f, light, 0f)
+                val spread = (finger - 1.5f) * 0.031f
+                val localStart = Vec3(spread, -0.06f, 0.008f)
+                val localEnd = Vec3(spread * 1.08f, -0.06f - fingerLengths[finger], 0.014f)
+                drawSegment(add(palm, rotateVector(localStart, forearmRotation)),
+                    add(palm, rotateVector(localEnd, forearmRotation)), 0.017f, 0.012f, modelLight)
             }
-            val thumbStart = Vec3(palm.x + side * 0.055f, palm.y + 0.01f, palm.z + 0.025f)
-            val thumbEnd = Vec3(thumbStart.x + side * 0.075f, thumbStart.y - 0.075f, thumbStart.z + 0.015f)
-            drawSegment(thumbStart, thumbEnd, 0.026f, 0.018f, light)
+            val thumbStart = add(palm, rotateVector(Vec3(side * 0.052f, 0.005f, 0.018f), forearmRotation))
+            val thumbEnd = add(palm, rotateVector(Vec3(side * 0.108f, -0.069f, 0.027f), forearmRotation))
+            drawSegment(thumbStart, thumbEnd, 0.023f, 0.016f, modelLight)
 
-            rememberJoint("shoulder$suffix", shoulder)
-            rememberJoint("elbow$suffix", elbow)
+            rememberJoint("shoulder" + suffix, shoulder)
+            rememberJoint("elbow" + suffix, elbow)
         }
 
-        // Legs: broad thighs, defined knees, tapered calves, ankles and feet.
+        // Legs: full upper/lower leg volumes with knees, ankles and shaped feet.
         for (side in listOf(-1f, 1f)) {
             val suffix = if (side < 0f) "L" else "R"
-            val hip = Vec3(side * 0.145f, -0.105f, 0f)
-            val hipAngle = angle("hip$suffix")
-            val kneeAngle = angle("knee$suffix")
-            val hipDepth = depthAngle("hip$suffix")
-            val kneeDepth = depthAngle("knee$suffix")
-            val knee = limbEnd3D(hip, 0.495f, hipAngle, hipDepth, 1f)
-            val ankle = limbEnd3D(knee, 0.47f, hipAngle + kneeAngle, hipDepth + kneeDepth, 1f)
-            val footCenter = Vec3(ankle.x, ankle.y - 0.052f, ankle.z + 0.085f)
+            val hip = Vec3(side * 0.145f, -0.245f, 0f)
+            val hipRotation = rotation("hip" + suffix)
+            val kneeRotation = rotation("knee" + suffix)
+            val knee = limbEnd(hip, 0.49f, hipRotation)
+            val shinRotation = combined(hipRotation, kneeRotation)
+            val ankle = limbEnd(knee, 0.455f, shinRotation)
+            val footCenter = add(ankle, rotateVector(Vec3(0f, -0.052f, 0.105f), shinRotation))
 
-            drawEllipsoid(hip, 0.15f, 0.14f, 0.14f, joints, 0f)
-            drawSegment(hip, knee, 0.145f, 0.105f, skin)
-            drawEllipsoid(knee, 0.091f, 0.09f, 0.095f, light, 0f)
-            drawEllipsoid(Vec3(knee.x, knee.y, knee.z + 0.055f), 0.067f, 0.074f, 0.05f, shadow, 0f)
-            drawSegment(knee, ankle, 0.105f, 0.063f, light)
-            drawEllipsoid(ankle, 0.065f, 0.065f, 0.067f, joints, 0f)
-            drawEllipsoid(footCenter, 0.09f, 0.075f, 0.19f, shadow, 0f)
-            drawEllipsoid(Vec3(footCenter.x, footCenter.y - 0.012f, footCenter.z + 0.105f),
-                0.087f, 0.052f, 0.105f, skin, 0f)
+            drawEllipsoid(hip, 0.148f, 0.145f, 0.136f, modelShade)
+            drawSegment(hip, knee, 0.139f, 0.101f, modelTint)
+            drawEllipsoid(knee, 0.088f, 0.088f, 0.091f, modelLight)
+            drawEllipsoid(Vec3(knee.x, knee.y, knee.z + 0.047f),
+                0.06f, 0.063f, 0.046f, modelShade)
+            drawSegment(knee, ankle, 0.101f, 0.061f, modelLight)
+            drawEllipsoid(ankle, 0.061f, 0.06f, 0.062f, jointTint)
+            drawEllipsoid(footCenter, 0.087f, 0.07f, 0.17f, modelShade,
+                shinRotation.x, shinRotation.y, shinRotation.z)
+            drawEllipsoid(add(footCenter, Vec3(0f, -0.008f, 0.082f)),
+                0.083f, 0.047f, 0.105f, modelTint,
+                shinRotation.x, shinRotation.y, shinRotation.z)
 
-            rememberJoint("hip$suffix", hip)
-            rememberJoint("knee$suffix", knee)
+            rememberJoint("hip" + suffix, hip)
+            rememberJoint("knee" + suffix, knee)
         }
     }
 
-    private fun depthAngle(key: String): Float = jointDepthAngles[key] ?: 0f
-
-    private fun limbEnd3D(
-        start: Vec3,
-        length: Float,
-        angleZ: Float,
-        angleX: Float,
-        side: Float
-    ): Vec3 {
-        val zRadians = Math.toRadians(angleZ.toDouble()).toFloat()
-        val xRadians = Math.toRadians(angleX.toDouble()).toFloat()
-        val planarLength = cos(xRadians) * length
-        return Vec3(
-            start.x + side * sin(zRadians) * planarLength,
-            start.y - cos(zRadians) * planarLength,
-            start.z - sin(xRadians) * length
-        )
-    }
-
-    private fun drawEllipsoid(center: Vec3, sx: Float, sy: Float, sz: Float, color: Int, rotateZ: Float) {
+    private fun drawEllipsoid(
+        center: Vec3,
+        sx: Float,
+        sy: Float,
+        sz: Float,
+        color: Int,
+        rotateX: Float = 0f,
+        rotateY: Float = 0f,
+        rotateZ: Float = 0f
+    ) {
         Matrix.setIdentityM(modelMatrix, 0)
         Matrix.translateM(modelMatrix, 0, center.x, center.y, center.z)
+        if (abs(rotateX) > 0.01f) Matrix.rotateM(modelMatrix, 0, rotateX, 1f, 0f, 0f)
+        if (abs(rotateY) > 0.01f) Matrix.rotateM(modelMatrix, 0, rotateY, 0f, 1f, 0f)
         if (abs(rotateZ) > 0.01f) Matrix.rotateM(modelMatrix, 0, rotateZ, 0f, 0f, 1f)
         Matrix.scaleM(modelMatrix, 0, sx, sy, sz)
         addMeshFaces(sphere, color)
@@ -300,29 +326,23 @@ class Mannequin3DView(context: Context) : View(context) {
         if (length < 0.0001f) return
 
         Matrix.setIdentityM(modelMatrix, 0)
-        Matrix.translateM(
-            modelMatrix, 0,
+        Matrix.translateM(modelMatrix, 0,
             (start.x + end.x) * 0.5f,
             (start.y + end.y) * 0.5f,
-            (start.z + end.z) * 0.5f
-        )
+            (start.z + end.z) * 0.5f)
         val axisX = dz
         val axisZ = -dx
         val axisLength = sqrt(axisX * axisX + axisZ * axisZ)
         val dot = (dy / length).coerceIn(-1f, 1f)
-        val rotation = Math.toDegrees(acos(dot).toDouble()).toFloat()
+        val angle = Math.toDegrees(acos(dot).toDouble()).toFloat()
         if (axisLength > 0.0001f) {
-            Matrix.rotateM(modelMatrix, 0, rotation, axisX, 0f, axisZ)
+            Matrix.rotateM(modelMatrix, 0, angle, axisX, 0f, axisZ)
         } else if (dy < 0f) {
             Matrix.rotateM(modelMatrix, 0, 180f, 1f, 0f, 0f)
         }
         val maximumRadius = max(radiusStart, radiusEnd)
         Matrix.scaleM(modelMatrix, 0, maximumRadius, length + radiusStart + radiusEnd, maximumRadius)
-        addMeshFaces(
-            capsule, color,
-            radiusStart / maximumRadius,
-            radiusEnd / maximumRadius
-        )
+        addMeshFaces(capsule, color, radiusStart / maximumRadius, radiusEnd / maximumRadius)
     }
 
     private fun addMeshFaces(
@@ -332,18 +352,17 @@ class Mannequin3DView(context: Context) : View(context) {
         endTaper: Float = startTaper
     ) {
         Matrix.multiplyMM(modelViewMatrix, 0, viewMatrix, 0, modelMatrix, 0)
-        val v = mesh.vertices
-        val indices = mesh.indices
-        val transformedX = FloatArray(v.size / 6)
-        val transformedY = FloatArray(v.size / 6)
-        val transformedZ = FloatArray(v.size / 6)
-        for (vertexIndex in transformedX.indices) {
+        val vertexCount = mesh.vertices.size / 6
+        val transformedX = FloatArray(vertexCount)
+        val transformedY = FloatArray(vertexCount)
+        val transformedZ = FloatArray(vertexCount)
+        for (vertexIndex in 0 until vertexCount) {
             val offset = vertexIndex * 6
-            val along = (v[offset + 1] + 0.5f).coerceIn(0f, 1f)
+            val along = (mesh.vertices[offset + 1] + 0.5f).coerceIn(0f, 1f)
             val radialScale = startTaper + (endTaper - startTaper) * along
-            transformPoint[0] = v[offset] * radialScale
-            transformPoint[1] = v[offset + 1]
-            transformPoint[2] = v[offset + 2] * radialScale
+            transformPoint[0] = mesh.vertices[offset] * radialScale
+            transformPoint[1] = mesh.vertices[offset + 1]
+            transformPoint[2] = mesh.vertices[offset + 2] * radialScale
             transformPoint[3] = 1f
             Matrix.multiplyMV(cameraPoint, 0, modelViewMatrix, 0, transformPoint, 0)
             transformedX[vertexIndex] = cameraPoint[0]
@@ -351,22 +370,19 @@ class Mannequin3DView(context: Context) : View(context) {
             transformedZ[vertexIndex] = cameraPoint[2]
         }
 
-        val lightX = -0.34f
-        val lightY = 0.72f
-        val lightZ = 0.61f
+        val lightX = -0.38f
+        val lightY = 0.74f
+        val lightZ = 0.55f
         var index = 0
-        while (index + 2 < indices.size) {
-            val ia = indices[index]
-            val ib = indices[index + 1]
-            val ic = indices[index + 2]
+        while (index + 2 < mesh.indices.size) {
+            val ia = mesh.indices[index]
+            val ib = mesh.indices[index + 1]
+            val ic = mesh.indices[index + 2]
             index += 3
-
             val ax = transformedX[ia]; val ay = transformedY[ia]; val az = transformedZ[ia]
             val bx = transformedX[ib]; val by = transformedY[ib]; val bz = transformedZ[ib]
             val cx = transformedX[ic]; val cy = transformedY[ic]; val cz = transformedZ[ic]
-            val depthA = -az
-            val depthB = -bz
-            val depthC = -cz
+            val depthA = -az; val depthB = -bz; val depthC = -cz
             if (depthA <= 0.08f || depthB <= 0.08f || depthC <= 0.08f) continue
 
             val abx = bx - ax; val aby = by - ay; val abz = bz - az
@@ -377,65 +393,43 @@ class Mannequin3DView(context: Context) : View(context) {
             val normalLength = sqrt(nx * nx + ny * ny + nz * nz)
             if (normalLength < 0.000001f) continue
             nx /= normalLength; ny /= normalLength; nz /= normalLength
-
-            // Double-sided lighting is intentional: it keeps a smooth silhouette from
-            // disappearing when a low-poly triangle's winding faces away from the camera.
             val diffuse = abs(nx * lightX + ny * lightY + nz * lightZ).coerceIn(0f, 1f)
-            val shade = (0.43f + diffuse * 0.57f).coerceIn(0.38f, 1f)
+            val shade = (0.39f + diffuse * 0.61f).coerceIn(0.34f, 1f)
             val faceColor = shadeColor(color, shade)
 
             val screenA = projectCamera(ax, ay, az) ?: continue
             val screenB = projectCamera(bx, by, bz) ?: continue
             val screenC = projectCamera(cx, cy, cz) ?: continue
-
-            faces.add(
-                Face(
-                    (depthA + depthB + depthC) / 3f,
-                    screenA.first, screenA.second,
-                    screenB.first, screenB.second,
-                    screenC.first, screenC.second,
-                    faceColor
-                )
-            )
+            faces.add(Face((depthA + depthB + depthC) / 3f,
+                screenA.first, screenA.second,
+                screenB.first, screenB.second,
+                screenC.first, screenC.second,
+                faceColor))
         }
     }
 
     private fun drawFacesBatched(canvas: Canvas) {
-        val triangleCount = faces.size
-        val vertexCount = triangleCount * 3
+        if (faces.isEmpty()) return
+        val vertexCount = faces.size * 3
         val floatCount = vertexCount * 2
         if (batchVertices.size < floatCount) batchVertices = FloatArray(floatCount)
         if (batchColors.size < vertexCount) batchColors = IntArray(vertexCount)
-
-        var v = 0
-        var colorIndex = 0
+        var vertexOffset = 0
+        var colorOffset = 0
         faces.forEach { face ->
-            batchVertices[v++] = face.x1
-            batchVertices[v++] = face.y1
-            batchVertices[v++] = face.x2
-            batchVertices[v++] = face.y2
-            batchVertices[v++] = face.x3
-            batchVertices[v++] = face.y3
-            batchColors[colorIndex++] = face.color
-            batchColors[colorIndex++] = face.color
-            batchColors[colorIndex++] = face.color
+            batchVertices[vertexOffset++] = face.x1
+            batchVertices[vertexOffset++] = face.y1
+            batchVertices[vertexOffset++] = face.x2
+            batchVertices[vertexOffset++] = face.y2
+            batchVertices[vertexOffset++] = face.x3
+            batchVertices[vertexOffset++] = face.y3
+            batchColors[colorOffset++] = face.color
+            batchColors[colorOffset++] = face.color
+            batchColors[colorOffset++] = face.color
         }
-
         paint.color = Color.WHITE
-        canvas.drawVertices(
-            Canvas.VertexMode.TRIANGLES,
-            vertexCount,
-            batchVertices,
-            0,
-            null,
-            0,
-            batchColors,
-            0,
-            null,
-            0,
-            0,
-            paint
-        )
+        canvas.drawVertices(Canvas.VertexMode.TRIANGLES, vertexCount,
+            batchVertices, 0, null, 0, batchColors, 0, null, 0, 0, paint)
     }
 
     private fun shadeColor(color: Int, shade: Float): Int = Color.rgb(
@@ -457,22 +451,23 @@ class Mannequin3DView(context: Context) : View(context) {
         val depth = -z
         if (depth <= 0.08f) return null
         val screenX = width * 0.5f + x * focalLength / depth
-        val screenY = height * 0.5f - (y - targetY * 0f) * focalLength / depth
+        val screenY = height * 0.5f - y * focalLength / depth
         return Pair(screenX, screenY)
     }
 
     private fun drawJointHandles(canvas: Canvas) {
-        val radius = 5.5f * density
-        val ringRadius = 11f * density
+        val radius = 4.3f * density
+        val ringRadius = 10.5f * density
         jointHandles.values.forEach { handle ->
             if (!handle.visible) return@forEach
-            val selected = handle.key == activeJoint
+            val selected = handle.key == selectedJoint
             paint.style = Paint.Style.FILL
-            paint.color = if (selected) selectedTint else Color.argb(185, 222, 229, 235)
-            canvas.drawCircle(handle.screenX, handle.screenY, if (selected) radius + 1.5f * density else radius, paint)
+            paint.color = if (selected) selectedTint else Color.argb(205, 236, 242, 247)
+            canvas.drawCircle(handle.screenX, handle.screenY,
+                if (selected) radius + 1.8f * density else radius, paint)
             if (selected) {
                 paint.style = Paint.Style.STROKE
-                paint.strokeWidth = 2f * density
+                paint.strokeWidth = 2.2f * density
                 paint.color = selectedTint
                 canvas.drawCircle(handle.screenX, handle.screenY, ringRadius, paint)
             }
@@ -480,22 +475,127 @@ class Mannequin3DView(context: Context) : View(context) {
         paint.style = Paint.Style.FILL
     }
 
+    private fun jointLabel(key: String): String = when (key) {
+        "head" -> "Cabeza"
+        "shoulderL" -> "Hombro izquierdo"
+        "elbowL" -> "Codo izquierdo"
+        "shoulderR" -> "Hombro derecho"
+        "elbowR" -> "Codo derecho"
+        "hipL" -> "Cadera izquierda"
+        "kneeL" -> "Rodilla izquierda"
+        "hipR" -> "Cadera derecha"
+        "kneeR" -> "Rodilla derecha"
+        else -> key
+    }
+
+    private fun rotationPanelBounds(): FloatArray {
+        val panelWidth = 224f * density
+        val panelHeight = 139f * density
+        val left = max(8f * density, width - panelWidth - 16f * density)
+        val top = 68f * density
+        return floatArrayOf(left, top, left + panelWidth, top + panelHeight)
+    }
+
+    private fun drawRotationPanel(canvas: Canvas) {
+        val joint = selectedJoint ?: return
+        val bounds = rotationPanelBounds()
+        val left = bounds[0]; val top = bounds[1]
+        val right = bounds[2]; val bottom = bounds[3]
+        paint.style = Paint.Style.FILL
+        paint.color = Color.argb(224, 29, 34, 41)
+        canvas.drawRoundRect(left, top, right, bottom, 12f * density, 12f * density, paint)
+        paint.color = Color.argb(255, 67, 76, 87)
+        canvas.drawRoundRect(left, top, right, top + 29f * density, 10f * density, 10f * density, paint)
+
+        paint.color = Color.WHITE
+        paint.textSize = 11.5f * density
+        paint.typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
+        canvas.drawText(jointLabel(joint), left + 12f * density, top + 19f * density, paint)
+        paint.color = Color.rgb(181, 192, 203)
+        paint.textSize = 8.2f * density
+        canvas.drawText("ROTACIÓN XYZ", left + 12f * density, top + 41f * density, paint)
+
+        val rotations = rotation(joint)
+        val values = floatArrayOf(rotations.x, rotations.y, rotations.z)
+        val colors = intArrayOf(axisXColor, axisYColor, axisZColor)
+        val labels = charArrayOf('X', 'Y', 'Z')
+        val trackStart = left + 43f * density
+        val trackEnd = left + 169f * density
+        for (index in 0..2) {
+            val centerY = top + (62f + index * 24f) * density
+            paint.color = colors[index]
+            paint.textSize = 10.5f * density
+            paint.typeface = android.graphics.Typeface.create("sans-serif-bold", android.graphics.Typeface.NORMAL)
+            canvas.drawText(labels[index].toString(), left + 13f * density, centerY + 3.5f * density, paint)
+
+            paint.color = Color.rgb(92, 101, 111)
+            paint.strokeWidth = 3f * density
+            canvas.drawLine(trackStart, centerY, trackEnd, centerY, paint)
+            paint.color = Color.rgb(139, 150, 162)
+            paint.strokeWidth = 1f * density
+            canvas.drawLine((trackStart + trackEnd) * 0.5f, centerY - 6f * density,
+                (trackStart + trackEnd) * 0.5f, centerY + 6f * density, paint)
+
+            val normalized = ((values[index] + 180f) / 360f).coerceIn(0f, 1f)
+            val knobX = trackStart + normalized * (trackEnd - trackStart)
+            paint.color = colors[index]
+            paint.style = Paint.Style.FILL
+            canvas.drawCircle(knobX, centerY, 6f * density, paint)
+            paint.color = Color.WHITE
+            paint.textSize = 9f * density
+            paint.typeface = android.graphics.Typeface.create("sans-serif", android.graphics.Typeface.NORMAL)
+            val valueText = values[index].toInt().toString() + "°"
+            canvas.drawText(valueText, left + 178f * density, centerY + 3.2f * density, paint)
+        }
+    }
+
+    private fun updateRotationFromControl(axis: Char, x: Float) {
+        val joint = selectedJoint ?: return
+        val bounds = rotationPanelBounds()
+        val trackStart = bounds[0] + 43f * density
+        val trackEnd = bounds[0] + 169f * density
+        val normalized = ((x - trackStart) / (trackEnd - trackStart)).coerceIn(0f, 1f)
+        val value = normalized * 360f - 180f
+        val old = rotation(joint)
+        jointRotations[joint] = when (axis) {
+            'X' -> old.copy(x = value)
+            'Y' -> old.copy(y = value)
+            else -> old.copy(z = value)
+        }
+        invalidate()
+    }
+
+    private fun hitRotationAxis(x: Float, y: Float): Char? {
+        if (selectedJoint == null) return null
+        val bounds = rotationPanelBounds()
+        if (x < bounds[0] || x > bounds[2] || y < bounds[1] + 48f * density ||
+            y > bounds[1] + 128f * density) return null
+        val row = ((y - (bounds[1] + 50f * density)) / (24f * density)).toInt()
+        return when (row) {
+            0 -> 'X'
+            1 -> 'Y'
+            2 -> 'Z'
+            else -> null
+        }
+    }
+
     private fun drawGestureHint(canvas: Canvas) {
-        if (activeJoint != null) return
-        val text = "Arrastra una articulación para posar · arrastra fuera para girar · pellizca para acercar"
-        paint.color = Color.argb(155, 35, 42, 50)
-        paint.textSize = 10f * density
+        val text = if (selectedJoint == null) {
+            "Toca una articulación para seleccionarla · arrastra fuera del modelo para girar"
+        } else {
+            "Arrastra el hueso para posar o ajusta sus ejes XYZ"
+        }
+        paint.color = Color.argb(155, 24, 29, 35)
+        paint.textSize = 9.5f * density
         paint.typeface = android.graphics.Typeface.create("sans-serif", android.graphics.Typeface.NORMAL)
         val textWidth = paint.measureText(text)
         val left = max(8f * density, width * 0.5f - textWidth * 0.5f)
-        val top = height - 18f * density
-        paint.color = Color.argb(120, 20, 24, 30)
-        canvas.drawRoundRect(
-            left - 8f * density, top - 13f * density,
+        val top = height - 17f * density
+        paint.color = Color.argb(112, 20, 24, 30)
+        canvas.drawRoundRect(left - 8f * density, top - 12f * density,
             min(width - 6f * density, left + textWidth + 8f * density), top + 5f * density,
-            7f * density, 7f * density, paint
-        )
-        paint.color = Color.argb(220, 242, 245, 248)
+            7f * density, 7f * density, paint)
+        paint.color = Color.argb(225, 244, 247, 250)
         canvas.drawText(text, left, top, paint)
     }
 
@@ -516,26 +616,42 @@ class Mannequin3DView(context: Context) : View(context) {
         return best
     }
 
-    override fun onTouchEvent(event: MotionEvent): Boolean {
-        val actionIndex = event.actionIndex.coerceIn(0, max(0, event.pointerCount - 1))
-        val toolType = if (event.pointerCount > 0) event.getToolType(actionIndex) else MotionEvent.TOOL_TYPE_UNKNOWN
-
-        // The S Pen must continue directly to the drawing view below this transparent view.
-        if (toolType == MotionEvent.TOOL_TYPE_STYLUS || toolType == MotionEvent.TOOL_TYPE_ERASER) {
-            return false
+    private fun isStylusEvent(event: MotionEvent): Boolean {
+        if (event.isFromSource(InputDevice.SOURCE_STYLUS)) return true
+        for (index in 0 until event.pointerCount) {
+            val type = event.getToolType(index)
+            if (type == MotionEvent.TOOL_TYPE_STYLUS || type == MotionEvent.TOOL_TYPE_ERASER) return true
         }
+        return false
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        val stylusEvent = isStylusEvent(event)
+        if (stylusEvent && !stylusManipulationEnabled) return false
 
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 multiTouchActive = false
-                activeJoint = hitJoint(event.x, event.y)
-                lastTouchX = event.x
-                lastTouchY = event.y
-                if (activeJoint == null) {
+                activeControlAxis = null
+                val controlAxis = hitRotationAxis(event.x, event.y)
+                if (controlAxis != null) {
+                    activeControlAxis = controlAxis
+                    updateRotationFromControl(controlAxis, event.x)
+                    return true
+                }
+
+                val joint = hitJoint(event.x, event.y)
+                activeJoint = joint
+                if (joint != null) {
+                    selectedJoint = joint
+                } else {
+                    selectedJoint = null
                     val now = event.eventTime
                     if (now - lastTapUptime < 280L) resetCamera()
                     lastTapUptime = now
                 }
+                lastTouchX = event.x
+                lastTouchY = event.y
                 invalidate()
                 return true
             }
@@ -543,6 +659,7 @@ class Mannequin3DView(context: Context) : View(context) {
             MotionEvent.ACTION_POINTER_DOWN -> {
                 multiTouchActive = true
                 activeJoint = null
+                activeControlAxis = null
                 if (event.pointerCount >= 2) {
                     previousPointerDistance = pointerDistance(event)
                     previousPointerCenterX = (event.getX(0) + event.getX(1)) * 0.5f
@@ -553,10 +670,12 @@ class Mannequin3DView(context: Context) : View(context) {
             }
 
             MotionEvent.ACTION_MOVE -> {
-                if (event.pointerCount >= 2) {
+                if (activeControlAxis != null) {
+                    updateRotationFromControl(activeControlAxis!!, event.x)
+                } else if (event.pointerCount >= 2) {
                     val currentDistance = pointerDistance(event)
                     if (previousPointerDistance > 1f && currentDistance > 1f) {
-                        cameraDistance = (cameraDistance * previousPointerDistance / currentDistance).coerceIn(2.1f, 7.0f)
+                        cameraDistance = (cameraDistance * previousPointerDistance / currentDistance).coerceIn(2.0f, 7.2f)
                     }
                     val centerX = (event.getX(0) + event.getX(1)) * 0.5f
                     val centerY = (event.getY(0) + event.getY(1)) * 0.5f
@@ -574,11 +693,11 @@ class Mannequin3DView(context: Context) : View(context) {
                     val deltaY = event.y - lastTouchY
                     val joint = activeJoint
                     if (joint != null) {
-                        val planarChange = deltaX * 0.72f
-                        val depthChange = -deltaY * 0.72f
-                        jointAngles[joint] = (angle(joint) + planarChange).coerceIn(-125f, 125f)
-                        jointDepthAngles[joint] =
-                            (depthAngle(joint) + depthChange).coerceIn(-100f, 100f)
+                        val old = rotation(joint)
+                        jointRotations[joint] = old.copy(
+                            x = (old.x - deltaY * 0.62f).coerceIn(-180f, 180f),
+                            z = (old.z + deltaX * 0.62f).coerceIn(-180f, 180f)
+                        )
                     } else {
                         cameraYaw = (cameraYaw + deltaX * 0.58f) % 360f
                         cameraPitch = (cameraPitch + deltaY * 0.48f).coerceIn(-65f, 65f)
@@ -593,6 +712,7 @@ class Mannequin3DView(context: Context) : View(context) {
             MotionEvent.ACTION_POINTER_UP -> {
                 multiTouchActive = false
                 activeJoint = null
+                activeControlAxis = null
                 val remainingIndex = if (event.actionIndex == 0) 1 else 0
                 if (remainingIndex < event.pointerCount) {
                     lastTouchX = event.getX(remainingIndex)
@@ -604,6 +724,7 @@ class Mannequin3DView(context: Context) : View(context) {
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 activeJoint = null
+                activeControlAxis = null
                 multiTouchActive = false
                 invalidate()
                 return true
@@ -629,14 +750,11 @@ class Mannequin3DView(context: Context) : View(context) {
         invalidate()
     }
 
-    private data class Mesh(
-        val vertices: FloatArray,
-        val indices: IntArray
-    ) {
+    private data class Mesh(val vertices: FloatArray, val indices: IntArray) {
         companion object {
             fun createSphere(): Mesh {
-                val rows = 8
-                val columns = 12
+                val rows = 18
+                val columns = 28
                 val vertices = ArrayList<Float>((rows + 1) * (columns + 1) * 6)
                 val indices = ArrayList<Int>(rows * columns * 6)
                 for (row in 0..rows) {
@@ -645,8 +763,7 @@ class Mannequin3DView(context: Context) : View(context) {
                     val ring = cos(latitude)
                     val y = sin(latitude)
                     for (column in 0..columns) {
-                        val u = column.toFloat() / columns
-                        val longitude = u * (Math.PI * 2.0).toFloat()
+                        val longitude = column.toFloat() / columns * (Math.PI * 2.0).toFloat()
                         val x = ring * cos(longitude)
                         val z = ring * sin(longitude)
                         vertices.add(x); vertices.add(y); vertices.add(z)
@@ -665,28 +782,83 @@ class Mannequin3DView(context: Context) : View(context) {
             }
 
             fun createCapsule(): Mesh {
-                val profiles = floatArrayOf(0.04f, 0.52f, 0.82f, 1.0f, 0.94f, 0.74f, 0.42f, 0.04f)
-                val rows = profiles.size
-                val columns = 10
-                val vertices = ArrayList<Float>(rows * (columns + 1) * 6)
-                val indices = ArrayList<Int>((rows - 1) * columns * 6)
-                for (row in 0 until rows) {
-                    val y = -0.5f + row.toFloat() / (rows - 1) * 1f
-                    val radius = profiles[row]
+                val rows = 18
+                val columns = 24
+                val vertices = ArrayList<Float>((rows + 1) * (columns + 1) * 6)
+                val indices = ArrayList<Int>(rows * columns * 6)
+                for (row in 0..rows) {
+                    val t = row.toFloat() / rows
+                    val y = t - 0.5f
+                    val capRadius = when {
+                        t < 0.22f -> sqrt(max(0f, 1f - ((0.22f - t) / 0.22f) * ((0.22f - t) / 0.22f)))
+                        t > 0.78f -> sqrt(max(0f, 1f - ((t - 0.78f) / 0.22f) * ((t - 0.78f) / 0.22f)))
+                        else -> 1f
+                    }
                     for (column in 0..columns) {
                         val angle = column.toFloat() / columns * (Math.PI * 2.0).toFloat()
-                        val x = cos(angle) * radius
-                        val z = sin(angle) * radius
+                        val x = cos(angle) * capRadius
+                        val z = sin(angle) * capRadius
                         vertices.add(x); vertices.add(y); vertices.add(z)
                         vertices.add(x); vertices.add(0f); vertices.add(z)
                     }
                 }
-                for (row in 0 until rows - 1) {
+                for (row in 0 until rows) {
                     for (column in 0 until columns) {
                         val first = row * (columns + 1) + column
                         val second = first + columns + 1
                         indices.add(first); indices.add(first + 1); indices.add(second)
                         indices.add(first + 1); indices.add(second + 1); indices.add(second)
+                    }
+                }
+                return Mesh(vertices.toFloatArray(), indices.toIntArray())
+            }
+
+            fun createBody(): Mesh {
+                val profiles = arrayOf(
+                    floatArrayOf(-0.35f, 0.18f, 0.125f),
+                    floatArrayOf(-0.31f, 0.225f, 0.15f),
+                    floatArrayOf(-0.24f, 0.265f, 0.165f),
+                    floatArrayOf(-0.15f, 0.285f, 0.17f),
+                    floatArrayOf(-0.05f, 0.278f, 0.165f),
+                    floatArrayOf(0.06f, 0.25f, 0.15f),
+                    floatArrayOf(0.18f, 0.238f, 0.148f),
+                    floatArrayOf(0.30f, 0.252f, 0.155f),
+                    floatArrayOf(0.42f, 0.286f, 0.17f),
+                    floatArrayOf(0.53f, 0.321f, 0.175f),
+                    floatArrayOf(0.62f, 0.34f, 0.162f),
+                    floatArrayOf(0.69f, 0.302f, 0.138f),
+                    floatArrayOf(0.745f, 0.18f, 0.11f),
+                    floatArrayOf(0.775f, 0.105f, 0.092f)
+                )
+                val ringCount = 28
+                val columns = 36
+                val vertices = ArrayList<Float>(ringCount * (columns + 1) * 6)
+                val indices = ArrayList<Int>((ringCount - 1) * columns * 6)
+                for (row in 0 until ringCount) {
+                    val normalized = row.toFloat() / (ringCount - 1)
+                    val profilePosition = normalized * (profiles.size - 1)
+                    val profileIndex = profilePosition.toInt().coerceAtMost(profiles.size - 2)
+                    val blend = profilePosition - profileIndex
+                    val y = profiles[profileIndex][0] +
+                        (profiles[profileIndex + 1][0] - profiles[profileIndex][0]) * blend
+                    val rx = profiles[profileIndex][1] +
+                        (profiles[profileIndex + 1][1] - profiles[profileIndex][1]) * blend
+                    val rz = profiles[profileIndex][2] +
+                        (profiles[profileIndex + 1][2] - profiles[profileIndex][2]) * blend
+                    for (column in 0..columns) {
+                        val angle = column.toFloat() / columns * (Math.PI * 2.0).toFloat()
+                        val x = cos(angle) * rx
+                        val z = sin(angle) * rz
+                        vertices.add(x); vertices.add(y); vertices.add(z)
+                        vertices.add(cos(angle)); vertices.add(0f); vertices.add(sin(angle))
+                    }
+                }
+                for (row in 0 until ringCount - 1) {
+                    for (column in 0 until columns) {
+                        val first = row * (columns + 1) + column
+                        val second = first + columns + 1
+                        indices.add(first); indices.add(second); indices.add(first + 1)
+                        indices.add(second); indices.add(second + 1); indices.add(first + 1)
                     }
                 }
                 return Mesh(vertices.toFloatArray(), indices.toIntArray())
