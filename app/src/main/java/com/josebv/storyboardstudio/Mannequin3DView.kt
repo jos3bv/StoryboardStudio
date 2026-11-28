@@ -978,8 +978,8 @@ class Mannequin3DView(context: Context) : View(context) {
     private data class Mesh(val vertices: FloatArray, val indices: IntArray) {
         companion object {
             fun createSphere(): Mesh {
-                val rows = 18
-                val columns = 28
+                val rows = 10
+                val columns = 14
                 val vertices = ArrayList<Float>((rows + 1) * (columns + 1) * 6)
                 val indices = ArrayList<Int>(rows * columns * 6)
                 for (row in 0..rows) {
@@ -1007,8 +1007,8 @@ class Mannequin3DView(context: Context) : View(context) {
             }
 
             fun createCapsule(): Mesh {
-                val rows = 18
-                val columns = 24
+                val rows = 10
+                val columns = 14
                 val vertices = ArrayList<Float>((rows + 1) * (columns + 1) * 6)
                 val indices = ArrayList<Int>(rows * columns * 6)
                 for (row in 0..rows) {
@@ -1039,24 +1039,29 @@ class Mannequin3DView(context: Context) : View(context) {
             }
 
             fun createBody(): Mesh {
+                // Cross-sections measured from the supplied X Bot Beta_Surface FBX mesh.
+                // Each row is [height, half-width, half-depth, depth-centre] in metres.
                 val profiles = arrayOf(
-                    floatArrayOf(-0.35f, 0.18f, 0.125f),
-                    floatArrayOf(-0.31f, 0.225f, 0.15f),
-                    floatArrayOf(-0.24f, 0.265f, 0.165f),
-                    floatArrayOf(-0.15f, 0.285f, 0.17f),
-                    floatArrayOf(-0.05f, 0.278f, 0.165f),
-                    floatArrayOf(0.06f, 0.25f, 0.15f),
-                    floatArrayOf(0.18f, 0.238f, 0.148f),
-                    floatArrayOf(0.30f, 0.252f, 0.155f),
-                    floatArrayOf(0.42f, 0.286f, 0.17f),
-                    floatArrayOf(0.53f, 0.321f, 0.175f),
-                    floatArrayOf(0.62f, 0.34f, 0.162f),
-                    floatArrayOf(0.69f, 0.302f, 0.138f),
-                    floatArrayOf(0.745f, 0.18f, 0.11f),
-                    floatArrayOf(0.775f, 0.105f, 0.092f)
+                    floatArrayOf(0.700f, 0.145f, 0.075f, 0.015f),
+                    floatArrayOf(0.725f, 0.178f, 0.078f, 0.015f),
+                    floatArrayOf(0.775f, 0.189f, 0.094f, 0.008f),
+                    floatArrayOf(0.825f, 0.202f, 0.104f, 0.005f),
+                    floatArrayOf(0.875f, 0.206f, 0.105f, 0.005f),
+                    floatArrayOf(0.925f, 0.204f, 0.127f, -0.010f),
+                    floatArrayOf(0.975f, 0.199f, 0.137f, -0.012f),
+                    floatArrayOf(1.025f, 0.170f, 0.131f, -0.014f),
+                    floatArrayOf(1.075f, 0.159f, 0.100f, -0.034f),
+                    floatArrayOf(1.140f, 0.130f, 0.102f, -0.008f),
+                    floatArrayOf(1.205f, 0.080f, 0.120f, 0.011f),
+                    floatArrayOf(1.245f, 0.104f, 0.129f, 0.014f),
+                    floatArrayOf(1.295f, 0.139f, 0.129f, 0.014f),
+                    floatArrayOf(1.345f, 0.190f, 0.130f, -0.004f),
+                    floatArrayOf(1.395f, 0.205f, 0.119f, -0.021f),
+                    floatArrayOf(1.445f, 0.180f, 0.096f, -0.040f),
+                    floatArrayOf(1.475f, 0.130f, 0.080f, -0.020f)
                 )
-                val ringCount = 28
-                val columns = 36
+                val ringCount = 30
+                val columns = 24
                 val vertices = ArrayList<Float>(ringCount * (columns + 1) * 6)
                 val indices = ArrayList<Int>((ringCount - 1) * columns * 6)
                 for (row in 0 until ringCount) {
@@ -1070,10 +1075,12 @@ class Mannequin3DView(context: Context) : View(context) {
                         (profiles[profileIndex + 1][1] - profiles[profileIndex][1]) * blend
                     val rz = profiles[profileIndex][2] +
                         (profiles[profileIndex + 1][2] - profiles[profileIndex][2]) * blend
+                    val centerZ = profiles[profileIndex][3] +
+                        (profiles[profileIndex + 1][3] - profiles[profileIndex][3]) * blend
                     for (column in 0..columns) {
                         val angle = column.toFloat() / columns * (Math.PI * 2.0).toFloat()
                         val x = cos(angle) * rx
-                        val z = sin(angle) * rz
+                        val z = centerZ + sin(angle) * rz
                         vertices.add(x); vertices.add(y); vertices.add(z)
                         vertices.add(cos(angle)); vertices.add(0f); vertices.add(sin(angle))
                     }
