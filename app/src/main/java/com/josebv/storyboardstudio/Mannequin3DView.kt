@@ -35,7 +35,7 @@ class Mannequin3DView(context: Context) : View(context) {
 
     private data class JointHandle(
         val key: String,
-        val point: Vec3,
+        var point: Vec3,
         var screenX: Float = 0f,
         var screenY: Float = 0f,
         var visible: Boolean = false
@@ -57,6 +57,7 @@ class Mannequin3DView(context: Context) : View(context) {
     private val faces = ArrayList<Face>(9000)
     private val jointHandles = linkedMapOf<String, JointHandle>()
     private val jointAngles = HashMap<String, Float>()
+    private val jointDepthAngles = HashMap<String, Float>()
 
     private var cameraYaw = -18f
     private var cameraPitch = 5f
@@ -141,13 +142,12 @@ class Mannequin3DView(context: Context) : View(context) {
 
     private fun rememberJoint(key: String, point: Vec3) {
         val handle = jointHandles.getOrPut(key) { JointHandle(key, point) }
-        handle.point.let {
-            handle.visible = project(it) != null
-            val screen = project(it)
-            if (screen != null) {
-                handle.screenX = screen.first
-                handle.screenY = screen.second
-            }
+        handle.point = point
+        val screen = project(point)
+        handle.visible = screen != null
+        if (screen != null) {
+            handle.screenX = screen.first
+            handle.screenY = screen.second
         }
     }
 
@@ -170,8 +170,11 @@ class Mannequin3DView(context: Context) : View(context) {
 
         // Neck, jaw and head.
         drawSegment(Vec3(0f, 0.745f, 0f), Vec3(0f, 0.91f, 0f), 0.09f, 0.085f, skin)
-        drawEllipsoid(Vec3(0f, 1.045f, 0f), 0.15f, 0.195f, 0.137f, light, angle("head"))
-        drawEllipsoid(Vec3(0f, 0.963f, 0.012f), 0.125f, 0.105f, 0.126f, skin, angle("head"))
+        val headRadians = Math.toRadians(angle("head").toDouble()).toFloat()
+        val headOffsetX = sin(headRadians) * 0.075f
+        val headOffsetY = (cos(headRadians) - 1f) * 0.055f
+        drawEllipsoid(Vec3(headOffsetX, 1.045f + headOffsetY, 0f), 0.15f, 0.195f, 0.137f, light, angle("head"))
+        drawEllipsoid(Vec3(headOffsetX, 0.963f + headOffsetY, 0.012f), 0.125f, 0.105f, 0.126f, skin, angle("head"))
         drawEllipsoid(Vec3(-0.151f, 1.025f, 0f), 0.027f, 0.057f, 0.037f, shadow, angle("head"))
         drawEllipsoid(Vec3(0.151f, 1.025f, 0f), 0.027f, 0.057f, 0.037f, shadow, angle("head"))
 
@@ -184,9 +187,13 @@ class Mannequin3DView(context: Context) : View(context) {
             val shoulder = Vec3(side * 0.315f, 0.69f, 0f)
             val shoulderAngle = angle("shoulder$suffix")
             val elbowAngle = angle("elbow$suffix")
-            val elbow = limbEnd(shoulder, 0.385f, shoulderAngle, side)
-            val wrist = limbEnd(elbow, 0.335f, shoulderAngle + elbowAngle, side)
-            val palm = limbEnd(wrist, 0.105f, shoulderAngle + elbowAngle, side)
+            val shoulderDepth = depthAngle("shoulder$suffix")
+            val elbowDepth = depthAngle("elbow$suffix")
+            val elbow = limbEnd3D(shoulder, 0.385f, shoulderAngle, shoulderDepth, side)
+            val wrist = limbEnd3D(elbow, 0.335f, shoulderAngle + elbowAngle,
+                shoulderDepth + elbowDepth, side)
+            val palm = limbEnd3D(wrist, 0.105f, shoulderAngle + elbowAngle,
+                shoulderDepth + elbowDepth, side)
 
             drawEllipsoid(shoulder, 0.135f, 0.145f, 0.13f, light, shoulderAngle)
             drawSegment(shoulder, elbow, 0.112f, 0.087f, skin)
@@ -219,8 +226,10 @@ class Mannequin3DView(context: Context) : View(context) {
             val hip = Vec3(side * 0.145f, -0.105f, 0f)
             val hipAngle = angle("hip$suffix")
             val kneeAngle = angle("knee$suffix")
-            val knee = limbEnd(hip, 0.495f, hipAngle, 1f)
-            val ankle = limbEnd(knee, 0.47f, hipAngle + kneeAngle, 1f)
+            val hipDepth = depthAngle("hip$suffix")
+            val kneeDepth = depthAngle("knee$suffix")
+            val knee = limbEnd3D(hip, 0.495f, hipAngle, hipDepth, 1f)
+            val ankle = limbEnd3D(knee, 0.47f, hipAngle + kneeAngle, hipDepth + kneeDepth, 1f)
             val footCenter = Vec3(ankle.x, ankle.y - 0.052f, ankle.z + 0.085f)
 
             drawEllipsoid(hip, 0.15f, 0.14f, 0.14f, joints, 0f)
@@ -238,12 +247,22 @@ class Mannequin3DView(context: Context) : View(context) {
         }
     }
 
-    private fun limbEnd(start: Vec3, length: Float, angleDegrees: Float, side: Float): Vec3 {
-        val radians = Math.toRadians(angleDegrees.toDouble()).toFloat()
+    private fun depthAngle(key: String): Float = jointDepthAngles[key] ?: 0f
+
+    private fun limbEnd3D(
+        start: Vec3,
+        length: Float,
+        angleZ: Float,
+        angleX: Float,
+        side: Float
+    ): Vec3 {
+        val zRadians = Math.toRadians(angleZ.toDouble()).toFloat()
+        val xRadians = Math.toRadians(angleX.toDouble()).toFloat()
+        val planarLength = cos(xRadians) * length
         return Vec3(
-            start.x + side * sin(radians) * length,
-            start.y - cos(radians) * length,
-            start.z
+            start.x + side * sin(zRadians) * planarLength,
+            start.y - cos(zRadians) * planarLength,
+            start.z - sin(xRadians) * length
         )
     }
 
@@ -279,11 +298,21 @@ class Mannequin3DView(context: Context) : View(context) {
         } else if (dy < 0f) {
             Matrix.rotateM(modelMatrix, 0, 180f, 1f, 0f, 0f)
         }
-        Matrix.scaleM(modelMatrix, 0, max(radiusStart, radiusEnd), length + radiusStart + radiusEnd, max(radiusStart, radiusEnd))
-        addMeshFaces(capsule, color, radiusStart / max(radiusEnd, 0.001f))
+        val maximumRadius = max(radiusStart, radiusEnd)
+        Matrix.scaleM(modelMatrix, 0, maximumRadius, length + radiusStart + radiusEnd, maximumRadius)
+        addMeshFaces(
+            capsule, color,
+            radiusStart / maximumRadius,
+            radiusEnd / maximumRadius
+        )
     }
 
-    private fun addMeshFaces(mesh: Mesh, color: Int, taper: Float = 1f) {
+    private fun addMeshFaces(
+        mesh: Mesh,
+        color: Int,
+        startTaper: Float = 1f,
+        endTaper: Float = startTaper
+    ) {
         Matrix.multiplyMM(modelViewMatrix, 0, viewMatrix, 0, modelMatrix, 0)
         val v = mesh.vertices
         val indices = mesh.indices
@@ -292,9 +321,11 @@ class Mannequin3DView(context: Context) : View(context) {
         val transformedZ = FloatArray(v.size / 6)
         for (vertexIndex in transformedX.indices) {
             val offset = vertexIndex * 6
-            transformPoint[0] = v[offset]
+            val along = (v[offset + 1] + 0.5f).coerceIn(0f, 1f)
+            val radialScale = startTaper + (endTaper - startTaper) * along
+            transformPoint[0] = v[offset] * radialScale
             transformPoint[1] = v[offset + 1]
-            transformPoint[2] = v[offset + 2]
+            transformPoint[2] = v[offset + 2] * radialScale
             transformPoint[3] = 1f
             Matrix.multiplyMV(cameraPoint, 0, modelViewMatrix, 0, transformPoint, 0)
             transformedX[vertexIndex] = cameraPoint[0]
@@ -485,9 +516,11 @@ class Mannequin3DView(context: Context) : View(context) {
                     val deltaY = event.y - lastTouchY
                     val joint = activeJoint
                     if (joint != null) {
-                        val direction = if (joint.endsWith("L") || joint.endsWith("R")) 1f else 1f
-                        val change = (deltaX - deltaY * 0.32f) * 0.78f * direction
-                        jointAngles[joint] = (angle(joint) + change).coerceIn(-125f, 125f)
+                        val planarChange = deltaX * 0.72f
+                        val depthChange = -deltaY * 0.72f
+                        jointAngles[joint] = (angle(joint) + planarChange).coerceIn(-125f, 125f)
+                        jointDepthAngles[joint] =
+                            (depthAngle(joint) + depthChange).coerceIn(-100f, 100f)
                     } else {
                         cameraYaw = (cameraYaw + deltaX * 0.58f) % 360f
                         cameraPitch = (cameraPitch + deltaY * 0.48f).coerceIn(-65f, 65f)
@@ -502,6 +535,11 @@ class Mannequin3DView(context: Context) : View(context) {
             MotionEvent.ACTION_POINTER_UP -> {
                 multiTouchActive = false
                 activeJoint = null
+                val remainingIndex = if (event.actionIndex == 0) 1 else 0
+                if (remainingIndex < event.pointerCount) {
+                    lastTouchX = event.getX(remainingIndex)
+                    lastTouchY = event.getY(remainingIndex)
+                }
                 invalidate()
                 return true
             }
@@ -539,8 +577,8 @@ class Mannequin3DView(context: Context) : View(context) {
     ) {
         companion object {
             fun createSphere(): Mesh {
-                val rows = 10
-                val columns = 14
+                val rows = 8
+                val columns = 12
                 val vertices = ArrayList<Float>((rows + 1) * (columns + 1) * 6)
                 val indices = ArrayList<Int>(rows * columns * 6)
                 for (row in 0..rows) {
@@ -569,9 +607,9 @@ class Mannequin3DView(context: Context) : View(context) {
             }
 
             fun createCapsule(): Mesh {
-                val profiles = floatArrayOf(0.03f, 0.42f, 0.76f, 0.94f, 1.0f, 0.92f, 0.72f, 0.36f, 0.03f)
+                val profiles = floatArrayOf(0.04f, 0.52f, 0.82f, 1.0f, 0.94f, 0.74f, 0.42f, 0.04f)
                 val rows = profiles.size
-                val columns = 12
+                val columns = 10
                 val vertices = ArrayList<Float>(rows * (columns + 1) * 6)
                 val indices = ArrayList<Int>((rows - 1) * columns * 6)
                 for (row in 0 until rows) {
