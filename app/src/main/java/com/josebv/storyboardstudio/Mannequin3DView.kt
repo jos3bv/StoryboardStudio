@@ -1,10 +1,11 @@
 package com.josebv.storyboardstudio
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
-import android.graphics.Path
+import android.graphics.RectF
 import android.opengl.Matrix
 import android.os.Build
 import android.view.InputDevice
@@ -26,10 +27,9 @@ class Mannequin3DView(context: Context) : View(context) {
     private data class Vec3(val x: Float, val y: Float, val z: Float)
     private data class JointRotation(val x: Float = 0f, val y: Float = 0f, val z: Float = 0f)
     private data class Face(
-        val depth: Float,
-        val x1: Float, val y1: Float,
-        val x2: Float, val y2: Float,
-        val x3: Float, val y3: Float,
+        val x1: Float, val y1: Float, val invZ1: Float,
+        val x2: Float, val y2: Float, val invZ2: Float,
+        val x3: Float, val y3: Float, val invZ3: Float,
         val color: Int
     )
     private data class JointHandle(
@@ -53,8 +53,14 @@ class Mannequin3DView(context: Context) : View(context) {
     private val cameraPoint = FloatArray(4)
     private val transformPoint = FloatArray(4)
     private val faces = ArrayList<Face>(22000)
-    private var batchVertices = FloatArray(0)
-    private var batchColors = IntArray(0)
+    private var depthBuffer = FloatArray(0)
+    private var colorBuffer = IntArray(0)
+    private var depthBitmap: Bitmap? = null
+    private var depthBitmapWidth = 0
+    private var depthBitmapHeight = 0
+    private val depthBitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
+    private val depthBitmapRect = RectF()
+    private val rasterScale = 1.25f
     private val jointHandles = linkedMapOf<String, JointHandle>()
     private val jointRotations = HashMap<String, JointRotation>()
 
@@ -125,24 +131,10 @@ class Mannequin3DView(context: Context) : View(context) {
         focalLength = (height * 0.5f) / max(0.25f, kotlin.math.tan(cameraFovRadians * 0.5f))
         updateCameraMatrix()
         buildHumanModel()
-        faces.sortByDescending { it.depth }
 
         canvas.save()
         canvas.clipRect(0f, 0f, width.toFloat(), height.toFloat())
-        if (Build.VERSION.SDK_INT >= 29 && canvas.isHardwareAccelerated) {
-            drawFacesBatched(canvas)
-        } else {
-            faces.forEach { face ->
-                paint.color = face.color
-                val path = Path().apply {
-                    moveTo(face.x1, face.y1)
-                    lineTo(face.x2, face.y2)
-                    lineTo(face.x3, face.y3)
-                    close()
-                }
-                canvas.drawPath(path, paint)
-            }
-        }
+        drawDepthBufferedFaces(canvas)
         drawJointHandles(canvas)
         drawRotationPanel(canvas)
         drawGestureHint(canvas)
@@ -400,36 +392,118 @@ class Mannequin3DView(context: Context) : View(context) {
             val screenA = projectCamera(ax, ay, az) ?: continue
             val screenB = projectCamera(bx, by, bz) ?: continue
             val screenC = projectCamera(cx, cy, cz) ?: continue
-            faces.add(Face((depthA + depthB + depthC) / 3f,
-                screenA.first, screenA.second,
-                screenB.first, screenB.second,
-                screenC.first, screenC.second,
-                faceColor))
+            faces.add(
+                Face(
+                    screenA.first, screenA.second, 1f / depthA,
+                    screenB.first, screenB.second, 1f / depthB,
+                    screenC.first, screenC.second, 1f / depthC,
+                    faceColor
+                )
+            )
         }
     }
 
-    private fun drawFacesBatched(canvas: Canvas) {
+    /**
+     * Rasterizes the model with a per-pixel depth buffer.
+     *
+     * Sorting triangles by their average depth is not sufficient for intersecting
+     * surfaces: when the camera rotates, triangles from the torso, joints and limbs
+     * overlap in different ways and the painter's order creates missing polygons.
+     * This small software Z-buffer keeps the nearest face at every pixel while
+     * preserving the lightweight Canvas-based view and transparent drawing overlay.
+     */
+    private fun drawDepthBufferedFaces(canvas: Canvas) {
         if (faces.isEmpty()) return
-        val vertexCount = faces.size * 3
-        val floatCount = vertexCount * 2
-        if (batchVertices.size < floatCount) batchVertices = FloatArray(floatCount)
-        if (batchColors.size < vertexCount) batchColors = IntArray(vertexCount)
-        var vertexOffset = 0
-        var colorOffset = 0
+
+        var minX = Float.POSITIVE_INFINITY
+        var minY = Float.POSITIVE_INFINITY
+        var maxX = Float.NEGATIVE_INFINITY
+        var maxY = Float.NEGATIVE_INFINITY
         faces.forEach { face ->
-            batchVertices[vertexOffset++] = face.x1
-            batchVertices[vertexOffset++] = face.y1
-            batchVertices[vertexOffset++] = face.x2
-            batchVertices[vertexOffset++] = face.y2
-            batchVertices[vertexOffset++] = face.x3
-            batchVertices[vertexOffset++] = face.y3
-            batchColors[colorOffset++] = face.color
-            batchColors[colorOffset++] = face.color
-            batchColors[colorOffset++] = face.color
+            minX = min(minX, min(face.x1, min(face.x2, face.x3)))
+            minY = min(minY, min(face.y1, min(face.y2, face.y3)))
+            maxX = max(maxX, max(face.x1, max(face.x2, face.x3)))
+            maxY = max(maxY, max(face.y1, max(face.y2, face.y3)))
         }
-        paint.color = Color.WHITE
-        canvas.drawVertices(Canvas.VertexMode.TRIANGLES, vertexCount,
-            batchVertices, 0, null, 0, batchColors, 0, null, 0, 0, paint)
+
+        val left = kotlin.math.floor(minX).toInt().coerceIn(0, width)
+        val top = kotlin.math.floor(minY).toInt().coerceIn(0, height)
+        val right = kotlin.math.ceil(maxX).toInt().coerceIn(0, width)
+        val bottom = kotlin.math.ceil(maxY).toInt().coerceIn(0, height)
+        val sourceWidth = right - left
+        val sourceHeight = bottom - top
+        if (sourceWidth <= 0 || sourceHeight <= 0) return
+
+        val bitmapWidth = max(1, (sourceWidth * rasterScale).toInt())
+        val bitmapHeight = max(1, (sourceHeight * rasterScale).toInt())
+        val pixelCount = bitmapWidth * bitmapHeight
+
+        if (colorBuffer.size < pixelCount) colorBuffer = IntArray(pixelCount)
+        if (depthBuffer.size < pixelCount) depthBuffer = FloatArray(pixelCount)
+        java.util.Arrays.fill(colorBuffer, 0, pixelCount, Color.TRANSPARENT)
+        java.util.Arrays.fill(depthBuffer, 0, pixelCount, 0f)
+
+        val scale = rasterScale
+        val widthLimit = bitmapWidth - 1
+        val heightLimit = bitmapHeight - 1
+
+        faces.forEach { face ->
+            val x1 = (face.x1 - left) * scale
+            val y1 = (face.y1 - top) * scale
+            val x2 = (face.x2 - left) * scale
+            val y2 = (face.y2 - top) * scale
+            val x3 = (face.x3 - left) * scale
+            val y3 = (face.y3 - top) * scale
+
+            val denominator =
+                (y2 - y3) * (x1 - x3) + (x3 - x2) * (y1 - y3)
+            if (abs(denominator) < 0.0001f) return@forEach
+
+            val minPixelX = kotlin.math.floor(min(x1, min(x2, x3))).toInt().coerceIn(0, widthLimit)
+            val maxPixelX = kotlin.math.ceil(max(x1, max(x2, x3))).toInt().coerceIn(0, widthLimit)
+            val minPixelY = kotlin.math.floor(min(y1, min(y2, y3))).toInt().coerceIn(0, heightLimit)
+            val maxPixelY = kotlin.math.ceil(max(y1, max(y2, y3))).toInt().coerceIn(0, heightLimit)
+            if (minPixelX > maxPixelX || minPixelY > maxPixelY) return@forEach
+
+            val inverseDenominator = 1f / denominator
+            val edge1Y = y2 - y3
+            val edge1X = x3 - x2
+            val edge2Y = y3 - y1
+            val edge2X = x1 - x3
+
+            for (py in minPixelY..maxPixelY) {
+                val sampleY = py + 0.5f
+                val rowOffset = py * bitmapWidth
+                for (px in minPixelX..maxPixelX) {
+                    val sampleX = px + 0.5f
+                    val w1 = (edge1Y * (sampleX - x3) + edge1X * (sampleY - y3)) * inverseDenominator
+                    if (w1 < -0.001f) continue
+                    val w2 = (edge2Y * (sampleX - x3) + edge2X * (sampleY - y3)) * inverseDenominator
+                    if (w2 < -0.001f) continue
+                    val w3 = 1f - w1 - w2
+                    if (w3 < -0.001f) continue
+
+                    // Reciprocal depth is linear in screen space and larger means nearer.
+                    val inverseDepth = w1 * face.invZ1 + w2 * face.invZ2 + w3 * face.invZ3
+                    val pixelIndex = rowOffset + px
+                    if (inverseDepth > depthBuffer[pixelIndex]) {
+                        depthBuffer[pixelIndex] = inverseDepth
+                        colorBuffer[pixelIndex] = face.color
+                    }
+                }
+            }
+        }
+
+        if (depthBitmap == null || depthBitmapWidth != bitmapWidth || depthBitmapHeight != bitmapHeight) {
+            depthBitmap?.recycle()
+            depthBitmap = Bitmap.createBitmap(bitmapWidth, bitmapHeight, Bitmap.Config.ARGB_8888)
+            depthBitmapWidth = bitmapWidth
+            depthBitmapHeight = bitmapHeight
+        }
+
+        depthBitmap?.setPixels(colorBuffer, 0, bitmapWidth, 0, 0, bitmapWidth, bitmapHeight)
+        depthBitmapRect.set(left.toFloat(), top.toFloat(), right.toFloat(), bottom.toFloat())
+        depthBitmap?.let { canvas.drawBitmap(it, null, depthBitmapRect, depthBitmapPaint) }
     }
 
     private fun shadeColor(color: Int, shade: Float): Int = Color.rgb(
