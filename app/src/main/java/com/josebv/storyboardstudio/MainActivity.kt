@@ -119,6 +119,10 @@ class MainActivity : Activity() {
     private var eraserToolButton: Button? = null
     private var pressureToolButton: Button? = null
     private var lassoToolButton: Button? = null
+    private var mannequinToolButton: Button? = null
+    private var mannequinView: Mannequin3DView? = null
+    private var mannequinControlsView: View? = null
+    private var mannequinActive = false
     private var backgroundPencilToolButton: Button? = null
     private var backgroundEraserToolButton: Button? = null
     private var eyedropperToolButton: Button? = null
@@ -725,7 +729,7 @@ class MainActivity : Activity() {
         }
 
         val toolButtons = mutableListOf<Button>()
-        fun tool(iconName: String, description: String, action: () -> Unit): Button {
+        fun tool(iconName: String, description: String, iconSizeDp: Int = 40, action: () -> Unit): Button {
             val button = Button(this).apply {
                 text = ""
                 contentDescription = description
@@ -754,7 +758,7 @@ class MainActivity : Activity() {
                         updateActiveToolButton()
                     }
                 }
-                setButtonIcon(this, iconName, 40)
+                setButtonIcon(this, iconName, iconSizeDp)
             }
             toolButtons.add(button)
             return button
@@ -782,9 +786,9 @@ class MainActivity : Activity() {
             clipToPadding = false
         }
 
-        fun addToolCell(row: LinearLayout, button: Button) {
+        fun addToolCell(row: LinearLayout, button: Button, widthDp: Int = 40) {
             // Exact zero margins: adjacent button bounds share an edge.
-            row.addView(button, LinearLayout.LayoutParams(dp(40), dp(40)).apply {
+            row.addView(button, LinearLayout.LayoutParams(dp(widthDp), dp(40)).apply {
                 setMargins(0, 0, dp(1), 0)
             })
         }
@@ -801,7 +805,7 @@ class MainActivity : Activity() {
         addToolCell(toolRow1, eraserToolButton!!)
         addToolCell(toolRow1, tool("ic_text", "Texto") { addTextNote() })
 
-        pressureToolButton = tool("ic_pressure", "Presión del lápiz") {
+        pressureToolButton = tool("ic_pressure", "Presión del lápiz", iconSizeDp = 32) {
             drawing.configureBrush(
                 drawing.activeBrushSize(),
                 drawing.brushOpacity() * 255 / 100,
@@ -811,14 +815,18 @@ class MainActivity : Activity() {
             setStatus(if (drawing.pressureEnabled()) "Presión activada" else "Presión desactivada")
             scheduleAutosave()
         }
-        addToolCell(toolRow2, pressureToolButton!!)
-        addToolCell(toolRow2, tool("ic_clear", "Limpiar lienzo") { drawing.clear(); scheduleAutosave() })
-        lassoToolButton = tool("ic_lasso", "Selección tipo lazo") {
+        addToolCell(toolRow2, pressureToolButton!!, 32)
+        addToolCell(toolRow2, tool("ic_clear", "Limpiar lienzo", iconSizeDp = 32) { drawing.clear(); scheduleAutosave() }, 32)
+        lassoToolButton = tool("ic_lasso", "Selección tipo lazo", iconSizeDp = 32) {
             drawing.startLassoSelection()
             selectionActionsView?.visibility = View.VISIBLE
             updateModeToolAlpha(lassoActive = true)
         }
-        addToolCell(toolRow2, lassoToolButton!!)
+        addToolCell(toolRow2, lassoToolButton!!, 32)
+        mannequinToolButton = tool("ic_mannequin", "Maniquí 3D", iconSizeDp = 32) {
+            toggleMannequin()
+        }
+        addToolCell(toolRow2, mannequinToolButton!!, 32)
         backgroundPencilToolButton = tool("ic_pencil", "Lápiz de fondo") {
             drawing.setBackgroundPencil(true)
             refreshActiveToolControls()
@@ -965,6 +973,14 @@ class MainActivity : Activity() {
         }
         canvasArea.addView(drawing, FrameLayout.LayoutParams(-1, -1))
 
+        // Transparent 3D surface overlays the drawing without flattening the reference
+        // into the artwork. Its touch handler is pass-through so stylus strokes remain
+        // owned by DrawingView beneath it.
+        mannequinView = Mannequin3DView(this).apply {
+            visibility = View.GONE
+        }
+        canvasArea.addView(mannequinView, FrameLayout.LayoutParams(-1, -1))
+
         val canvasButtons = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1055,6 +1071,17 @@ class MainActivity : Activity() {
             leftMargin = dp(60)
             bottomMargin = dp(12)
         })
+
+        mannequinControlsView = createMannequinControls().apply {
+            visibility = View.GONE
+        }
+        canvasArea.addView(
+            mannequinControlsView,
+            FrameLayout.LayoutParams(dp(176), -2, Gravity.RIGHT or Gravity.CENTER_VERTICAL).apply {
+                rightMargin = dp(10)
+            }
+        )
+
         work.addView(canvasArea, LinearLayout.LayoutParams(0, -1, 0.83f))
         root.addView(work, LinearLayout.LayoutParams(-1, 0, 2.4f))
 
@@ -1255,6 +1282,192 @@ class MainActivity : Activity() {
         setContentView(root)
         updateFrameStatus()
         updateTimeline()
+    }
+
+    private fun toggleMannequin() {
+        mannequinActive = !mannequinActive
+        mannequinView?.visibility = if (mannequinActive) View.VISIBLE else View.GONE
+        mannequinControlsView?.visibility = if (mannequinActive) View.VISIBLE else View.GONE
+
+        if (mannequinActive) {
+            mannequinView?.onResume()
+            mannequinView?.requestRender()
+            mannequinControlsView?.bringToFront()
+            setStatus("Maniquí 3D activo · puedes seguir dibujando")
+        } else {
+            mannequinView?.onPause()
+            setStatus("Maniquí 3D oculto")
+        }
+
+        mannequinToolButton?.let { button ->
+            button.tag = mannequinActive
+            button.compoundDrawables.getOrNull(1)?.alpha = if (mannequinActive) 255 else 128
+        }
+    }
+
+    private fun createMannequinControls(): View {
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(Color.argb(232, 34, 39, 47))
+                setStroke(dp(1), Color.rgb(91, 106, 121))
+                cornerRadius = dp(9).toFloat()
+            }
+            elevation = dp(7).toFloat()
+        }
+
+        fun panelLabel(value: String, bold: Boolean = true): TextView = TextView(this).apply {
+            text = value
+            setTextColor(Color.rgb(225, 232, 240))
+            textSize = if (bold) 11f else 10f
+            if (bold) typeface = Typeface.create("sans-serif", Typeface.BOLD)
+            gravity = Gravity.CENTER_VERTICAL
+            includeFontPadding = false
+        }
+
+        fun controlButton(
+            label: String,
+            description: String,
+            action: () -> Unit
+        ): Button = Button(this).apply {
+            text = label
+            contentDescription = description
+            textSize = 15f
+            isAllCaps = false
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            setPadding(0, 0, 0, 0)
+            setTextColor(Color.WHITE)
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(Color.rgb(67, 77, 89))
+                cornerRadius = dp(5).toFloat()
+            }
+            elevation = 0f
+            stateListAnimator = null
+            setOnClickListener { action() }
+        }
+
+        panel.addView(panelLabel("MANIQUÍ 3D"), LinearLayout.LayoutParams(-1, dp(22)))
+        panel.addView(panelLabel("CÁMARA", false), LinearLayout.LayoutParams(-1, dp(20)))
+
+        fun addCameraButton(row: LinearLayout, label: String, description: String, action: () -> Unit) {
+            row.addView(
+                controlButton(label, description, action),
+                LinearLayout.LayoutParams(0, dp(34), 1f).apply {
+                    setMargins(dp(2), dp(1), dp(2), dp(1))
+                }
+            )
+        }
+        val cameraRow1 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        addCameraButton(cameraRow1, "↶", "Girar cámara a la izquierda") {
+            mannequinView?.orbitCamera(-15f, 0f)
+        }
+        addCameraButton(cameraRow1, "↑", "Inclinar cámara hacia arriba") {
+            mannequinView?.orbitCamera(0f, 10f)
+        }
+        addCameraButton(cameraRow1, "↷", "Girar cámara a la derecha") {
+            mannequinView?.orbitCamera(15f, 0f)
+        }
+        panel.addView(cameraRow1, LinearLayout.LayoutParams(-1, dp(36)))
+
+        val cameraRow2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        addCameraButton(cameraRow2, "↓", "Inclinar cámara hacia abajo") {
+            mannequinView?.orbitCamera(0f, -10f)
+        }
+        addCameraButton(cameraRow2, "−", "Alejar cámara") {
+            mannequinView?.zoomCamera(1.16f)
+        }
+        addCameraButton(cameraRow2, "+", "Acercar cámara") {
+            mannequinView?.zoomCamera(0.86f)
+        }
+        panel.addView(cameraRow2, LinearLayout.LayoutParams(-1, dp(36)))
+        val resetCamera = controlButton("Centrar cámara", "Restablecer la cámara del maniquí") {
+            mannequinView?.resetCamera()
+        }
+        panel.addView(resetCamera, LinearLayout.LayoutParams(-1, dp(30)).apply {
+            setMargins(0, dp(2), 0, dp(6))
+        })
+
+        panel.addView(View(this).apply { setBackgroundColor(Color.rgb(83, 95, 108)) },
+            LinearLayout.LayoutParams(-1, dp(1)))
+        panel.addView(panelLabel("ARTICULACIONES"), LinearLayout.LayoutParams(-1, dp(24)))
+
+        val joints = listOf(
+            "Cabeza" to "head",
+            "Hombro izquierdo" to "shoulderL",
+            "Codo izquierdo" to "elbowL",
+            "Hombro derecho" to "shoulderR",
+            "Codo derecho" to "elbowR",
+            "Cadera izquierda" to "hipL",
+            "Rodilla izquierda" to "kneeL",
+            "Cadera derecha" to "hipR",
+            "Rodilla derecha" to "kneeR"
+        )
+        var selectedJoint = joints.first().second
+        val angleValue = panelLabel("Ángulo: 0°", false).apply {
+            gravity = Gravity.CENTER
+            textSize = 10f
+        }
+        lateinit var angleSlider: SeekBar
+        val jointSpinner = Spinner(this).apply {
+            adapter = ArrayAdapter(
+                this@MainActivity,
+                android.R.layout.simple_spinner_dropdown_item,
+                joints.map { it.first }
+            )
+            onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+                override fun onNothingSelected(parent: android.widget.AdapterView<*>?) = Unit
+                override fun onItemSelected(
+                    parent: android.widget.AdapterView<*>?,
+                    view: View?,
+                    position: Int,
+                    id: Long
+                ) {
+                    selectedJoint = joints[position].second
+                    val angle = mannequinView?.jointAngle(selectedJoint)?.roundToInt() ?: 0
+                    angleSlider.progress = (angle + 135).coerceIn(0, 270)
+                    angleValue.text = "Ángulo: ${angle}°"
+                }
+            }
+        }
+        panel.addView(jointSpinner, LinearLayout.LayoutParams(-1, dp(38)))
+        panel.addView(angleValue, LinearLayout.LayoutParams(-1, dp(19)))
+        angleSlider = SeekBar(this).apply {
+            max = 270
+            progress = 135
+            setPadding(dp(2), 0, dp(2), 0)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    val angle = progress - 135
+                    angleValue.text = "Ángulo: ${angle}°"
+                    if (fromUser) mannequinView?.setJointAngle(selectedJoint, angle.toFloat())
+                }
+                override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+                override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
+            })
+        }
+        panel.addView(angleSlider, LinearLayout.LayoutParams(-1, dp(34)))
+
+        val resetPose = controlButton("Restablecer pose", "Dejar todas las articulaciones en posición neutra") {
+            mannequinView?.resetPose()
+            angleSlider.progress = 135
+            angleValue.text = "Ángulo: 0°"
+            jointSpinner.setSelection(0)
+        }
+        panel.addView(resetPose, LinearLayout.LayoutParams(-1, dp(30)).apply {
+            setMargins(0, dp(3), 0, 0)
+        })
+        return panel
     }
 
     private fun setFullscreenMode(enabled: Boolean) {
@@ -3196,11 +3409,18 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        if (mannequinActive) mannequinView?.onPause()
         saveSession(showMessage = false)
         super.onPause()
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (mannequinActive) mannequinView?.onResume()
+    }
+
     override fun onDestroy() {
+        mannequinView?.onPause()
         handler.removeCallbacks(autosaveRunnable)
         if (::drawing.isInitialized) drawing.shutdownPlaybackPreviews()
         handler.removeCallbacks(pendingHistoryRunnable)
