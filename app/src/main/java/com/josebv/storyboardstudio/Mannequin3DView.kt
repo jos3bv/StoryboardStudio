@@ -4,865 +4,696 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
-import android.graphics.Path
 import android.opengl.Matrix
-import android.os.Build
+import android.os.Choreographer
 import android.view.InputDevice
 import android.view.MotionEvent
-import android.view.View
-import kotlin.math.abs
-import kotlin.math.acos
-import kotlin.math.cos
+import android.view.TextureView
+import android.widget.FrameLayout
+import com.google.android.filament.Filament
+import com.google.android.filament.Renderer
+import com.google.android.filament.View as FilamentView
+import com.google.android.filament.android.UiHelper
+import com.google.android.filament.utils.ModelViewer
+import java.nio.ByteBuffer
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.sin
-import kotlin.math.sqrt
 
 /**
- * Articulated mannequin rendered into the normal Android view hierarchy.
- * The view stays transparent so the drawing canvas remains visible underneath.
+ * Filament viewport for locally imported GLB characters.
+ * Keeps the drawing canvas visible beneath a transparent TextureView.
  */
-class Mannequin3DView(context: Context) : View(context) {
-    private data class Vec3(val x: Float, val y: Float, val z: Float)
-    private data class JointRotation(val x: Float = 0f, val y: Float = 0f, val z: Float = 0f)
-    private data class Face(
-        val depth: Float,
-        val x1: Float, val y1: Float,
-        val x2: Float, val y2: Float,
-        val x3: Float, val y3: Float,
-        val color: Int
-    )
-    private data class JointHandle(
-        val key: String,
-        var point: Vec3,
-        var screenX: Float = 0f,
-        var screenY: Float = 0f,
+class Mannequin3DView(context: Context) : FrameLayout(context) {
+    private data class Bone(
+        val entity: Int,
+        val name: String,
+        val parentEntity: Int,
+        var sx: Float = 0f,
+        var sy: Float = 0f,
         var visible: Boolean = false
     )
+    private data class Rotation(val x: Float = 0f, val y: Float = 0f, val z: Float = 0f)
 
     private val density = resources.displayMetrics.density
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
-        style = Paint.Style.FILL
+    private val textureView = TextureView(context).apply {
+        setOpaque(false)
+        setBackgroundColor(Color.TRANSPARENT)
+        isFocusable = false
     }
-    private val sphere = Mesh.createSphere()
-    private val capsule = Mesh.createCapsule()
-    private val bodyMesh = Mesh.createBody()
-    private val viewMatrix = FloatArray(16)
-    private val modelMatrix = FloatArray(16)
-    private val modelViewMatrix = FloatArray(16)
-    private val cameraPoint = FloatArray(4)
-    private val transformPoint = FloatArray(4)
-    private val faces = ArrayList<Face>(22000)
-    private var batchVertices = FloatArray(0)
-    private var batchColors = IntArray(0)
-    private val jointHandles = linkedMapOf<String, JointHandle>()
-    private val jointRotations = HashMap<String, JointRotation>()
-
-    private var cameraYaw = -18f
-    private var cameraPitch = 5f
-    private var cameraDistance = 3.55f
-    private var targetX = 0f
-    private var targetY = 0.04f
-    private var targetZ = 0f
-    private var focalLength = 1f
-
-    private var selectedJoint: String? = null
-    private var activeJoint: String? = null
-    private var activeControlAxis: Char? = null
-    private var lastTouchX = 0f
-    private var lastTouchY = 0f
-    private var previousPointerDistance = 0f
-    private var previousPointerCenterX = 0f
-    private var previousPointerCenterY = 0f
-    private var multiTouchActive = false
-    private var lastTapUptime = 0L
+    private val overlay = OverlayView(context)
+    private var viewer: ModelViewer? = null
+    private var pendingBytes: ByteArray? = null
+    private var modelLoaded = false
     private var stylusManipulationEnabled = false
+    private var showSkeleton = false
+    private var selectedBone: String? = null
+    private var activeBone: String? = null
+    private var activeAxis: Char? = null
+    private var lastX = 0f
+    private var lastY = 0f
+    private var rendering = false
+    private var framePosted = false
+    private val bones = LinkedHashMap<String, Bone>()
+    private val baseTransforms = HashMap<String, FloatArray>()
+    private val rotations = HashMap<String, Rotation>()
 
-    private val cameraFovRadians = Math.toRadians(38.0).toFloat()
-    private val modelTint = Color.rgb(190, 199, 207)
-    private val modelLight = Color.rgb(211, 218, 224)
-    private val modelShade = Color.rgb(158, 169, 179)
-    private val jointTint = Color.rgb(169, 179, 188)
-    private val selectedTint = Color.rgb(255, 183, 65)
-    private val axisXColor = Color.rgb(235, 91, 87)
-    private val axisYColor = Color.rgb(96, 206, 131)
-    private val axisZColor = Color.rgb(91, 157, 245)
+    private val projection = FloatArray(16)
+    private val viewMatrix = FloatArray(16)
+    private val viewProjection = FloatArray(16)
+    private val worldMatrix = FloatArray(16)
+    private val clip = FloatArray(4)
+
+    var onRequestModelImport: (() -> Unit)? = null
+    var onModelStatus: ((String) -> Unit)? = null
+
+    private val frameCallback = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            framePosted = false
+            val current = viewer
+            if (!rendering || !isShown || current == null) return
+            try {
+                current.render(frameTimeNanos)
+                if (modelLoaded) {
+                    updateBoneScreenPositions()
+                    overlay.invalidate()
+                }
+            } catch (e: Exception) {
+                onModelStatus?.invoke("Error de renderizado 3D: " + e.message)
+                stopRendering()
+                return
+            }
+            postFrame()
+        }
+    }
 
     init {
+        clipChildren = true
+        clipToPadding = true
         setBackgroundColor(Color.TRANSPARENT)
-        isClickable = true
-        isFocusable = false
-        setWillNotDraw(false)
-        listOf("head", "shoulderL", "elbowL", "shoulderR", "elbowR",
-            "hipL", "kneeL", "hipR", "kneeR").forEach {
-            jointRotations[it] = JointRotation()
+        addView(textureView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        addView(overlay, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        overlay.isClickable = true
+        textureView.setOnTouchListener { _, event ->
+            if (isStylusEvent(event) && !stylusManipulationEnabled) {
+                false
+            } else {
+                viewer?.onTouchEvent(event)
+                true
+            }
         }
     }
 
     fun setStylusManipulationEnabled(enabled: Boolean) {
         stylusManipulationEnabled = enabled
         if (!enabled) {
-            activeJoint = null
-            activeControlAxis = null
+            activeBone = null
+            activeAxis = null
         }
     }
 
     fun isStylusManipulationEnabled(): Boolean = stylusManipulationEnabled
+    fun hasModelLoaded(): Boolean = modelLoaded
 
     fun clearJointSelection() {
-        selectedJoint = null
-        activeJoint = null
-        activeControlAxis = null
-        invalidate()
+        selectedBone = null
+        activeBone = null
+        activeAxis = null
+        overlay.invalidate()
     }
 
-    override fun onDraw(canvas: Canvas) {
-        super.onDraw(canvas)
-        if (width <= 0 || height <= 0) return
-
-        faces.clear()
-        jointHandles.values.forEach { it.visible = false }
-        focalLength = (height * 0.5f) / max(0.25f, kotlin.math.tan(cameraFovRadians * 0.5f))
-        updateCameraMatrix()
-        buildHumanModel()
-        faces.sortByDescending { it.depth }
-
-        canvas.save()
-        canvas.clipRect(0f, 0f, width.toFloat(), height.toFloat())
-        if (Build.VERSION.SDK_INT >= 29 && canvas.isHardwareAccelerated) {
-            drawFacesBatched(canvas)
+    fun loadModelBytes(bytes: ByteArray) {
+        if (bytes.isEmpty()) {
+            onModelStatus?.invoke("El archivo GLB está vacío")
+            return
+        }
+        pendingBytes = bytes.copyOf()
+        if (viewer == null) {
+            onModelStatus?.invoke("Modelo recibido; preparando el visor 3D…")
         } else {
-            faces.forEach { face ->
-                paint.color = face.color
-                val path = Path().apply {
-                    moveTo(face.x1, face.y1)
-                    lineTo(face.x2, face.y2)
-                    lineTo(face.x3, face.y3)
-                    close()
+            loadPendingModel()
+        }
+    }
+
+    private fun ensureViewer() {
+        if (viewer != null || !isAttachedToWindow) return
+        try {
+            val helper = UiHelper(UiHelper.ContextErrorPolicy.DONT_CHECK).apply { isOpaque = false }
+            val current = ModelViewer(textureView, uiHelper = helper)
+            current.autoPlayAnimations = false
+            current.view.blendMode = FilamentView.BlendMode.TRANSLUCENT
+            current.view.isPostProcessingEnabled = false
+            current.scene.skybox = null
+            current.renderer.clearOptions = Renderer.ClearOptions().apply {
+                setClearColor(0.0, 0.0, 0.0, 0.0)
+                clear = true
+                discard = false
+            }
+            viewer = current
+            if (pendingBytes != null) loadPendingModel()
+            startRendering()
+        } catch (e: Exception) {
+            viewer = null
+            onModelStatus?.invoke("No se pudo iniciar el visor 3D: " + e.message)
+        }
+    }
+
+    private fun loadPendingModel() {
+        val current = viewer ?: return
+        val bytes = pendingBytes ?: return
+        try {
+            current.destroyModel()
+            bones.clear()
+            baseTransforms.clear()
+            rotations.clear()
+            selectedBone = null
+            activeBone = null
+            activeAxis = null
+            modelLoaded = false
+
+            val buffer = ByteBuffer.allocateDirect(bytes.size)
+            buffer.put(bytes)
+            buffer.flip()
+            current.loadModelGlb(buffer)
+            current.autoPlayAnimations = false
+            current.animator?.let {
+                if (it.animationCount > 0) {
+                    it.applyAnimation(0, 0f)
+                    it.updateBoneMatrices()
                 }
-                canvas.drawPath(path, paint)
             }
-        }
-        drawJointHandles(canvas)
-        drawRotationPanel(canvas)
-        drawGestureHint(canvas)
-        canvas.restore()
-    }
-
-    private fun updateCameraMatrix() {
-        val yaw = Math.toRadians(cameraYaw.toDouble()).toFloat()
-        val pitch = Math.toRadians(cameraPitch.toDouble()).toFloat()
-        val horizontal = cameraDistance * cos(pitch)
-        val eyeX = targetX + sin(yaw) * horizontal
-        val eyeY = targetY + sin(pitch) * cameraDistance
-        val eyeZ = targetZ + cos(yaw) * horizontal
-        Matrix.setLookAtM(
-            viewMatrix, 0,
-            eyeX, eyeY, eyeZ,
-            targetX, targetY, targetZ,
-            0f, 1f, 0f
-        )
-    }
-
-    private fun rotation(key: String): JointRotation = jointRotations[key] ?: JointRotation()
-
-    private fun combined(first: JointRotation, second: JointRotation): JointRotation =
-        JointRotation(first.x + second.x, first.y + second.y, first.z + second.z)
-
-    private fun rotateVector(vector: Vec3, rotation: JointRotation): Vec3 {
-        val rx = Math.toRadians(rotation.x.toDouble()).toFloat()
-        val ry = Math.toRadians(rotation.y.toDouble()).toFloat()
-        val rz = Math.toRadians(rotation.z.toDouble()).toFloat()
-
-        val cy = cos(rx); val sy = sin(rx)
-        val y1 = vector.y * cy - vector.z * sy
-        val z1 = vector.y * sy + vector.z * cy
-
-        val cp = cos(ry); val sp = sin(ry)
-        val x2 = vector.x * cp + z1 * sp
-        val z2 = -vector.x * sp + z1 * cp
-
-        val cz = cos(rz); val sz = sin(rz)
-        val x3 = x2 * cz - y1 * sz
-        val y3 = x2 * sz + y1 * cz
-        return Vec3(x3, y3, z2)
-    }
-
-    private fun add(first: Vec3, second: Vec3): Vec3 =
-        Vec3(first.x + second.x, first.y + second.y, first.z + second.z)
-
-    private fun limbEnd(start: Vec3, length: Float, rotation: JointRotation): Vec3 {
-        val direction = rotateVector(Vec3(0f, -length, 0f), rotation)
-        return add(start, direction)
-    }
-
-    private fun rememberJoint(key: String, point: Vec3) {
-        val handle = jointHandles.getOrPut(key) { JointHandle(key, point) }
-        handle.point = point
-        val screen = project(point)
-        handle.visible = screen != null
-        if (screen != null) {
-            handle.screenX = screen.first
-            handle.screenY = screen.second
+            current.transformToUnitCube()
+            captureRig()
+            pendingBytes = null
+            modelLoaded = bones.isNotEmpty()
+            overlay.invalidate()
+            startRendering()
+            onModelStatus?.invoke(
+                if (modelLoaded) "X Bot cargado · " + bones.size + " huesos disponibles"
+                else "Modelo cargado, pero no se reconoció el esqueleto Mixamo"
+            )
+        } catch (e: Exception) {
+            modelLoaded = false
+            pendingBytes = null
+            onModelStatus?.invoke("No se pudo cargar el GLB: " + e.message)
         }
     }
 
-    private fun buildHumanModel() {
-        // One continuous chest, waist and pelvis surface replaces the former stack of ellipsoids.
-        Matrix.setIdentityM(modelMatrix, 0)
-        addMeshFaces(bodyMesh, modelTint)
-
-        // Shoulder and chest transitions are deliberately restrained to avoid visible seams.
-        drawEllipsoid(Vec3(-0.145f, 0.555f, 0.105f), 0.158f, 0.112f, 0.066f, modelLight)
-        drawEllipsoid(Vec3(0.145f, 0.555f, 0.105f), 0.158f, 0.112f, 0.066f, modelLight)
-        drawSegment(Vec3(0f, 0.705f, 0f), Vec3(0f, 0.895f, 0f), 0.086f, 0.078f, modelShade)
-
-        // Head: smooth cranium, jaw and simple sculpted facial landmarks.
-        val headRotation = rotation("head")
-        val headPivot = Vec3(0f, 0.88f, 0f)
-        val headCenter = add(headPivot, rotateVector(Vec3(0f, 0.19f, 0f), headRotation))
-        drawEllipsoid(headCenter, 0.151f, 0.196f, 0.137f, modelLight,
-            headRotation.x, headRotation.y, headRotation.z)
-        val jawCenter = add(headCenter, rotateVector(Vec3(0f, -0.108f, 0.014f), headRotation))
-        drawEllipsoid(jawCenter, 0.119f, 0.096f, 0.122f, modelTint,
-            headRotation.x, headRotation.y, headRotation.z)
-        val noseCenter = add(headCenter, rotateVector(Vec3(0f, -0.005f, 0.132f), headRotation))
-        drawEllipsoid(noseCenter, 0.023f, 0.043f, 0.031f, modelShade,
-            headRotation.x, headRotation.y, headRotation.z)
-        val earLeft = add(headCenter, rotateVector(Vec3(-0.151f, -0.005f, 0f), headRotation))
-        val earRight = add(headCenter, rotateVector(Vec3(0.151f, -0.005f, 0f), headRotation))
-        drawEllipsoid(earLeft, 0.027f, 0.052f, 0.034f, modelShade)
-        drawEllipsoid(earRight, 0.027f, 0.052f, 0.034f, modelShade)
-        rememberJoint("head", headPivot)
-
-        // Arms. Each upper arm and forearm follows the full XYZ rotation of its parent joints.
-        for (side in listOf(-1f, 1f)) {
-            val suffix = if (side < 0f) "L" else "R"
-            val shoulder = Vec3(side * 0.315f, 0.665f, 0f)
-            val shoulderRotation = rotation("shoulder" + suffix)
-            val elbowRotation = rotation("elbow" + suffix)
-            val elbow = limbEnd(shoulder, 0.37f, shoulderRotation)
-            val forearmRotation = combined(shoulderRotation, elbowRotation)
-            val wrist = limbEnd(elbow, 0.33f, forearmRotation)
-            val palm = add(wrist, rotateVector(Vec3(0f, -0.105f, 0f), forearmRotation))
-
-            drawEllipsoid(shoulder, 0.122f, 0.13f, 0.118f, modelLight)
-            drawSegment(shoulder, elbow, 0.105f, 0.083f, modelTint)
-            drawEllipsoid(elbow, 0.073f, 0.073f, 0.073f, jointTint)
-            drawSegment(elbow, wrist, 0.083f, 0.056f, modelLight)
-            drawEllipsoid(wrist, 0.054f, 0.054f, 0.054f, jointTint)
-            drawEllipsoid(palm, 0.071f, 0.105f, 0.046f, modelTint,
-                forearmRotation.x, forearmRotation.y, forearmRotation.z)
-
-            val fingerLengths = floatArrayOf(0.105f, 0.126f, 0.12f, 0.098f)
-            for (finger in 0..3) {
-                val spread = (finger - 1.5f) * 0.031f
-                val localStart = Vec3(spread, -0.06f, 0.008f)
-                val localEnd = Vec3(spread * 1.08f, -0.06f - fingerLengths[finger], 0.014f)
-                drawSegment(add(palm, rotateVector(localStart, forearmRotation)),
-                    add(palm, rotateVector(localEnd, forearmRotation)), 0.017f, 0.012f, modelLight)
-            }
-            val thumbStart = add(palm, rotateVector(Vec3(side * 0.052f, 0.005f, 0.018f), forearmRotation))
-            val thumbEnd = add(palm, rotateVector(Vec3(side * 0.108f, -0.069f, 0.027f), forearmRotation))
-            drawSegment(thumbStart, thumbEnd, 0.023f, 0.016f, modelLight)
-
-            rememberJoint("shoulder" + suffix, shoulder)
-            rememberJoint("elbow" + suffix, elbow)
-        }
-
-        // Legs: full upper/lower leg volumes with knees, ankles and shaped feet.
-        for (side in listOf(-1f, 1f)) {
-            val suffix = if (side < 0f) "L" else "R"
-            val hip = Vec3(side * 0.145f, -0.245f, 0f)
-            val hipRotation = rotation("hip" + suffix)
-            val kneeRotation = rotation("knee" + suffix)
-            val knee = limbEnd(hip, 0.49f, hipRotation)
-            val shinRotation = combined(hipRotation, kneeRotation)
-            val ankle = limbEnd(knee, 0.455f, shinRotation)
-            val footCenter = add(ankle, rotateVector(Vec3(0f, -0.052f, 0.105f), shinRotation))
-
-            drawEllipsoid(hip, 0.148f, 0.145f, 0.136f, modelShade)
-            drawSegment(hip, knee, 0.139f, 0.101f, modelTint)
-            drawEllipsoid(knee, 0.088f, 0.088f, 0.091f, modelLight)
-            drawEllipsoid(Vec3(knee.x, knee.y, knee.z + 0.047f),
-                0.06f, 0.063f, 0.046f, modelShade)
-            drawSegment(knee, ankle, 0.101f, 0.061f, modelLight)
-            drawEllipsoid(ankle, 0.061f, 0.06f, 0.062f, jointTint)
-            drawEllipsoid(footCenter, 0.087f, 0.07f, 0.17f, modelShade,
-                shinRotation.x, shinRotation.y, shinRotation.z)
-            drawEllipsoid(add(footCenter, Vec3(0f, -0.008f, 0.082f)),
-                0.083f, 0.047f, 0.105f, modelTint,
-                shinRotation.x, shinRotation.y, shinRotation.z)
-
-            rememberJoint("hip" + suffix, hip)
-            rememberJoint("knee" + suffix, knee)
+    private fun captureRig() {
+        val asset = viewer?.asset ?: return
+        val tm = viewer?.engine?.transformManager ?: return
+        asset.entities.forEach { entity ->
+            if (!tm.hasComponent(entity)) return@forEach
+            val name = asset.getName(entity) ?: return@forEach
+            if (!name.startsWith("mixamorig:", ignoreCase = true)) return@forEach
+            val instance = tm.getInstance(entity)
+            val base = tm.getTransform(instance, FloatArray(16))
+            bones[name] = Bone(entity, name, tm.getParent(instance))
+            baseTransforms[name] = base
+            rotations[name] = Rotation()
         }
     }
 
-    private fun drawEllipsoid(
-        center: Vec3,
-        sx: Float,
-        sy: Float,
-        sz: Float,
-        color: Int,
-        rotateX: Float = 0f,
-        rotateY: Float = 0f,
-        rotateZ: Float = 0f
-    ) {
-        Matrix.setIdentityM(modelMatrix, 0)
-        Matrix.translateM(modelMatrix, 0, center.x, center.y, center.z)
-        if (abs(rotateX) > 0.01f) Matrix.rotateM(modelMatrix, 0, rotateX, 1f, 0f, 0f)
-        if (abs(rotateY) > 0.01f) Matrix.rotateM(modelMatrix, 0, rotateY, 0f, 1f, 0f)
-        if (abs(rotateZ) > 0.01f) Matrix.rotateM(modelMatrix, 0, rotateZ, 0f, 0f, 1f)
-        Matrix.scaleM(modelMatrix, 0, sx, sy, sz)
-        addMeshFaces(sphere, color)
+    private fun startRendering() {
+        if (!isAttachedToWindow || rendering || viewer == null) return
+        rendering = true
+        postFrame()
     }
 
-    private fun drawSegment(start: Vec3, end: Vec3, radiusStart: Float, radiusEnd: Float, color: Int) {
-        val dx = end.x - start.x
-        val dy = end.y - start.y
-        val dz = end.z - start.z
-        val length = sqrt(dx * dx + dy * dy + dz * dz)
-        if (length < 0.0001f) return
-
-        Matrix.setIdentityM(modelMatrix, 0)
-        Matrix.translateM(modelMatrix, 0,
-            (start.x + end.x) * 0.5f,
-            (start.y + end.y) * 0.5f,
-            (start.z + end.z) * 0.5f)
-        val axisX = dz
-        val axisZ = -dx
-        val axisLength = sqrt(axisX * axisX + axisZ * axisZ)
-        val dot = (dy / length).coerceIn(-1f, 1f)
-        val angle = Math.toDegrees(acos(dot).toDouble()).toFloat()
-        if (axisLength > 0.0001f) {
-            Matrix.rotateM(modelMatrix, 0, angle, axisX, 0f, axisZ)
-        } else if (dy < 0f) {
-            Matrix.rotateM(modelMatrix, 0, 180f, 1f, 0f, 0f)
-        }
-        val maximumRadius = max(radiusStart, radiusEnd)
-        Matrix.scaleM(modelMatrix, 0, maximumRadius, length + radiusStart + radiusEnd, maximumRadius)
-        addMeshFaces(capsule, color, radiusStart / maximumRadius, radiusEnd / maximumRadius)
-    }
-
-    private fun addMeshFaces(
-        mesh: Mesh,
-        color: Int,
-        startTaper: Float = 1f,
-        endTaper: Float = startTaper
-    ) {
-        Matrix.multiplyMM(modelViewMatrix, 0, viewMatrix, 0, modelMatrix, 0)
-        val vertexCount = mesh.vertices.size / 6
-        val transformedX = FloatArray(vertexCount)
-        val transformedY = FloatArray(vertexCount)
-        val transformedZ = FloatArray(vertexCount)
-        for (vertexIndex in 0 until vertexCount) {
-            val offset = vertexIndex * 6
-            val along = (mesh.vertices[offset + 1] + 0.5f).coerceIn(0f, 1f)
-            val radialScale = startTaper + (endTaper - startTaper) * along
-            transformPoint[0] = mesh.vertices[offset] * radialScale
-            transformPoint[1] = mesh.vertices[offset + 1]
-            transformPoint[2] = mesh.vertices[offset + 2] * radialScale
-            transformPoint[3] = 1f
-            Matrix.multiplyMV(cameraPoint, 0, modelViewMatrix, 0, transformPoint, 0)
-            transformedX[vertexIndex] = cameraPoint[0]
-            transformedY[vertexIndex] = cameraPoint[1]
-            transformedZ[vertexIndex] = cameraPoint[2]
-        }
-
-        val lightX = -0.38f
-        val lightY = 0.74f
-        val lightZ = 0.55f
-        var index = 0
-        while (index + 2 < mesh.indices.size) {
-            val ia = mesh.indices[index]
-            val ib = mesh.indices[index + 1]
-            val ic = mesh.indices[index + 2]
-            index += 3
-            val ax = transformedX[ia]; val ay = transformedY[ia]; val az = transformedZ[ia]
-            val bx = transformedX[ib]; val by = transformedY[ib]; val bz = transformedZ[ib]
-            val cx = transformedX[ic]; val cy = transformedY[ic]; val cz = transformedZ[ic]
-            val depthA = -az; val depthB = -bz; val depthC = -cz
-            if (depthA <= 0.08f || depthB <= 0.08f || depthC <= 0.08f) continue
-
-            val abx = bx - ax; val aby = by - ay; val abz = bz - az
-            val acx = cx - ax; val acy = cy - ay; val acz = cz - az
-            var nx = aby * acz - abz * acy
-            var ny = abz * acx - abx * acz
-            var nz = abx * acy - aby * acx
-            val normalLength = sqrt(nx * nx + ny * ny + nz * nz)
-            if (normalLength < 0.000001f) continue
-            nx /= normalLength; ny /= normalLength; nz /= normalLength
-            val diffuse = abs(nx * lightX + ny * lightY + nz * lightZ).coerceIn(0f, 1f)
-            val shade = (0.39f + diffuse * 0.61f).coerceIn(0.34f, 1f)
-            val faceColor = shadeColor(color, shade)
-
-            val screenA = projectCamera(ax, ay, az) ?: continue
-            val screenB = projectCamera(bx, by, bz) ?: continue
-            val screenC = projectCamera(cx, cy, cz) ?: continue
-            faces.add(Face((depthA + depthB + depthC) / 3f,
-                screenA.first, screenA.second,
-                screenB.first, screenB.second,
-                screenC.first, screenC.second,
-                faceColor))
+    private fun stopRendering() {
+        rendering = false
+        if (framePosted) {
+            Choreographer.getInstance().removeFrameCallback(frameCallback)
+            framePosted = false
         }
     }
 
-    private fun drawFacesBatched(canvas: Canvas) {
-        if (faces.isEmpty()) return
-        val vertexCount = faces.size * 3
-        val floatCount = vertexCount * 2
-        if (batchVertices.size < floatCount) batchVertices = FloatArray(floatCount)
-        if (batchColors.size < vertexCount) batchColors = IntArray(vertexCount)
-        var vertexOffset = 0
-        var colorOffset = 0
-        faces.forEach { face ->
-            batchVertices[vertexOffset++] = face.x1
-            batchVertices[vertexOffset++] = face.y1
-            batchVertices[vertexOffset++] = face.x2
-            batchVertices[vertexOffset++] = face.y2
-            batchVertices[vertexOffset++] = face.x3
-            batchVertices[vertexOffset++] = face.y3
-            batchColors[colorOffset++] = face.color
-            batchColors[colorOffset++] = face.color
-            batchColors[colorOffset++] = face.color
-        }
-        paint.color = Color.WHITE
-        canvas.drawVertices(Canvas.VertexMode.TRIANGLES, vertexCount,
-            batchVertices, 0, null, 0, batchColors, 0, null, 0, 0, paint)
-    }
-
-    private fun shadeColor(color: Int, shade: Float): Int = Color.rgb(
-        (Color.red(color) * shade).toInt().coerceIn(0, 255),
-        (Color.green(color) * shade).toInt().coerceIn(0, 255),
-        (Color.blue(color) * shade).toInt().coerceIn(0, 255)
-    )
-
-    private fun project(point: Vec3): Pair<Float, Float>? {
-        transformPoint[0] = point.x
-        transformPoint[1] = point.y
-        transformPoint[2] = point.z
-        transformPoint[3] = 1f
-        Matrix.multiplyMV(cameraPoint, 0, viewMatrix, 0, transformPoint, 0)
-        return projectCamera(cameraPoint[0], cameraPoint[1], cameraPoint[2])
-    }
-
-    private fun projectCamera(x: Float, y: Float, z: Float): Pair<Float, Float>? {
-        val depth = -z
-        if (depth <= 0.08f) return null
-        val screenX = width * 0.5f + x * focalLength / depth
-        val screenY = height * 0.5f - y * focalLength / depth
-        return Pair(screenX, screenY)
-    }
-
-    private fun drawJointHandles(canvas: Canvas) {
-        val radius = 4.3f * density
-        val ringRadius = 10.5f * density
-        jointHandles.values.forEach { handle ->
-            if (!handle.visible) return@forEach
-            val selected = handle.key == selectedJoint
-            paint.style = Paint.Style.FILL
-            paint.color = if (selected) selectedTint else Color.argb(205, 236, 242, 247)
-            canvas.drawCircle(handle.screenX, handle.screenY,
-                if (selected) radius + 1.8f * density else radius, paint)
-            if (selected) {
-                paint.style = Paint.Style.STROKE
-                paint.strokeWidth = 2.2f * density
-                paint.color = selectedTint
-                canvas.drawCircle(handle.screenX, handle.screenY, ringRadius, paint)
-            }
-        }
-        paint.style = Paint.Style.FILL
-    }
-
-    private fun jointLabel(key: String): String = when (key) {
-        "head" -> "Cabeza"
-        "shoulderL" -> "Hombro izquierdo"
-        "elbowL" -> "Codo izquierdo"
-        "shoulderR" -> "Hombro derecho"
-        "elbowR" -> "Codo derecho"
-        "hipL" -> "Cadera izquierda"
-        "kneeL" -> "Rodilla izquierda"
-        "hipR" -> "Cadera derecha"
-        "kneeR" -> "Rodilla derecha"
-        else -> key
-    }
-
-    private fun rotationPanelBounds(): FloatArray {
-        val panelWidth = 224f * density
-        val panelHeight = 139f * density
-        val left = max(8f * density, width - panelWidth - 16f * density)
-        val top = 68f * density
-        return floatArrayOf(left, top, left + panelWidth, top + panelHeight)
-    }
-
-    private fun drawRotationPanel(canvas: Canvas) {
-        val joint = selectedJoint ?: return
-        val bounds = rotationPanelBounds()
-        val left = bounds[0]; val top = bounds[1]
-        val right = bounds[2]; val bottom = bounds[3]
-        paint.style = Paint.Style.FILL
-        paint.color = Color.argb(224, 29, 34, 41)
-        canvas.drawRoundRect(left, top, right, bottom, 12f * density, 12f * density, paint)
-        paint.color = Color.argb(255, 67, 76, 87)
-        canvas.drawRoundRect(left, top, right, top + 29f * density, 10f * density, 10f * density, paint)
-
-        paint.color = Color.WHITE
-        paint.textSize = 11.5f * density
-        paint.typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
-        canvas.drawText(jointLabel(joint), left + 12f * density, top + 19f * density, paint)
-        paint.color = Color.rgb(181, 192, 203)
-        paint.textSize = 8.2f * density
-        canvas.drawText("ROTACIÓN XYZ", left + 12f * density, top + 41f * density, paint)
-
-        val rotations = rotation(joint)
-        val values = floatArrayOf(rotations.x, rotations.y, rotations.z)
-        val colors = intArrayOf(axisXColor, axisYColor, axisZColor)
-        val labels = charArrayOf('X', 'Y', 'Z')
-        val trackStart = left + 43f * density
-        val trackEnd = left + 169f * density
-        for (index in 0..2) {
-            val centerY = top + (62f + index * 24f) * density
-            paint.color = colors[index]
-            paint.textSize = 10.5f * density
-            paint.typeface = android.graphics.Typeface.create("sans-serif-bold", android.graphics.Typeface.NORMAL)
-            canvas.drawText(labels[index].toString(), left + 13f * density, centerY + 3.5f * density, paint)
-
-            paint.color = Color.rgb(92, 101, 111)
-            paint.strokeWidth = 3f * density
-            canvas.drawLine(trackStart, centerY, trackEnd, centerY, paint)
-            paint.color = Color.rgb(139, 150, 162)
-            paint.strokeWidth = 1f * density
-            canvas.drawLine((trackStart + trackEnd) * 0.5f, centerY - 6f * density,
-                (trackStart + trackEnd) * 0.5f, centerY + 6f * density, paint)
-
-            val normalized = ((values[index] + 180f) / 360f).coerceIn(0f, 1f)
-            val knobX = trackStart + normalized * (trackEnd - trackStart)
-            paint.color = colors[index]
-            paint.style = Paint.Style.FILL
-            canvas.drawCircle(knobX, centerY, 6f * density, paint)
-            paint.color = Color.WHITE
-            paint.textSize = 9f * density
-            paint.typeface = android.graphics.Typeface.create("sans-serif", android.graphics.Typeface.NORMAL)
-            val valueText = values[index].toInt().toString() + "°"
-            canvas.drawText(valueText, left + 178f * density, centerY + 3.2f * density, paint)
+    private fun postFrame() {
+        if (rendering && !framePosted) {
+            framePosted = true
+            Choreographer.getInstance().postFrameCallback(frameCallback)
         }
     }
 
-    private fun updateRotationFromControl(axis: Char, x: Float) {
-        val joint = selectedJoint ?: return
-        val bounds = rotationPanelBounds()
-        val trackStart = bounds[0] + 43f * density
-        val trackEnd = bounds[0] + 169f * density
-        val normalized = ((x - trackStart) / (trackEnd - trackStart)).coerceIn(0f, 1f)
-        val value = normalized * 360f - 180f
-        val old = rotation(joint)
-        jointRotations[joint] = when (axis) {
-            'X' -> old.copy(x = value)
-            'Y' -> old.copy(y = value)
-            else -> old.copy(z = value)
-        }
-        invalidate()
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        post { ensureViewer() }
     }
 
-    private fun hitRotationAxis(x: Float, y: Float): Char? {
-        if (selectedJoint == null) return null
-        val bounds = rotationPanelBounds()
-        if (x < bounds[0] || x > bounds[2] || y < bounds[1] + 48f * density ||
-            y > bounds[1] + 128f * density) return null
-        val row = ((y - (bounds[1] + 50f * density)) / (24f * density)).toInt()
-        return when (row) {
-            0 -> 'X'
-            1 -> 'Y'
-            2 -> 'Z'
-            else -> null
-        }
+    override fun onDetachedFromWindow() {
+        stopRendering()
+        // ModelViewer destroys its engine through its TextureView detach listener.
+        viewer = null
+        modelLoaded = false
+        bones.clear()
+        baseTransforms.clear()
+        rotations.clear()
+        super.onDetachedFromWindow()
     }
 
-    private fun drawGestureHint(canvas: Canvas) {
-        val text = if (selectedJoint == null) {
-            "Toca una articulación para seleccionarla · arrastra fuera del modelo para girar"
-        } else {
-            "Arrastra el hueso para posar o ajusta sus ejes XYZ"
-        }
-        paint.color = Color.argb(155, 24, 29, 35)
-        paint.textSize = 9.5f * density
-        paint.typeface = android.graphics.Typeface.create("sans-serif", android.graphics.Typeface.NORMAL)
-        val textWidth = paint.measureText(text)
-        val left = max(8f * density, width * 0.5f - textWidth * 0.5f)
-        val top = height - 17f * density
-        paint.color = Color.argb(112, 20, 24, 30)
-        canvas.drawRoundRect(left - 8f * density, top - 12f * density,
-            min(width - 6f * density, left + textWidth + 8f * density), top + 5f * density,
-            7f * density, 7f * density, paint)
-        paint.color = Color.argb(225, 244, 247, 250)
-        canvas.drawText(text, left, top, paint)
+    override fun onVisibilityChanged(changedView: android.view.View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (visibility == VISIBLE && isShown) startRendering() else if (!isShown) stopRendering()
     }
 
-    private fun hitJoint(x: Float, y: Float): String? {
-        val radius = 34f * density
-        var best: String? = null
-        var bestDistance = radius * radius
-        jointHandles.values.forEach { handle ->
-            if (!handle.visible) return@forEach
-            val dx = x - handle.screenX
-            val dy = y - handle.screenY
-            val distance = dx * dx + dy * dy
-            if (distance < bestDistance) {
-                bestDistance = distance
-                best = handle.key
-            }
-        }
-        return best
+    fun resetCamera() {
+        viewer?.resetToDefaultState()
+        overlay.invalidate()
     }
 
     private fun isStylusEvent(event: MotionEvent): Boolean {
         if (event.isFromSource(InputDevice.SOURCE_STYLUS)) return true
-        for (index in 0 until event.pointerCount) {
-            val type = event.getToolType(index)
+        for (i in 0 until event.pointerCount) {
+            val type = event.getToolType(i)
             if (type == MotionEvent.TOOL_TYPE_STYLUS || type == MotionEvent.TOOL_TYPE_ERASER) return true
         }
         return false
     }
 
-    override fun onTouchEvent(event: MotionEvent): Boolean {
-        val stylusEvent = isStylusEvent(event)
-        if (stylusEvent && !stylusManipulationEnabled) return false
+    private fun updateBoneScreenPositions() {
+        val current = viewer ?: return
+        val asset = current.asset ?: return
+        val tm = current.engine.transformManager
+        val p = current.camera.getProjectionMatrix(DoubleArray(16))
+        val v = current.camera.getViewMatrix(DoubleArray(16))
+        for (i in 0 until 16) {
+            projection[i] = p[i].toFloat()
+            viewMatrix[i] = v[i].toFloat()
+        }
+        Matrix.multiplyMM(viewProjection, 0, projection, 0, viewMatrix, 0)
+        bones.values.forEach { bone ->
+            if (!tm.hasComponent(bone.entity)) {
+                bone.visible = false
+                return@forEach
+            }
+            tm.getWorldTransform(tm.getInstance(bone.entity), worldMatrix)
+            val point = floatArrayOf(worldMatrix[12], worldMatrix[13], worldMatrix[14], 1f)
+            Matrix.multiplyMV(clip, 0, viewProjection, 0, point, 0)
+            val w = clip[3]
+            if (w <= 0.001f) {
+                bone.visible = false
+            } else {
+                val nx = clip[0] / w
+                val ny = clip[1] / w
+                bone.sx = (nx + 1f) * width * 0.5f
+                bone.sy = (1f - ny) * height * 0.5f
+                bone.visible = bone.sx >= -30f * density && bone.sx <= width + 30f * density &&
+                    bone.sy >= -30f * density && bone.sy <= height + 30f * density
+            }
+        }
+    }
+
+    private fun boneName(name: String): String {
+        var s = name.substringAfter(':')
+        s = s.replace("Left", "Izq. ").replace("Right", "Der. ")
+            .replace("UpLeg", "Muslo").replace("ForeArm", "Antebrazo")
+            .replace("Shoulder", "Hombro").replace("Arm", "Brazo")
+            .replace("Hand", "Mano").replace("Foot", "Pie")
+            .replace("Hips", "Cadera").replace("Spine", "Columna ")
+            .replace("Neck", "Cuello").replace("Head", "Cabeza")
+        return s.replace(Regex("([a-z])([A-Z])"), "$1 $2").trim()
+    }
+
+    private fun isMainBone(name: String): Boolean {
+        return name.substringAfter(':') in setOf(
+            "Hips", "Spine", "Spine1", "Spine2", "Neck", "Head",
+            "LeftShoulder", "LeftArm", "LeftForeArm", "RightShoulder", "RightArm", "RightForeArm",
+            "LeftUpLeg", "LeftLeg", "LeftFoot", "RightUpLeg", "RightLeg", "RightFoot"
+        )
+    }
+
+    private fun hitBone(x: Float, y: Float): Bone? {
+        val radius = 23f * density
+        var hit: Bone? = null
+        var best = radius * radius
+        bones.values.forEach { bone ->
+            if (!bone.visible || (!showSkeleton && !isMainBone(bone.name))) return@forEach
+            val dx = x - bone.sx
+            val dy = y - bone.sy
+            val d = dx * dx + dy * dy
+            if (d < best) { best = d; hit = bone }
+        }
+        return hit
+    }
+
+    private fun applyBoneRotation(name: String, value: Rotation) {
+        val current = viewer ?: return
+        val bone = bones[name] ?: return
+        val base = baseTransforms[name] ?: return
+        val tm = current.engine.transformManager
+        if (!tm.hasComponent(bone.entity)) return
+
+        val rx = FloatArray(16)
+        val ry = FloatArray(16)
+        val rz = FloatArray(16)
+        val temp = FloatArray(16)
+        val delta = FloatArray(16)
+        val result = FloatArray(16)
+        Matrix.setRotateM(rx, 0, value.x, 1f, 0f, 0f)
+        Matrix.setRotateM(ry, 0, value.y, 0f, 1f, 0f)
+        Matrix.setRotateM(rz, 0, value.z, 0f, 0f, 1f)
+        Matrix.multiplyMM(temp, 0, ry, 0, rx, 0)
+        Matrix.multiplyMM(delta, 0, rz, 0, temp, 0)
+        Matrix.multiplyMM(result, 0, base, 0, delta, 0)
+        tm.setTransform(tm.getInstance(bone.entity), result)
+        current.animator?.updateBoneMatrices()
+        rotations[name] = value
+        overlay.invalidate()
+    }
+
+    private fun updateAxis(axis: Char, x: Float) {
+        val name = selectedBone ?: return
+        val bounds = overlay.rotationPanelBounds()
+        val start = bounds[0] + 70f * density
+        val end = bounds[0] + 196f * density
+        val amount = ((x - start) / (end - start)).coerceIn(0f, 1f)
+        val degrees = amount * 360f - 180f
+        val old = rotations[name] ?: Rotation()
+        val next = when (axis) {
+            'X' -> old.copy(x = degrees)
+            'Y' -> old.copy(y = degrees)
+            else -> old.copy(z = degrees)
+        }
+        applyBoneRotation(name, next)
+    }
+
+    private fun handleOverlayTouch(event: MotionEvent): Boolean {
+        val stylus = isStylusEvent(event)
+        if (stylus && !stylusManipulationEnabled) return false
 
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                multiTouchActive = false
-                activeControlAxis = null
-                val controlAxis = hitRotationAxis(event.x, event.y)
-                if (controlAxis != null) {
-                    activeControlAxis = controlAxis
-                    updateRotationFromControl(controlAxis, event.x)
+                val x = event.x
+                val y = event.y
+                if (overlay.isImportHit(x, y)) {
+                    onRequestModelImport?.invoke()
                     return true
                 }
-
-                val joint = hitJoint(event.x, event.y)
-                activeJoint = joint
-                if (joint != null) {
-                    selectedJoint = joint
-                } else {
-                    selectedJoint = null
-                    val now = event.eventTime
-                    if (now - lastTapUptime < 280L) resetCamera()
-                    lastTapUptime = now
+                if (overlay.isSkeletonHit(x, y)) {
+                    showSkeleton = !showSkeleton
+                    overlay.invalidate()
+                    return true
                 }
-                lastTouchX = event.x
-                lastTouchY = event.y
-                invalidate()
+                val axis = overlay.hitAxis(x, y)
+                if (axis != null) {
+                    activeAxis = axis
+                    updateAxis(axis, x)
+                    return true
+                }
+                val bone = hitBone(x, y)
+                if (bone != null) {
+                    selectedBone = bone.name
+                    activeBone = bone.name
+                    lastX = x
+                    lastY = y
+                    overlay.invalidate()
+                    return true
+                }
+                selectedBone = null
+                activeBone = null
+                activeAxis = null
+                viewer?.onTouchEvent(event)
+                overlay.invalidate()
                 return true
             }
-
             MotionEvent.ACTION_POINTER_DOWN -> {
-                multiTouchActive = true
-                activeJoint = null
-                activeControlAxis = null
-                if (event.pointerCount >= 2) {
-                    previousPointerDistance = pointerDistance(event)
-                    previousPointerCenterX = (event.getX(0) + event.getX(1)) * 0.5f
-                    previousPointerCenterY = (event.getY(0) + event.getY(1)) * 0.5f
-                }
-                invalidate()
+                activeBone = null
+                activeAxis = null
+                selectedBone = null
+                viewer?.onTouchEvent(event)
+                overlay.invalidate()
                 return true
             }
-
             MotionEvent.ACTION_MOVE -> {
-                if (activeControlAxis != null) {
-                    updateRotationFromControl(activeControlAxis!!, event.x)
-                } else if (event.pointerCount >= 2) {
-                    val currentDistance = pointerDistance(event)
-                    if (previousPointerDistance > 1f && currentDistance > 1f) {
-                        cameraDistance = (cameraDistance * previousPointerDistance / currentDistance).coerceIn(2.0f, 7.2f)
-                    }
-                    val centerX = (event.getX(0) + event.getX(1)) * 0.5f
-                    val centerY = (event.getY(0) + event.getY(1)) * 0.5f
-                    val deltaX = centerX - previousPointerCenterX
-                    val deltaY = centerY - previousPointerCenterY
-                    val worldPerPixel = cameraDistance / max(1f, focalLength)
-                    targetX -= deltaX * worldPerPixel
-                    targetY += deltaY * worldPerPixel
-                    previousPointerDistance = currentDistance
-                    previousPointerCenterX = centerX
-                    previousPointerCenterY = centerY
-                    multiTouchActive = true
-                } else if (!multiTouchActive) {
-                    val deltaX = event.x - lastTouchX
-                    val deltaY = event.y - lastTouchY
-                    val joint = activeJoint
-                    if (joint != null) {
-                        val old = rotation(joint)
-                        jointRotations[joint] = old.copy(
-                            x = (old.x - deltaY * 0.62f).coerceIn(-180f, 180f),
-                            z = (old.z + deltaX * 0.62f).coerceIn(-180f, 180f)
-                        )
+                val axis = activeAxis
+                if (axis != null) {
+                    updateAxis(axis, event.x)
+                } else {
+                    val name = activeBone
+                    if (name != null && event.pointerCount == 1) {
+                        val dx = event.x - lastX
+                        val dy = event.y - lastY
+                        val old = rotations[name] ?: Rotation()
+                        applyBoneRotation(name, old.copy(
+                            x = (old.x - dy * 0.72f).coerceIn(-180f, 180f),
+                            z = (old.z + dx * 0.72f).coerceIn(-180f, 180f)
+                        ))
+                        lastX = event.x
+                        lastY = event.y
                     } else {
-                        cameraYaw = (cameraYaw + deltaX * 0.58f) % 360f
-                        cameraPitch = (cameraPitch + deltaY * 0.48f).coerceIn(-65f, 65f)
+                        viewer?.onTouchEvent(event)
                     }
-                    lastTouchX = event.x
-                    lastTouchY = event.y
                 }
-                invalidate()
+                overlay.invalidate()
                 return true
             }
-
             MotionEvent.ACTION_POINTER_UP -> {
-                multiTouchActive = false
-                activeJoint = null
-                activeControlAxis = null
-                val remainingIndex = if (event.actionIndex == 0) 1 else 0
-                if (remainingIndex < event.pointerCount) {
-                    lastTouchX = event.getX(remainingIndex)
-                    lastTouchY = event.getY(remainingIndex)
-                }
-                invalidate()
+                viewer?.onTouchEvent(event)
+                activeBone = null
+                activeAxis = null
                 return true
             }
-
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                activeJoint = null
-                activeControlAxis = null
-                multiTouchActive = false
-                invalidate()
+                activeBone = null
+                activeAxis = null
                 return true
             }
         }
         return true
     }
 
-    private fun pointerDistance(event: MotionEvent): Float {
-        if (event.pointerCount < 2) return 0f
-        val dx = event.getX(0) - event.getX(1)
-        val dy = event.getY(0) - event.getY(1)
-        return sqrt(dx * dx + dy * dy)
-    }
+    private inner class OverlayView(context: Context) : android.view.View(context) {
+        private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+        private var importBounds = FloatArray(4)
+        private var skeletonBounds = FloatArray(4)
+        private val axisColors = intArrayOf(
+            Color.rgb(238, 83, 80), Color.rgb(90, 205, 130), Color.rgb(84, 153, 250)
+        )
 
-    fun resetCamera() {
-        cameraYaw = -18f
-        cameraPitch = 5f
-        cameraDistance = 3.55f
-        targetX = 0f
-        targetY = 0.04f
-        targetZ = 0f
-        invalidate()
-    }
+        init { setLayerType(android.view.View.LAYER_TYPE_SOFTWARE, null) }
 
-    private data class Mesh(val vertices: FloatArray, val indices: IntArray) {
-        companion object {
-            fun createSphere(): Mesh {
-                val rows = 18
-                val columns = 28
-                val vertices = ArrayList<Float>((rows + 1) * (columns + 1) * 6)
-                val indices = ArrayList<Int>(rows * columns * 6)
-                for (row in 0..rows) {
-                    val v = row.toFloat() / rows
-                    val latitude = (v - 0.5f) * Math.PI.toFloat()
-                    val ring = cos(latitude)
-                    val y = sin(latitude)
-                    for (column in 0..columns) {
-                        val longitude = column.toFloat() / columns * (Math.PI * 2.0).toFloat()
-                        val x = ring * cos(longitude)
-                        val z = ring * sin(longitude)
-                        vertices.add(x); vertices.add(y); vertices.add(z)
-                        vertices.add(x); vertices.add(y); vertices.add(z)
-                    }
-                }
-                for (row in 0 until rows) {
-                    for (column in 0 until columns) {
-                        val first = row * (columns + 1) + column
-                        val second = first + columns + 1
-                        indices.add(first); indices.add(second); indices.add(first + 1)
-                        indices.add(second); indices.add(second + 1); indices.add(first + 1)
-                    }
-                }
-                return Mesh(vertices.toFloatArray(), indices.toIntArray())
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            if (!modelLoaded) {
+                drawEmptyState(canvas)
+                drawTopButtons(canvas)
+                return
             }
+            drawGroundGrid(canvas)
+            if (showSkeleton) drawSkeleton(canvas)
+            drawBoneHandles(canvas)
+            drawTopButtons(canvas)
+            drawRotationPanel(canvas)
+            drawHint(canvas)
+        }
 
-            fun createCapsule(): Mesh {
-                val rows = 18
-                val columns = 24
-                val vertices = ArrayList<Float>((rows + 1) * (columns + 1) * 6)
-                val indices = ArrayList<Int>(rows * columns * 6)
-                for (row in 0..rows) {
-                    val t = row.toFloat() / rows
-                    val y = t - 0.5f
-                    val capRadius = when {
-                        t < 0.22f -> sqrt(max(0f, 1f - ((0.22f - t) / 0.22f) * ((0.22f - t) / 0.22f)))
-                        t > 0.78f -> sqrt(max(0f, 1f - ((t - 0.78f) / 0.22f) * ((t - 0.78f) / 0.22f)))
-                        else -> 1f
-                    }
-                    for (column in 0..columns) {
-                        val angle = column.toFloat() / columns * (Math.PI * 2.0).toFloat()
-                        val x = cos(angle) * capRadius
-                        val z = sin(angle) * capRadius
-                        vertices.add(x); vertices.add(y); vertices.add(z)
-                        vertices.add(x); vertices.add(0f); vertices.add(z)
-                    }
-                }
-                for (row in 0 until rows) {
-                    for (column in 0 until columns) {
-                        val first = row * (columns + 1) + column
-                        val second = first + columns + 1
-                        indices.add(first); indices.add(first + 1); indices.add(second)
-                        indices.add(first + 1); indices.add(second + 1); indices.add(second)
-                    }
-                }
-                return Mesh(vertices.toFloatArray(), indices.toIntArray())
+        private fun project(x: Float, y: Float, z: Float): Pair<Float, Float>? {
+            val point = floatArrayOf(x, y, z, 1f)
+            val result = FloatArray(4)
+            Matrix.multiplyMV(result, 0, viewProjection, 0, point, 0)
+            if (result[3] <= 0.001f) return null
+            return Pair(
+                (result[0] / result[3] + 1f) * width * 0.5f,
+                (1f - result[1] / result[3]) * height * 0.5f
+            )
+        }
+
+        private fun drawGroundGrid(canvas: Canvas) {
+            p.style = Paint.Style.STROKE
+            p.strokeWidth = 0.8f * density
+            p.color = Color.argb(78, 188, 207, 225)
+            val y = -1.02f
+            var x = -1.5f
+            while (x <= 1.501f) {
+                val a = project(x, y, -5.55f)
+                val b = project(x, y, -2.45f)
+                if (a != null && b != null) canvas.drawLine(a.first, a.second, b.first, b.second, p)
+                x += 0.25f
             }
+            var z = -5.55f
+            while (z <= -2.449f) {
+                val a = project(-1.5f, y, z)
+                val b = project(1.5f, y, z)
+                if (a != null && b != null) canvas.drawLine(a.first, a.second, b.first, b.second, p)
+                z += 0.25f
+            }
+            p.style = Paint.Style.FILL
+        }
 
-            fun createBody(): Mesh {
-                val profiles = arrayOf(
-                    floatArrayOf(-0.35f, 0.18f, 0.125f),
-                    floatArrayOf(-0.31f, 0.225f, 0.15f),
-                    floatArrayOf(-0.24f, 0.265f, 0.165f),
-                    floatArrayOf(-0.15f, 0.285f, 0.17f),
-                    floatArrayOf(-0.05f, 0.278f, 0.165f),
-                    floatArrayOf(0.06f, 0.25f, 0.15f),
-                    floatArrayOf(0.18f, 0.238f, 0.148f),
-                    floatArrayOf(0.30f, 0.252f, 0.155f),
-                    floatArrayOf(0.42f, 0.286f, 0.17f),
-                    floatArrayOf(0.53f, 0.321f, 0.175f),
-                    floatArrayOf(0.62f, 0.34f, 0.162f),
-                    floatArrayOf(0.69f, 0.302f, 0.138f),
-                    floatArrayOf(0.745f, 0.18f, 0.11f),
-                    floatArrayOf(0.775f, 0.105f, 0.092f)
-                )
-                val ringCount = 28
-                val columns = 36
-                val vertices = ArrayList<Float>(ringCount * (columns + 1) * 6)
-                val indices = ArrayList<Int>((ringCount - 1) * columns * 6)
-                for (row in 0 until ringCount) {
-                    val normalized = row.toFloat() / (ringCount - 1)
-                    val profilePosition = normalized * (profiles.size - 1)
-                    val profileIndex = profilePosition.toInt().coerceAtMost(profiles.size - 2)
-                    val blend = profilePosition - profileIndex
-                    val y = profiles[profileIndex][0] +
-                        (profiles[profileIndex + 1][0] - profiles[profileIndex][0]) * blend
-                    val rx = profiles[profileIndex][1] +
-                        (profiles[profileIndex + 1][1] - profiles[profileIndex][1]) * blend
-                    val rz = profiles[profileIndex][2] +
-                        (profiles[profileIndex + 1][2] - profiles[profileIndex][2]) * blend
-                    for (column in 0..columns) {
-                        val angle = column.toFloat() / columns * (Math.PI * 2.0).toFloat()
-                        val x = cos(angle) * rx
-                        val z = sin(angle) * rz
-                        vertices.add(x); vertices.add(y); vertices.add(z)
-                        vertices.add(cos(angle)); vertices.add(0f); vertices.add(sin(angle))
-                    }
+        private fun drawEmptyState(canvas: Canvas) {
+            p.color = Color.argb(170, 18, 24, 31)
+            canvas.drawRoundRect(18f * density, 60f * density, width - 18f * density,
+                126f * density, 12f * density, 12f * density, p)
+            p.color = Color.WHITE
+            p.textSize = 15f * density
+            p.typeface = android.graphics.Typeface.create("sans-serif-medium", 0)
+            canvas.drawText("VISUALIZADOR 3D", 32f * density, 88f * density, p)
+            p.color = Color.rgb(195, 207, 220)
+            p.textSize = 10.5f * density
+            p.typeface = android.graphics.Typeface.create("sans-serif", 0)
+            canvas.drawText("Carga un personaje GLB con esqueleto para comenzar.", 32f * density, 111f * density, p)
+        }
+
+        private fun setButtonBounds() {
+            val l = 12f * density
+            val t = 12f * density
+            importBounds = floatArrayOf(l, t, l + 132f * density, t + 34f * density)
+            skeletonBounds = floatArrayOf(importBounds[2] + 8f * density, t,
+                importBounds[2] + 110f * density, t + 34f * density)
+        }
+
+        private fun drawTopButtons(canvas: Canvas) {
+            setButtonBounds()
+            p.style = Paint.Style.FILL
+            p.color = Color.argb(225, 32, 41, 51)
+            canvas.drawRoundRect(importBounds[0], importBounds[1], importBounds[2], importBounds[3],
+                7f * density, 7f * density, p)
+            p.color = Color.argb(if (showSkeleton) 245 else 184, 44, 56, 69)
+            canvas.drawRoundRect(skeletonBounds[0], skeletonBounds[1], skeletonBounds[2],
+                skeletonBounds[3], 7f * density, 7f * density, p)
+            p.color = Color.WHITE
+            p.textSize = 10f * density
+            p.typeface = android.graphics.Typeface.create("sans-serif-medium", 0)
+            canvas.drawText(if (modelLoaded) "CAMBIAR MODELO" else "CARGAR MODELO",
+                importBounds[0] + 10f * density, importBounds[1] + 22f * density, p)
+            canvas.drawText(if (showSkeleton) "OCULTAR RIG" else "MOSTRAR RIG",
+                skeletonBounds[0] + 10f * density, skeletonBounds[1] + 22f * density, p)
+        }
+
+        private fun drawSkeleton(canvas: Canvas) {
+            p.style = Paint.Style.STROKE
+            p.strokeWidth = 1.3f * density
+            p.color = Color.argb(190, 42, 206, 229)
+            bones.values.forEach { bone ->
+                if (!bone.visible) return@forEach
+                val parent = bones.values.firstOrNull { it.entity == bone.parentEntity }
+                if (parent != null && parent.visible) {
+                    canvas.drawLine(bone.sx, bone.sy, parent.sx, parent.sy, p)
                 }
-                for (row in 0 until ringCount - 1) {
-                    for (column in 0 until columns) {
-                        val first = row * (columns + 1) + column
-                        val second = first + columns + 1
-                        indices.add(first); indices.add(second); indices.add(first + 1)
-                        indices.add(second); indices.add(second + 1); indices.add(first + 1)
-                    }
+            }
+            p.style = Paint.Style.FILL
+        }
+
+        private fun drawBoneHandles(canvas: Canvas) {
+            bones.values.forEach { bone ->
+                if (!bone.visible || (!showSkeleton && !isMainBone(bone.name))) return@forEach
+                val selected = bone.name == selectedBone
+                p.color = if (selected) Color.rgb(255, 185, 75)
+                    else if (showSkeleton) Color.argb(215, 225, 244, 250)
+                    else Color.argb(190, 210, 221, 232)
+                canvas.drawCircle(bone.sx, bone.sy,
+                    if (selected) 6f * density else if (showSkeleton) 3.2f * density else 4f * density, p)
+                if (selected) {
+                    p.style = Paint.Style.STROKE
+                    p.strokeWidth = 2f * density
+                    canvas.drawCircle(bone.sx, bone.sy, 12f * density, p)
+                    p.style = Paint.Style.FILL
                 }
-                return Mesh(vertices.toFloatArray(), indices.toIntArray())
             }
         }
+
+        fun rotationPanelBounds(): FloatArray {
+            val panelWidth = 252f * density
+            val panelHeight = 139f * density
+            val left = max(8f * density, width - panelWidth - 14f * density)
+            val top = 58f * density
+            return floatArrayOf(left, top, left + panelWidth, top + panelHeight)
+        }
+
+        private fun drawRotationPanel(canvas: Canvas) {
+            val name = selectedBone ?: return
+            val b = rotationPanelBounds()
+            val l = b[0]
+            val t = b[1]
+            val r = b[2]
+            p.style = Paint.Style.FILL
+            p.color = Color.argb(228, 24, 30, 38)
+            canvas.drawRoundRect(l, t, r, t + 139f * density, 11f * density, 11f * density, p)
+            p.color = Color.argb(255, 55, 68, 82)
+            canvas.drawRoundRect(l, t, r, t + 30f * density, 10f * density, 10f * density, p)
+            p.color = Color.WHITE
+            p.textSize = 11.5f * density
+            p.typeface = android.graphics.Typeface.create("sans-serif-medium", 0)
+            canvas.drawText(boneName(name), l + 12f * density, t + 20f * density, p)
+            p.color = Color.rgb(180, 194, 208)
+            p.textSize = 8.4f * density
+            canvas.drawText("ROTACIÓN LOCAL · GRADOS", l + 12f * density, t + 43f * density, p)
+
+            val rot = rotations[name] ?: Rotation()
+            val values = floatArrayOf(rot.x, rot.y, rot.z)
+            val labels = charArrayOf('X', 'Y', 'Z')
+            val start = l + 70f * density
+            val end = l + 196f * density
+            for (i in 0..2) {
+                val cy = t + (65f + i * 25f) * density
+                p.color = axisColors[i]
+                p.textSize = 10f * density
+                p.typeface = android.graphics.Typeface.create("sans-serif-bold", 0)
+                canvas.drawText(labels[i].toString(), l + 15f * density, cy + 3.5f * density, p)
+                p.style = Paint.Style.STROKE
+                p.strokeWidth = 3f * density
+                p.color = Color.rgb(88, 100, 114)
+                canvas.drawLine(start, cy, end, cy, p)
+                p.strokeWidth = 1f * density
+                p.color = Color.rgb(159, 171, 184)
+                canvas.drawLine((start + end) * 0.5f, cy - 5f * density,
+                    (start + end) * 0.5f, cy + 5f * density, p)
+                p.style = Paint.Style.FILL
+                val marker = start + ((values[i] + 180f) / 360f).coerceIn(0f, 1f) * (end - start)
+                p.color = axisColors[i]
+                canvas.drawCircle(marker, cy, 5.8f * density, p)
+                p.color = Color.WHITE
+                p.textSize = 9f * density
+                p.typeface = android.graphics.Typeface.create("sans-serif", 0)
+                canvas.drawText(values[i].toInt().toString() + "°",
+                    l + 204f * density, cy + 3f * density, p)
+            }
+        }
+
+        private fun drawHint(canvas: Canvas) {
+            val text = if (selectedBone != null) {
+                "Seleccionado: " + boneName(selectedBone!!) + " · ajusta XYZ o arrastra el hueso"
+            } else {
+                "Arrastra para orbitar · pellizca para zoom · toca una articulación para seleccionarla"
+            }
+            p.color = Color.argb(155, 19, 25, 32)
+            p.textSize = 9.5f * density
+            p.typeface = android.graphics.Typeface.create("sans-serif", 0)
+            val tw = p.measureText(text)
+            val left = max(8f * density, width * 0.5f - tw * 0.5f)
+            val top = height - 17f * density
+            canvas.drawRoundRect(left - 8f * density, top - 13f * density,
+                min(width - 6f * density, left + tw + 8f * density), top + 5f * density,
+                7f * density, 7f * density, p)
+            p.color = Color.WHITE
+            canvas.drawText(text, left, top, p)
+        }
+
+        fun isImportHit(x: Float, y: Float): Boolean {
+            setButtonBounds()
+            return x >= importBounds[0] && x <= importBounds[2] &&
+                y >= importBounds[1] && y <= importBounds[3]
+        }
+
+        fun isSkeletonHit(x: Float, y: Float): Boolean {
+            setButtonBounds()
+            return x >= skeletonBounds[0] && x <= skeletonBounds[2] &&
+                y >= skeletonBounds[1] && y <= skeletonBounds[3]
+        }
+
+        fun hitAxis(x: Float, y: Float): Char? {
+            if (selectedBone == null) return null
+            val b = rotationPanelBounds()
+            if (x < b[0] || x > b[2]) return null
+            val relativeY = y - b[1]
+            if (relativeY < 52f * density || relativeY > 124f * density) return null
+            val row = ((relativeY - 52f * density) / (25f * density)).toInt()
+            return when (row) { 0 -> 'X'; 1 -> 'Y'; 2 -> 'Z'; else -> null }
+        }
+
+        override fun onTouchEvent(event: MotionEvent): Boolean = handleOverlayTouch(event)
+    }
+
+    companion object {
+        init { Filament.init() }
     }
 }
