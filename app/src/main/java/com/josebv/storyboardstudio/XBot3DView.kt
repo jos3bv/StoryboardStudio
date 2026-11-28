@@ -447,7 +447,7 @@ class XBot3DView(context: Context) : FrameLayout(context) {
         if (jointEntities.isEmpty() || modelSurface.width <= 0 || modelSurface.height <= 0) return
         val tm = viewer.engine.transformManager
         val viewMatrix = viewer.camera.getViewMatrix(FloatArray(16))
-        val projectionMatrix = viewer.camera.getProjectionMatrix(FloatArray(16))
+        val projectionMatrix = viewer.camera.getProjectionMatrix(DoubleArray(16)).map { it.toFloat() }.toFloatArray()
         val viewProjection = FloatArray(16)
         Matrix.multiplyMM(viewProjection, 0, projectionMatrix, 0, viewMatrix, 0)
 
