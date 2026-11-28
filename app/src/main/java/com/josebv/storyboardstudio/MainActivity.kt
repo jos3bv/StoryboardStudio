@@ -736,18 +736,9 @@ class MainActivity : Activity() {
         }
 
         val toolButtons = mutableListOf<Button>()
-        fun applySquareToolFrame(button: Button) {
-            button.background = android.graphics.drawable.GradientDrawable().apply {
-                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
-                setColor(Color.TRANSPARENT)
-                setStroke(dp(1), Color.argb(105, 210, 210, 210))
-                cornerRadius = dp(2).toFloat()
-            }
-            button.foreground = null
-            button.elevation = 0f
-            button.stateListAnimator = null
-        }
 
+        // Match the import-panel controls exactly: transparent button, pure icon image,
+        // 34dp square touch target, with no added border, background, or decoration.
         fun tool(iconName: String, description: String, iconSizeDp: Int = 32, action: () -> Unit): Button {
             val button = Button(this).apply {
                 text = ""
@@ -778,7 +769,6 @@ class MainActivity : Activity() {
                     }
                 }
                 setButtonIcon(this, iconName, iconSizeDp)
-                applySquareToolFrame(this)
             }
             toolButtons.add(button)
             return button
@@ -806,9 +796,8 @@ class MainActivity : Activity() {
             clipToPadding = false
         }
 
-        fun addToolCell(row: LinearLayout, button: Button, widthDp: Int = 40) {
-            // Exact zero margins: adjacent button bounds share an edge.
-            row.addView(button, LinearLayout.LayoutParams(dp(widthDp), dp(40)).apply {
+        fun addToolCell(row: LinearLayout, button: Button, widthDp: Int = 34) {
+            row.addView(button, LinearLayout.LayoutParams(dp(widthDp), dp(34)).apply {
                 setMargins(0, 0, dp(1), 0)
             })
         }
@@ -873,10 +862,10 @@ class MainActivity : Activity() {
         updateModeToolAlpha()
 
         // Tool buttons are flush: row height matches button height exactly, with no hidden vertical gap.
-        toolsGrid.addView(toolRow1, LinearLayout.LayoutParams(-1, dp(40)))
-        toolsGrid.addView(toolRow2, LinearLayout.LayoutParams(-1, dp(40)))
-        toolsGrid.addView(toolRow3, LinearLayout.LayoutParams(-1, dp(40)))
-        sideContent.addView(toolsGrid, LinearLayout.LayoutParams(-1, dp(120)))
+        toolsGrid.addView(toolRow1, LinearLayout.LayoutParams(-1, dp(34)))
+        toolsGrid.addView(toolRow2, LinearLayout.LayoutParams(-1, dp(34)))
+        toolsGrid.addView(toolRow3, LinearLayout.LayoutParams(-1, dp(34)))
+        sideContent.addView(toolsGrid, LinearLayout.LayoutParams(-1, dp(102)))
 
         val importLabel = TextView(this).apply {
             text = "Importar"
@@ -899,7 +888,6 @@ class MainActivity : Activity() {
             stateListAnimator = null
             tag = true
             setButtonIcon(this, "ic_visibility", 32)
-            applySquareToolFrame(this)
             setOnClickListener { action() }
         }
         foregroundVisibilityButton = layerEyeButton("Ocultar trazo de lápiz") {
@@ -913,9 +901,9 @@ class MainActivity : Activity() {
             scheduleAutosave()
         }
         toolRow1.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-        toolRow1.addView(foregroundVisibilityButton, LinearLayout.LayoutParams(dp(40), dp(40)))
+        toolRow1.addView(foregroundVisibilityButton, LinearLayout.LayoutParams(dp(34), dp(34)))
         toolRow3.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-        toolRow3.addView(backgroundVisibilityButton, LinearLayout.LayoutParams(dp(34), dp(40)))
+        toolRow3.addView(backgroundVisibilityButton, LinearLayout.LayoutParams(dp(34), dp(34)))
 
         val imports = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
