@@ -57,12 +57,15 @@ class Mannequin3DView(context: Context) : View(context) {
     private val faces = ArrayList<Face>(22000)
     private var depthBuffer = FloatArray(0)
     private var colorBuffer = IntArray(0)
+    private var transformedX = FloatArray(0)
+    private var transformedY = FloatArray(0)
+    private var transformedZ = FloatArray(0)
     private var depthBitmap: Bitmap? = null
     private var depthBitmapWidth = 0
     private var depthBitmapHeight = 0
     private val depthBitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
     private val depthBitmapRect = RectF()
-    private val rasterScale = 1.25f
+    private val rasterScale = 1.0f
     private val jointHandles = linkedMapOf<String, JointHandle>()
     private val jointRotations = HashMap<String, JointRotation>()
     private val boneSpecs = XBotRig.bones.associateBy { it.name }
@@ -139,6 +142,9 @@ class Mannequin3DView(context: Context) : View(context) {
         depthBitmapHeight = 0
         colorBuffer = IntArray(0)
         depthBuffer = FloatArray(0)
+        transformedX = FloatArray(0)
+        transformedY = FloatArray(0)
+        transformedZ = FloatArray(0)
         super.onDetachedFromWindow()
     }
 
@@ -468,9 +474,9 @@ class Mannequin3DView(context: Context) : View(context) {
     ) {
         Matrix.multiplyMM(modelViewMatrix, 0, viewMatrix, 0, modelMatrix, 0)
         val vertexCount = mesh.vertices.size / 6
-        val transformedX = FloatArray(vertexCount)
-        val transformedY = FloatArray(vertexCount)
-        val transformedZ = FloatArray(vertexCount)
+        if (transformedX.size < vertexCount) transformedX = FloatArray(vertexCount)
+        if (transformedY.size < vertexCount) transformedY = FloatArray(vertexCount)
+        if (transformedZ.size < vertexCount) transformedZ = FloatArray(vertexCount)
         for (vertexIndex in 0 until vertexCount) {
             val offset = vertexIndex * 6
             val along = (mesh.vertices[offset + 1] + 0.5f).coerceIn(0f, 1f)
