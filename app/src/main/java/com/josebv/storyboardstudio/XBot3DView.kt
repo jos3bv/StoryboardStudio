@@ -370,6 +370,8 @@ class XBot3DView(context: Context) : FrameLayout(context) {
                 android.R.layout.simple_spinner_dropdown_item,
                 jointNameList.map { it.removePrefix("mixamorig:") }
             )
+            // Seed the initial skinning matrices once; auto-play stays disabled for posing.
+            viewer.animator?.updateBoneMatrices()
             val preferred = jointNameList.indexOfFirst { it.endsWith("Spine2") }
                 .takeIf { it >= 0 } ?: 0
             selectJoint(jointNameList[preferred])
