@@ -4759,10 +4759,13 @@ class DrawingView(context: android.content.Context) : View(context) {
             frameBitmaps.keys.toList().forEach { spillFrameBitmap(it) }
             spillInactiveBackgroundFrameBitmaps(-1)
             backgroundFrameBitmaps.keys.toList().forEach { spillBackgroundFrameBitmap(it) }
+            spillInactiveReferenceImages(-1)
+            referenceFrameBitmaps.keys.toList().forEach { spillReferenceImage(it) }
             releaseInProgressSurface()
         } else {
             spillInactiveFrameBitmaps(frame)
             spillInactiveBackgroundFrameBitmaps(frame)
+            spillInactiveReferenceImages(frame)
             if (current == null) releaseInProgressSurface()
         }
     }
