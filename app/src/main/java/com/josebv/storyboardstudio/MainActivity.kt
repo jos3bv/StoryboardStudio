@@ -736,7 +736,19 @@ class MainActivity : Activity() {
         }
 
         val toolButtons = mutableListOf<Button>()
-        fun tool(iconName: String, description: String, iconSizeDp: Int = 40, action: () -> Unit): Button {
+        fun applySquareToolFrame(button: Button) {
+            button.background = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                setColor(Color.TRANSPARENT)
+                setStroke(dp(1), Color.argb(105, 210, 210, 210))
+                cornerRadius = dp(2).toFloat()
+            }
+            button.foreground = null
+            button.elevation = 0f
+            button.stateListAnimator = null
+        }
+
+        fun tool(iconName: String, description: String, iconSizeDp: Int = 32, action: () -> Unit): Button {
             val button = Button(this).apply {
                 text = ""
                 contentDescription = description
@@ -766,6 +778,7 @@ class MainActivity : Activity() {
                     }
                 }
                 setButtonIcon(this, iconName, iconSizeDp)
+                applySquareToolFrame(this)
             }
             toolButtons.add(button)
             return button
@@ -822,18 +835,18 @@ class MainActivity : Activity() {
             setStatus(if (drawing.pressureEnabled()) "Presión activada" else "Presión desactivada")
             scheduleAutosave()
         }
-        addToolCell(toolRow2, pressureToolButton!!, 32)
+        addToolCell(toolRow2, pressureToolButton!!)
         addToolCell(toolRow2, tool("ic_clear", "Limpiar lienzo", iconSizeDp = 32) {
             drawing.clear()
             updateReferenceImageControls()
             scheduleAutosave()
-        }, 32)
+        })
         lassoToolButton = tool("ic_lasso", "Selección tipo lazo", iconSizeDp = 32) {
             drawing.startLassoSelection()
             selectionActionsView?.visibility = View.VISIBLE
             updateModeToolAlpha(lassoActive = true)
         }
-        addToolCell(toolRow2, lassoToolButton!!, 32)
+        addToolCell(toolRow2, lassoToolButton!!)
         backgroundPencilToolButton = tool("ic_pencil", "Lápiz de fondo") {
             drawing.setBackgroundPencil(true)
             refreshActiveToolControls()
@@ -885,7 +898,8 @@ class MainActivity : Activity() {
             elevation = 0f
             stateListAnimator = null
             tag = true
-            setButtonIcon(this, "ic_visibility", 27)
+            setButtonIcon(this, "ic_visibility", 32)
+            applySquareToolFrame(this)
             setOnClickListener { action() }
         }
         foregroundVisibilityButton = layerEyeButton("Ocultar trazo de lápiz") {
@@ -899,7 +913,7 @@ class MainActivity : Activity() {
             scheduleAutosave()
         }
         toolRow1.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-        toolRow1.addView(foregroundVisibilityButton, LinearLayout.LayoutParams(dp(34), dp(40)))
+        toolRow1.addView(foregroundVisibilityButton, LinearLayout.LayoutParams(dp(40), dp(40)))
         toolRow3.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
         toolRow3.addView(backgroundVisibilityButton, LinearLayout.LayoutParams(dp(34), dp(40)))
 
