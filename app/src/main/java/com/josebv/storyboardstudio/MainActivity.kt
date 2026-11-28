@@ -119,9 +119,9 @@ class MainActivity : Activity() {
     private var eraserToolButton: Button? = null
     private var pressureToolButton: Button? = null
     private var lassoToolButton: Button? = null
-    private var mannequinToolButton: Button? = null
-    private var mannequinView: Mannequin3DView? = null
-    private var mannequinActive = false
+    private var referenceImageVisibilityButton: Button? = null
+    private var referenceImageOpacitySlider: SeekBar? = null
+    private var referenceImageOpacityLabel: TextView? = null
     private var backgroundPencilToolButton: Button? = null
     private var backgroundEraserToolButton: Button? = null
     private var eyedropperToolButton: Button? = null
@@ -449,12 +449,6 @@ class MainActivity : Activity() {
             (event.actionButton and sideButtonMask) != 0
         val pressEdge = actionButtonPressed || (sideButtonDown && !stylusSideButtonDown)
 
-        // While the mannequin tool owns the S Pen, its side button must not switch drawing tools.
-        if (mannequinView?.isStylusManipulationEnabled() == true) {
-            stylusSideButtonDown = sideButtonDown || actionButtonPressed
-            return
-        }
-
         // Handle the press itself, including generic-motion delivery from Samsung S Pen.
         if (pressEdge && !stylusSideButtonDown && ::drawing.isInitialized) {
             drawing.togglePencilEraser()
@@ -751,9 +745,6 @@ class MainActivity : Activity() {
                 minimumHeight = 0
                 stateListAnimator = null
                 setOnClickListener {
-                    // Any other tool gives the S Pen back to the drawing surface.
-                    // Finger gestures remain available to rotate and pose the visible mannequin.
-                    if (description != "Maniquí 3D") mannequinView?.setStylusManipulationEnabled(false)
                     if (description != "Selección tipo lazo") {
                         drawing.cancelSelection()
                         selectionActionsView?.visibility = View.GONE
@@ -824,17 +815,17 @@ class MainActivity : Activity() {
             scheduleAutosave()
         }
         addToolCell(toolRow2, pressureToolButton!!, 32)
-        addToolCell(toolRow2, tool("ic_clear", "Limpiar lienzo", iconSizeDp = 32) { drawing.clear(); scheduleAutosave() }, 32)
+        addToolCell(toolRow2, tool("ic_clear", "Limpiar lienzo", iconSizeDp = 32) {
+            drawing.clear()
+            updateReferenceImageControls()
+            scheduleAutosave()
+        }, 32)
         lassoToolButton = tool("ic_lasso", "Selección tipo lazo", iconSizeDp = 32) {
             drawing.startLassoSelection()
             selectionActionsView?.visibility = View.VISIBLE
             updateModeToolAlpha(lassoActive = true)
         }
         addToolCell(toolRow2, lassoToolButton!!, 32)
-        mannequinToolButton = tool("ic_mannequin", "Maniquí 3D", iconSizeDp = 32) {
-            toggleMannequin()
-        }
-        addToolCell(toolRow2, mannequinToolButton!!, 32)
         backgroundPencilToolButton = tool("ic_pencil", "Lápiz de fondo") {
             drawing.setBackgroundPencil(true)
             refreshActiveToolControls()
@@ -882,7 +873,7 @@ class MainActivity : Activity() {
             clipChildren = false
             clipToPadding = false
         }
-        fun importButton(iconName: String, description: String, action: () -> Unit) {
+        fun importButton(iconName: String, description: String, action: () -> Unit): Button {
             val b = Button(this).apply {
                 text = ""
                 contentDescription = description
@@ -898,18 +889,70 @@ class MainActivity : Activity() {
                 stateListAnimator = null
                 setPadding(0, 0, 0, 0)
                 setOnClickListener { action() }
-                setButtonIcon(this, iconName, 40)
+                setButtonIcon(this, iconName, 32)
                 tag = false
                 compoundDrawables.getOrNull(1)?.alpha = 128
             }
-            imports.addView(b, LinearLayout.LayoutParams(dp(40), dp(40)).apply {
+            imports.addView(b, LinearLayout.LayoutParams(dp(34), dp(34)).apply {
                 setMargins(0, 0, dp(1), 0)
             })
+            return b
         }
-        importButton("ic_import_image", "Importar imágenes") { chooseImage() }
+        importButton("ic_import_image", "Importar imagen de referencia") { chooseImage() }
+        referenceImageVisibilityButton = importButton("ic_import_image", "Mostrar/Ocultar imagen de referencia") {
+            if (!drawing.hasReferenceImage()) {
+                Toast.makeText(this, "No hay una imagen de referencia cargada", Toast.LENGTH_SHORT).show()
+            } else {
+                drawing.toggleReferenceImageVisibility()
+                updateReferenceImageControls()
+                scheduleAutosave()
+            }
+        }
         // Temporary icon: reuse the PDF export artwork until the final SRT icon is supplied.
         importButton("ic_import_srt", "Importar archivo SRT") { chooseSrt() }
-        sideContent.addView(imports, LinearLayout.LayoutParams(-1, dp(40)))
+        sideContent.addView(imports, LinearLayout.LayoutParams(-1, dp(36)))
+
+        val referenceOpacityRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(2), 0, dp(2), 0)
+        }
+        referenceOpacityRow.addView(TextView(this).apply {
+            text = "Opacidad imagen"
+            setTextColor(Color.LTGRAY)
+            textSize = 10f
+            gravity = Gravity.CENTER_VERTICAL
+        }, LinearLayout.LayoutParams(0, dp(20), 1f))
+        referenceImageOpacityLabel = TextView(this).apply {
+            text = "100%"
+            setTextColor(Color.WHITE)
+            textSize = 10f
+            gravity = Gravity.CENTER
+        }
+        referenceOpacityRow.addView(referenceImageOpacityLabel, LinearLayout.LayoutParams(dp(34), dp(20)))
+        sideContent.addView(referenceOpacityRow, LinearLayout.LayoutParams(-1, dp(20)).apply {
+            setMargins(0, dp(2), 0, 0)
+        })
+        referenceImageOpacitySlider = SeekBar(this).apply {
+            max = 100
+            progress = 100
+            isEnabled = false
+            setPadding(0, 0, 0, 0)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    referenceImageOpacityLabel?.text = "$progress%"
+                    if (fromUser) {
+                        drawing.setReferenceImageOpacity(progress)
+                        scheduleAutosave()
+                    }
+                }
+                override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+                override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
+            })
+        }
+        sideContent.addView(referenceImageOpacitySlider, LinearLayout.LayoutParams(-1, dp(28)).apply {
+            setMargins(0, 0, 0, dp(2))
+        })
 
         val exportSpacer = View(this)
         sideContent.addView(exportSpacer, LinearLayout.LayoutParams(1, 0, 0.35f))
@@ -980,16 +1023,6 @@ class MainActivity : Activity() {
             clipToPadding = false
         }
         canvasArea.addView(drawing, FrameLayout.LayoutParams(-1, -1))
-
-        // Transparent 3D surface overlays the drawing without flattening the reference
-        // into the artwork. Its touch handler is pass-through so stylus strokes remain
-        // owned by DrawingView beneath it.
-        val mannequinLayer = Mannequin3DView(this).apply {
-            visibility = View.GONE
-            setStylusManipulationEnabled(false)
-        }
-        mannequinView = mannequinLayer
-        canvasArea.addView(mannequinLayer, FrameLayout.LayoutParams(-1, -1))
 
         val canvasButtons = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1284,25 +1317,6 @@ class MainActivity : Activity() {
         updateTimeline()
     }
 
-    private fun toggleMannequin() {
-        mannequinActive = !mannequinActive
-        mannequinView?.visibility = if (mannequinActive) View.VISIBLE else View.GONE
-        mannequinView?.setStylusManipulationEnabled(mannequinActive)
-
-        if (mannequinActive) {
-            mannequinView?.resetCamera()
-            setStatus("Maniquí activo · S Pen y dedos manipulan el modelo; toca un hueso para rotarlo en XYZ")
-        } else {
-            mannequinView?.clearJointSelection()
-            setStatus("Maniquí 3D oculto")
-        }
-
-        mannequinToolButton?.let { button ->
-            button.tag = mannequinActive
-            button.compoundDrawables.getOrNull(1)?.alpha = if (mannequinActive) 255 else 128
-        }
-    }
-
     private fun setFullscreenMode(enabled: Boolean) {
         fullscreenMode = enabled
         fullscreenHeader?.visibility = if (enabled) View.GONE else View.VISIBLE
@@ -1532,6 +1546,32 @@ class MainActivity : Activity() {
         indicator.invalidate()
     }
 
+    private fun updateReferenceImageControls() {
+        if (!::drawing.isInitialized) return
+        val hasImage = drawing.hasReferenceImage()
+        val visible = drawing.isReferenceImageVisible()
+        referenceImageVisibilityButton?.let { button ->
+            button.isEnabled = hasImage
+            button.tag = hasImage && visible
+            button.contentDescription = if (visible && hasImage) {
+                "Ocultar imagen de referencia"
+            } else {
+                "Mostrar imagen de referencia"
+            }
+            button.compoundDrawables.getOrNull(1)?.alpha = when {
+                !hasImage -> 64
+                visible -> 255
+                else -> 128
+            }
+        }
+        val opacity = drawing.referenceImageOpacity()
+        referenceImageOpacitySlider?.let { slider ->
+            slider.isEnabled = hasImage
+            if (slider.progress != opacity) slider.progress = opacity
+        }
+        referenceImageOpacityLabel?.text = "$opacity%"
+    }
+
     private fun showPaperColorDialog() {
         val initialHsv = FloatArray(3)
         Color.colorToHSV(drawing.canvasPaperColor(), initialHsv)
@@ -1715,7 +1755,10 @@ class MainActivity : Activity() {
 
     private fun updateFrameStatus() {
         if (!::status.isInitialized) return
-        if (::drawing.isInitialized) updatePaperColorIndicator()
+        if (::drawing.isInitialized) {
+            updatePaperColorIndicator()
+            updateReferenceImageControls()
+        }
         val duration = frameDurations.getOrElse(currentFrame) { 3000 }
         if (::projectTitleLabel.isInitialized) projectTitleLabel.text = projectName
         if (::timelineView.isInitialized) timelineView.projectLabel = projectName
@@ -2421,9 +2464,10 @@ class MainActivity : Activity() {
                         } ?: throw IllegalArgumentException("Formato de imagen no compatible")
                         runOnUiThread {
                             try {
-                                drawing.addImportedImage(bitmap)
+                                drawing.addReferenceImage(bitmap)
+                                updateReferenceImageControls()
                                 scheduleAutosave()
-                                Toast.makeText(this, "Imagen incorporada al plano", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(this, "Imagen de referencia incorporada al plano", Toast.LENGTH_SHORT).show()
                             } catch (e: Exception) {
                                 bitmap.recycle()
                                 Toast.makeText(this, "No se pudo importar: ${e.message}", Toast.LENGTH_LONG).show()
