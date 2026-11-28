@@ -270,7 +270,7 @@ class XBot3DView(context: Context) : FrameLayout(context) {
             setOnClickListener { action() }
         }
 
-    fun isModelLoaded(): Boolean = modelViewer?.asset != null && jointEntities.isNotEmpty()
+    fun isModelLoaded(): Boolean = currentModelFile?.isFile == true
 
     fun setStylusManipulationEnabled(enabled: Boolean) {
         stylusManipulationEnabled = enabled
@@ -303,10 +303,10 @@ class XBot3DView(context: Context) : FrameLayout(context) {
             viewer.scene.skybox = null
             val clear = viewer.renderer.clearOptions
             clear.clear = true
-            clear.clearColor[0] = 0f
-            clear.clearColor[1] = 0f
-            clear.clearColor[2] = 0f
-            clear.clearColor[3] = 0f
+            clear.clearColor[0] = 0.0
+            clear.clearColor[1] = 0.0
+            clear.clearColor[2] = 0.0
+            clear.clearColor[3] = 0.0
             viewer.renderer.clearOptions = clear
             modelViewer = viewer
             pendingModelFile?.let { loadModelIntoViewer(viewer, it) }
@@ -404,6 +404,9 @@ class XBot3DView(context: Context) : FrameLayout(context) {
         Matrix.multiplyMM(result, 0, base, 0, rotation, 0)
         val tm = viewer.engine.transformManager
         tm.setTransform(tm.getInstance(entity), result)
+        // Filament's ModelViewer skips automatic bone updates while animations are disabled.
+        // Recompute the skinning matrices immediately after a manual joint edit.
+        viewer.animator?.updateBoneMatrices()
         jointRotations[name] = floatArrayOf(x, y, z)
         if (selectedJoint == name) updateRotationControls()
         updateJointPositions()
