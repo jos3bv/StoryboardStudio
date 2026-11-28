@@ -672,108 +672,128 @@ class Mannequin3DView(context: Context) : View(context) {
         paint.style = Paint.Style.FILL
     }
 
-    private fun jointLabel(key: String): String = when (key) {
-        "head" -> "Cabeza"
-        "shoulderL" -> "Hombro izquierdo"
-        "elbowL" -> "Codo izquierdo"
-        "shoulderR" -> "Hombro derecho"
-        "elbowR" -> "Codo derecho"
-        "hipL" -> "Cadera izquierda"
-        "kneeL" -> "Rodilla izquierda"
-        "hipR" -> "Cadera derecha"
-        "kneeR" -> "Rodilla derecha"
-        else -> key
-    }
-
-    private fun rotationPanelBounds(): FloatArray {
-        val panelWidth = 224f * density
-        val panelHeight = 139f * density
-        val left = max(8f * density, width - panelWidth - 16f * density)
-        val top = 68f * density
-        return floatArrayOf(left, top, left + panelWidth, top + panelHeight)
-    }
-
-    private fun drawRotationPanel(canvas: Canvas) {
+    /**
+     * Three orthogonal wire rings form a compact XYZ rotation gizmo.
+     * It is projected at the selected FBX bone's actual posed pivot, not in a side panel.
+     */
+    private fun drawRotationGizmo(canvas: Canvas) {
+        gizmoRings.clear()
         val joint = selectedJoint ?: return
-        val bounds = rotationPanelBounds()
-        val left = bounds[0]; val top = bounds[1]
-        val right = bounds[2]; val bottom = bounds[3]
-        paint.style = Paint.Style.FILL
-        paint.color = Color.argb(224, 29, 34, 41)
-        canvas.drawRoundRect(left, top, right, bottom, 12f * density, 12f * density, paint)
-        paint.color = Color.argb(255, 67, 76, 87)
-        canvas.drawRoundRect(left, top, right, top + 29f * density, 10f * density, 10f * density, paint)
+        val pose = bonePose[joint] ?: return
+        val center = project(pose.position) ?: return
+        gizmoCenterX = center.first
+        gizmoCenterY = center.second
 
-        paint.color = Color.WHITE
-        paint.textSize = 11.5f * density
-        paint.typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
-        canvas.drawText(jointLabel(joint), left + 12f * density, top + 19f * density, paint)
-        paint.color = Color.rgb(181, 192, 203)
-        paint.textSize = 8.2f * density
-        canvas.drawText("ROTACIÓN XYZ", left + 12f * density, top + 41f * density, paint)
+        transformPoint[0] = pose.position.x
+        transformPoint[1] = pose.position.y
+        transformPoint[2] = pose.position.z
+        transformPoint[3] = 1f
+        Matrix.multiplyMV(cameraPoint, 0, viewMatrix, 0, transformPoint, 0)
+        val depth = -cameraPoint[2]
+        if (depth <= 0.08f) return
 
-        val rotations = rotation(joint)
-        val values = floatArrayOf(rotations.x, rotations.y, rotations.z)
-        val colors = intArrayOf(axisXColor, axisYColor, axisZColor)
-        val labels = charArrayOf('X', 'Y', 'Z')
-        val trackStart = left + 43f * density
-        val trackEnd = left + 169f * density
-        for (index in 0..2) {
-            val centerY = top + (62f + index * 24f) * density
-            paint.color = colors[index]
-            paint.textSize = 10.5f * density
-            paint.typeface = android.graphics.Typeface.create("sans-serif-bold", android.graphics.Typeface.NORMAL)
-            canvas.drawText(labels[index].toString(), left + 13f * density, centerY + 3.5f * density, paint)
+        // A screen-stable size keeps the small rings usable at different camera distances.
+        val radius = (38f * density * depth / max(1f, focalLength)).coerceIn(0.075f, 0.19f)
+        val axes = listOf(
+            'X' to axisXColor, // circle in the YZ plane
+            'Y' to axisYColor, // circle in the XZ plane
+            'Z' to axisZColor  // circle in the XY plane
+        )
 
-            paint.color = Color.rgb(92, 101, 111)
-            paint.strokeWidth = 3f * density
-            canvas.drawLine(trackStart, centerY, trackEnd, centerY, paint)
-            paint.color = Color.rgb(139, 150, 162)
-            paint.strokeWidth = 1f * density
-            canvas.drawLine((trackStart + trackEnd) * 0.5f, centerY - 6f * density,
-                (trackStart + trackEnd) * 0.5f, centerY + 6f * density, paint)
+        axes.forEach { (axis, color) ->
+            val points = ArrayList<GizmoPoint>(65)
+            val path = Path()
+            for (step in 0..64) {
+                val angle = (step.toFloat() / 64f) * (Math.PI * 2.0).toFloat()
+                val cosine = cos(angle) * radius
+                val sine = sin(angle) * radius
+                val local = when (axis) {
+                    'X' -> Vec3(0f, cosine, sine)
+                    'Y' -> Vec3(cosine, 0f, sine)
+                    else -> Vec3(cosine, sine, 0f)
+                }
+                val world = add(pose.position, rotateVector(local, pose.rotation))
+                val screen = project(world) ?: continue
+                val point = GizmoPoint(screen.first, screen.second)
+                points.add(point)
+                if (points.size == 1) path.moveTo(point.x, point.y)
+                else path.lineTo(point.x, point.y)
+            }
+            if (points.size < 8) return@forEach
+            gizmoRings[axis] = points
 
-            val normalized = ((values[index] + 180f) / 360f).coerceIn(0f, 1f)
-            val knobX = trackStart + normalized * (trackEnd - trackStart)
-            paint.color = colors[index]
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = if (activeControlAxis == axis) 3.2f * density else 2.2f * density
+            paint.strokeCap = Paint.Cap.ROUND
+            paint.color = color
+            canvas.drawPath(path, paint)
+
+            val labelPoint = points[0]
             paint.style = Paint.Style.FILL
-            canvas.drawCircle(knobX, centerY, 6f * density, paint)
-            paint.color = Color.WHITE
-            paint.textSize = 9f * density
-            paint.typeface = android.graphics.Typeface.create("sans-serif", android.graphics.Typeface.NORMAL)
-            val valueText = values[index].toInt().toString() + "°"
-            canvas.drawText(valueText, left + 178f * density, centerY + 3.2f * density, paint)
+            paint.textSize = 10f * density
+            paint.typeface = android.graphics.Typeface.create("sans-serif-bold", android.graphics.Typeface.NORMAL)
+            paint.color = color
+            canvas.drawCircle(labelPoint.x, labelPoint.y, 3.2f * density, paint)
+            canvas.drawText(axis.toString(), labelPoint.x + 4f * density,
+                labelPoint.y - 4f * density, paint)
         }
+
+        paint.style = Paint.Style.FILL
+        paint.color = Color.argb(238, 247, 248, 250)
+        canvas.drawCircle(gizmoCenterX, gizmoCenterY, 3.6f * density, paint)
+        paint.color = Color.argb(190, 28, 32, 38)
+        canvas.drawCircle(gizmoCenterX, gizmoCenterY, 1.8f * density, paint)
+        paint.style = Paint.Style.FILL
     }
 
-    private fun updateRotationFromControl(axis: Char, x: Float) {
+    private fun hitGizmoAxis(x: Float, y: Float): Char? {
+        if (selectedJoint == null || gizmoRings.isEmpty()) return null
+        val maxDistanceSquared = (13f * density) * (13f * density)
+        var nearestAxis: Char? = null
+        var nearestDistance = maxDistanceSquared
+
+        gizmoRings.forEach { (axis, points) ->
+            for (index in 0 until points.lastIndex) {
+                val a = points[index]
+                val b = points[index + 1]
+                val dx = b.x - a.x
+                val dy = b.y - a.y
+                val lengthSquared = dx * dx + dy * dy
+                if (lengthSquared <= 0.0001f) continue
+                val t = (((x - a.x) * dx + (y - a.y) * dy) / lengthSquared).coerceIn(0f, 1f)
+                val nearestX = a.x + t * dx
+                val nearestY = a.y + t * dy
+                val distanceX = x - nearestX
+                val distanceY = y - nearestY
+                val distanceSquared = distanceX * distanceX + distanceY * distanceY
+                if (distanceSquared < nearestDistance) {
+                    nearestDistance = distanceSquared
+                    nearestAxis = axis
+                }
+            }
+        }
+        return nearestAxis
+    }
+
+    private fun updateGizmoRotation(axis: Char, pointerX: Float, pointerY: Float) {
         val joint = selectedJoint ?: return
-        val bounds = rotationPanelBounds()
-        val trackStart = bounds[0] + 43f * density
-        val trackEnd = bounds[0] + 169f * density
-        val normalized = ((x - trackStart) / (trackEnd - trackStart)).coerceIn(0f, 1f)
-        val value = normalized * 360f - 180f
+        val currentAngle = kotlin.math.atan2(
+            pointerY - gizmoCenterY,
+            pointerX - gizmoCenterX
+        )
+        var delta = Math.toDegrees((currentAngle - lastGizmoPointerAngle).toDouble()).toFloat()
+        while (delta > 180f) delta -= 360f
+        while (delta < -180f) delta += 360f
+        if (abs(delta) < 0.01f) return
+
         val old = rotation(joint)
         jointRotations[joint] = when (axis) {
-            'X' -> old.copy(x = value)
-            'Y' -> old.copy(y = value)
-            else -> old.copy(z = value)
+            'X' -> old.copy(x = (old.x + delta).coerceIn(-180f, 180f))
+            'Y' -> old.copy(y = (old.y + delta).coerceIn(-180f, 180f))
+            else -> old.copy(z = (old.z + delta).coerceIn(-180f, 180f))
         }
+        lastGizmoPointerAngle = currentAngle
         invalidate()
-    }
-
-    private fun hitRotationAxis(x: Float, y: Float): Char? {
-        if (selectedJoint == null) return null
-        val bounds = rotationPanelBounds()
-        if (x < bounds[0] || x > bounds[2] || y < bounds[1] + 48f * density ||
-            y > bounds[1] + 128f * density) return null
-        val row = ((y - (bounds[1] + 50f * density)) / (24f * density)).toInt()
-        return when (row) {
-            0 -> 'X'
-            1 -> 'Y'
-            2 -> 'Z'
-            else -> null
-        }
     }
 
     private fun drawGestureHint(canvas: Canvas) {
