@@ -4133,11 +4133,22 @@ class DrawingView(context: android.content.Context) : View(context) {
     private val backgroundFrameBitmapFiles = mutableMapOf<Int, File>()
     private val backgroundFrameBitmapDirectory = File(context.filesDir, "storyboard_background_cache").apply { mkdirs() }
 
+    // Imported reference image: a dedicated, non-destructive layer beneath both drawing layers.
+    private val referenceFrameBitmaps = mutableMapOf<Int, Bitmap>()
+    private val referenceFrameBitmapFiles = mutableMapOf<Int, File>()
+    private val referenceFrameBitmapDirectory = File(context.filesDir, "storyboard_reference_cache").apply { mkdirs() }
+    private val referenceImageVisibleByFrame = mutableMapOf<Int, Boolean>()
+    private val referenceImageOpacityByFrame = mutableMapOf<Int, Int>()
+
     private data class PlaybackPreviewSource(
         val foregroundScaled: Bitmap?,
         val foregroundFile: File?,
         val backgroundScaled: Bitmap?,
         val backgroundFile: File?,
+        val referenceScaled: Bitmap?,
+        val referenceFile: File?,
+        val referenceVisible: Boolean,
+        val referenceOpacity: Int,
         val paperColor: Int,
         val note: String?,
         val noteColor: Int
@@ -4162,6 +4173,7 @@ class DrawingView(context: android.content.Context) : View(context) {
     init {
         frameBitmapDirectory.listFiles()?.forEach { it.delete() }
         backgroundFrameBitmapDirectory.listFiles()?.forEach { it.delete() }
+        referenceFrameBitmapDirectory.listFiles()?.forEach { it.delete() }
         setBackgroundColor(Color.TRANSPARENT)
     }
 
@@ -4174,11 +4186,16 @@ class DrawingView(context: android.content.Context) : View(context) {
         if (frames[index]?.isNotEmpty() == true || importedImages[index] != null) bakeLegacyFrame(index)
         val foregroundMemory = frameBitmaps[index]?.takeIf { !it.isRecycled }
         val backgroundMemory = backgroundFrameBitmaps[index]?.takeIf { !it.isRecycled }
+        val referenceMemory = referenceFrameBitmaps[index]?.takeIf { !it.isRecycled }
         return PlaybackPreviewSource(
             foregroundScaled = scaledPlaybackLayer(foregroundMemory),
             foregroundFile = if (foregroundMemory == null) frameBitmapFiles[index] else null,
             backgroundScaled = scaledPlaybackLayer(backgroundMemory),
             backgroundFile = if (backgroundMemory == null) backgroundFrameBitmapFiles[index] else null,
+            referenceScaled = scaledPlaybackLayer(referenceMemory),
+            referenceFile = if (referenceMemory == null) referenceFrameBitmapFiles[index] else null,
+            referenceVisible = referenceImageVisibleByFrame[index] ?: true,
+            referenceOpacity = referenceImageOpacityByFrame[index] ?: 100,
             paperColor = canvasPaperColor(index),
             note = notes[index]?.firstOrNull(),
             noteColor = noteColors[index] ?: Color.RED
@@ -4198,9 +4215,13 @@ class DrawingView(context: android.content.Context) : View(context) {
         val result = Bitmap.createBitmap(playbackPreviewWidth, playbackPreviewHeight, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(result)
         canvas.drawColor(source.paperColor)
+        var decodedReference: Bitmap? = null
         var decodedBackground: Bitmap? = null
         var decodedForeground: Bitmap? = null
         try {
+            val reference = source.referenceScaled ?: decodePlaybackLayer(source.referenceFile).also {
+                decodedReference = it
+            }
             val background = source.backgroundScaled ?: decodePlaybackLayer(source.backgroundFile).also {
                 decodedBackground = it
             }
@@ -4209,6 +4230,11 @@ class DrawingView(context: android.content.Context) : View(context) {
             }
             val destination = Rect(0, 0, playbackPreviewWidth, playbackPreviewHeight)
             val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+            if (source.referenceVisible && source.referenceOpacity > 0) {
+                paint.alpha = (source.referenceOpacity.coerceIn(0, 100) * 255 / 100)
+                reference?.let { canvas.drawBitmap(it, null, destination, paint) }
+                paint.alpha = 255
+            }
             background?.let { canvas.drawBitmap(it, null, destination, paint) }
             foreground?.let { canvas.drawBitmap(it, null, destination, paint) }
             source.note?.takeIf { it.isNotBlank() }?.let { note ->
@@ -4223,6 +4249,8 @@ class DrawingView(context: android.content.Context) : View(context) {
         } finally {
             source.foregroundScaled?.takeIf { !it.isRecycled }?.recycle()
             source.backgroundScaled?.takeIf { !it.isRecycled }?.recycle()
+            source.referenceScaled?.takeIf { !it.isRecycled }?.recycle()
+            decodedReference?.takeIf { !it.isRecycled }?.recycle()
             decodedBackground?.takeIf { !it.isRecycled }?.recycle()
             decodedForeground?.takeIf { !it.isRecycled }?.recycle()
         }
@@ -4491,6 +4519,103 @@ class DrawingView(context: android.content.Context) : View(context) {
         }
         backgroundFrameBitmapFiles.clear()
         backgroundFrameBitmapFiles.putAll(moved)
+    }
+
+    private fun referenceImageFile(index: Int): File {
+        referenceFrameBitmapFiles[index]?.let { return it }
+        return File(referenceFrameBitmapDirectory, "reference_" + index + "_" + java.util.UUID.randomUUID() + ".png")
+            .also { referenceFrameBitmapFiles[index] = it }
+    }
+
+    private fun spillReferenceImage(index: Int) {
+        val bitmap = referenceFrameBitmaps[index] ?: return
+        if (bitmap.isRecycled) {
+            referenceFrameBitmaps.remove(index)
+            return
+        }
+        val target = referenceImageFile(index)
+        val temp = File(target.parentFile, target.name + ".tmp")
+        val saved = try {
+            FileOutputStream(temp).use { out ->
+                if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                    throw java.io.IOException("No se pudo comprimir la imagen de referencia del plano " + (index + 1))
+                }
+                out.flush()
+            }
+            if (target.exists()) target.delete()
+            temp.renameTo(target) || temp.copyTo(target, overwrite = true).let { temp.delete(); true }
+        } catch (_: Exception) {
+            temp.delete()
+            false
+        }
+        if (saved) {
+            referenceFrameBitmaps.remove(index)
+            bitmap.recycle()
+        } else {
+            throw IllegalStateException("No se pudo liberar la memoria de la imagen de referencia del plano " + (index + 1))
+        }
+    }
+
+    private fun spillInactiveReferenceImages(keepIndex: Int) {
+        referenceFrameBitmaps.keys.toList().filter { it != keepIndex }.forEach { spillReferenceImage(it) }
+    }
+
+    private fun referenceImageFor(index: Int = frame, createIfMissing: Boolean = false): Bitmap? {
+        referenceFrameBitmaps[index]?.let { if (!it.isRecycled) return it }
+        spillInactiveReferenceImages(index)
+        val file = referenceFrameBitmapFiles[index]
+        val loaded = if (file != null && file.isFile && file.length() > 0L) {
+            try { BitmapFactory.decodeFile(file.absolutePath) } catch (_: Exception) { null }
+        } else null
+        if (loaded == null) {
+            if (file != null && file.exists() && file.length() > 0L) {
+                throw IllegalStateException("No se pudo recuperar la imagen de referencia del plano " + (index + 1))
+            }
+            if (!createIfMissing) return null
+            return Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888).also {
+                referenceFrameBitmaps[index] = it
+            }
+        }
+        referenceFrameBitmapFiles.remove(index)?.let { if (it.exists()) it.delete() }
+        val normalized = if (loaded.width == 1920 && loaded.height == 1080 &&
+            loaded.config == Bitmap.Config.ARGB_8888) {
+            loaded
+        } else {
+            Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888).also { target ->
+                Canvas(target).drawBitmap(
+                    loaded, null, Rect(0, 0, 1920, 1080),
+                    Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+                )
+                if (!loaded.isRecycled) loaded.recycle()
+            }
+        }
+        referenceFrameBitmaps[index] = normalized
+        return normalized
+    }
+
+    private fun deleteStoredReferenceImage(index: Int) {
+        referenceFrameBitmapFiles.remove(index)?.let { if (it.exists()) it.delete() }
+        referenceFrameBitmaps.remove(index)?.let { if (!it.isRecycled) it.recycle() }
+    }
+
+    private fun shiftStoredReferenceImageFiles(mapIndex: (Int) -> Int?) {
+        val moved = mutableMapOf<Int, File>()
+        referenceFrameBitmapFiles.forEach { (old, file) ->
+            mapIndex(old)?.let { moved[it] = file } ?: file.delete()
+        }
+        referenceFrameBitmapFiles.clear()
+        referenceFrameBitmapFiles.putAll(moved)
+    }
+
+    private fun drawReferenceImageLayer(canvas: Canvas, index: Int) {
+        if (!(referenceImageVisibleByFrame[index] ?: true)) return
+        val opacity = (referenceImageOpacityByFrame[index] ?: 100).coerceIn(0, 100)
+        if (opacity <= 0) return
+        val image = referenceImageFor(index, createIfMissing = false) ?: return
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+            alpha = opacity * 255 / 100
+        }
+        canvas.drawBitmap(image, 0f, 0f, paint)
     }
 
     private fun rasterizeStroke(target: Bitmap, stroke: Stroke) {
