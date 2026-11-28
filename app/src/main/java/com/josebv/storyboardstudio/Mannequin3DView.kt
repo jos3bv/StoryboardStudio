@@ -14,6 +14,7 @@ import com.google.android.filament.Filament
 import com.google.android.filament.Renderer
 import com.google.android.filament.View as FilamentView
 import com.google.android.filament.android.UiHelper
+import com.google.android.filament.utils.Manipulator
 import com.google.android.filament.utils.ModelViewer
 import java.nio.ByteBuffer
 import kotlin.math.max
@@ -42,6 +43,7 @@ class Mannequin3DView(context: Context) : FrameLayout(context) {
     }
     private val overlay = OverlayView(context)
     private var viewer: ModelViewer? = null
+    private var cameraManipulator: Manipulator? = null
     private var pendingBytes: ByteArray? = null
     private var modelLoaded = false
     private var stylusManipulationEnabled = false
@@ -138,8 +140,11 @@ class Mannequin3DView(context: Context) : FrameLayout(context) {
         if (viewer != null || !isAttachedToWindow) return
         try {
             val helper = UiHelper(UiHelper.ContextErrorPolicy.DONT_CHECK).apply { isOpaque = false }
-            val current = ModelViewer(textureView, uiHelper = helper)
-            current.autoPlayAnimations = false
+            val manipulator = Manipulator.Builder()
+                .targetPosition(0f, 0f, -4f)
+                .build(Manipulator.Mode.ORBIT)
+            val current = ModelViewer(textureView, uiHelper = helper, manipulator = manipulator)
+            cameraManipulator = manipulator
             current.view.blendMode = FilamentView.BlendMode.TRANSLUCENT
             current.view.isPostProcessingEnabled = false
             current.scene.skybox = null
@@ -174,7 +179,6 @@ class Mannequin3DView(context: Context) : FrameLayout(context) {
             buffer.put(bytes)
             buffer.flip()
             current.loadModelGlb(buffer)
-            current.autoPlayAnimations = false
             current.animator?.let {
                 if (it.animationCount > 0) {
                     it.applyAnimation(0, 0f)
@@ -243,6 +247,7 @@ class Mannequin3DView(context: Context) : FrameLayout(context) {
         stopRendering()
         // ModelViewer destroys its engine through its TextureView detach listener.
         viewer = null
+        cameraManipulator = null
         modelLoaded = false
         bones.clear()
         baseTransforms.clear()
@@ -256,7 +261,8 @@ class Mannequin3DView(context: Context) : FrameLayout(context) {
     }
 
     fun resetCamera() {
-        viewer?.resetToDefaultState()
+        val manipulator = cameraManipulator
+        if (manipulator != null) manipulator.jumpToBookmark(manipulator.homeBookmark)
         overlay.invalidate()
     }
 
