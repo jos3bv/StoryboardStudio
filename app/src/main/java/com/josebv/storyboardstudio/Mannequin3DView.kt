@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RectF
 import android.opengl.Matrix
 import android.view.InputDevice
@@ -38,6 +39,8 @@ class Mannequin3DView(context: Context) : View(context) {
         var screenY: Float = 0f,
         var visible: Boolean = false
     )
+    private data class BonePose(val position: Vec3, val rotation: JointRotation)
+    private data class GizmoPoint(val x: Float, val y: Float)
 
     private val density = resources.displayMetrics.density
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
@@ -62,18 +65,25 @@ class Mannequin3DView(context: Context) : View(context) {
     private val rasterScale = 1.25f
     private val jointHandles = linkedMapOf<String, JointHandle>()
     private val jointRotations = HashMap<String, JointRotation>()
+    private val boneSpecs = XBotRig.bones.associateBy { it.name }
+    private val bonePose = HashMap<String, BonePose>()
+    private val gizmoRings = HashMap<Char, List<GizmoPoint>>()
+    private val skinnedBodyMesh = Mesh(FloatArray(bodyMesh.vertices.size), bodyMesh.indices)
 
     private var cameraYaw = -18f
     private var cameraPitch = 5f
-    private var cameraDistance = 3.55f
+    private var cameraDistance = 3.65f
     private var targetX = 0f
-    private var targetY = 0.04f
+    private var targetY = 0.91f
     private var targetZ = 0f
     private var focalLength = 1f
 
     private var selectedJoint: String? = null
     private var activeJoint: String? = null
     private var activeControlAxis: Char? = null
+    private var gizmoCenterX = 0f
+    private var gizmoCenterY = 0f
+    private var lastGizmoPointerAngle = 0f
     private var lastTouchX = 0f
     private var lastTouchY = 0f
     private var previousPointerDistance = 0f
@@ -84,10 +94,11 @@ class Mannequin3DView(context: Context) : View(context) {
     private var stylusManipulationEnabled = false
 
     private val cameraFovRadians = Math.toRadians(38.0).toFloat()
-    private val modelTint = Color.rgb(190, 199, 207)
-    private val modelLight = Color.rgb(211, 218, 224)
-    private val modelShade = Color.rgb(158, 169, 179)
-    private val jointTint = Color.rgb(169, 179, 188)
+    // Warm, restrained wood tones keep the reference readable without heavy textures.
+    private val modelTint = Color.rgb(157, 105, 62)
+    private val modelLight = Color.rgb(193, 145, 99)
+    private val modelShade = Color.rgb(116, 73, 43)
+    private val jointTint = Color.rgb(91, 59, 37)
     private val selectedTint = Color.rgb(255, 183, 65)
     private val axisXColor = Color.rgb(235, 91, 87)
     private val axisYColor = Color.rgb(96, 206, 131)
@@ -98,9 +109,9 @@ class Mannequin3DView(context: Context) : View(context) {
         isClickable = true
         isFocusable = false
         setWillNotDraw(false)
-        listOf("head", "shoulderL", "elbowL", "shoulderR", "elbowR",
-            "hipL", "kneeL", "hipR", "kneeR").forEach {
-            jointRotations[it] = JointRotation()
+        XBotRig.bones.forEach { spec ->
+            jointRotations[spec.name] = JointRotation()
+            jointHandles[spec.name] = JointHandle(spec.name, Vec3(spec.x, spec.y, spec.z))
         }
     }
 
@@ -145,7 +156,7 @@ class Mannequin3DView(context: Context) : View(context) {
         canvas.clipRect(0f, 0f, width.toFloat(), height.toFloat())
         drawDepthBufferedFaces(canvas)
         drawJointHandles(canvas)
-        drawRotationPanel(canvas)
+        drawRotationGizmo(canvas)
         drawGestureHint(canvas)
         canvas.restore()
     }
@@ -826,9 +837,9 @@ class Mannequin3DView(context: Context) : View(context) {
     fun resetCamera() {
         cameraYaw = -18f
         cameraPitch = 5f
-        cameraDistance = 3.55f
+        cameraDistance = 3.65f
         targetX = 0f
-        targetY = 0.04f
+        targetY = 0.91f
         targetZ = 0f
         invalidate()
     }
