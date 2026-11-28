@@ -6409,7 +6409,9 @@ class DrawingView(context: android.content.Context) : View(context) {
         root.put("paperColor", paperColor)
         val frameArray = JSONArray()
         val indices = (frameBitmaps.keys + frameBitmapFiles.keys + frames.keys + notes.keys + importedImages.keys +
-            backgroundFrameBitmaps.keys + backgroundFrameBitmapFiles.keys + framePaperColors.keys).toSet().sorted()
+            backgroundFrameBitmaps.keys + backgroundFrameBitmapFiles.keys + referenceFrameBitmaps.keys +
+            referenceFrameBitmapFiles.keys + referenceImageVisibleByFrame.keys + referenceImageOpacityByFrame.keys +
+            framePaperColors.keys).toSet().sorted()
         indices.forEach { index ->
             val frameObject = JSONObject()
             frameObject.put("index", index)
@@ -6461,6 +6463,30 @@ class DrawingView(context: android.content.Context) : View(context) {
                 }
             }
 
+            val referenceResident = referenceFrameBitmaps[index]?.takeIf { !it.isRecycled }
+            val referenceStored = referenceFrameBitmapFiles[index]
+            val hasReference = referenceResident != null ||
+                (referenceStored != null && referenceStored.isFile && referenceStored.length() > 0L)
+            if (hasReference) {
+                frameObject.put("referenceImageVisible", referenceImageVisibleByFrame[index] ?: true)
+                frameObject.put("referenceImageOpacity", (referenceImageOpacityByFrame[index] ?: 100).coerceIn(0, 100))
+                if (includeBitmapData) {
+                    val referenceBytes = when {
+                        referenceResident != null -> java.io.ByteArrayOutputStream().use { out ->
+                            if (!referenceResident.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                                throw java.io.IOException("No se pudo guardar la imagen de referencia del plano " + (index + 1))
+                            }
+                            out.toByteArray()
+                        }
+                        referenceStored != null -> referenceStored.readBytes()
+                        else -> throw java.io.IOException("No se pudo recuperar la imagen de referencia del plano " + (index + 1))
+                    }
+                    frameObject.put("referenceImage", Base64.encodeToString(referenceBytes, Base64.NO_WRAP))
+                } else {
+                    frameObject.put("referenceImageEntry", "reference/frame_" + index + ".png")
+                }
+            }
+
             val noteArray = JSONArray()
             notes[index]?.firstOrNull()?.let { noteArray.put(it) }
             frameObject.put("notes", noteArray)
@@ -6469,6 +6495,7 @@ class DrawingView(context: android.content.Context) : View(context) {
             if (!includeBitmapData && index != frame) {
                 spillFrameBitmap(index)
                 spillBackgroundFrameBitmap(index)
+                spillReferenceImage(index)
             }
         }
         root.put("frames", frameArray)
@@ -6478,7 +6505,9 @@ class DrawingView(context: android.content.Context) : View(context) {
 
     fun writeFramePngEntries(zip: ZipOutputStream) {
         val indices = (frameBitmaps.keys + frameBitmapFiles.keys + frames.keys + notes.keys + importedImages.keys +
-            backgroundFrameBitmaps.keys + backgroundFrameBitmapFiles.keys + framePaperColors.keys).toSet().sorted()
+            backgroundFrameBitmaps.keys + backgroundFrameBitmapFiles.keys + referenceFrameBitmaps.keys +
+            referenceFrameBitmapFiles.keys + referenceImageVisibleByFrame.keys + referenceImageOpacityByFrame.keys +
+            framePaperColors.keys).toSet().sorted()
         indices.forEach { index ->
             bakeLegacyFrame(index)
             zip.putNextEntry(ZipEntry("frames/frame_" + index + ".png"))
@@ -6516,6 +6545,27 @@ class DrawingView(context: android.content.Context) : View(context) {
                 zip.closeEntry()
                 if (index != frame) spillBackgroundFrameBitmap(index)
             }
+
+            val referenceResident = referenceFrameBitmaps[index]?.takeIf { !it.isRecycled }
+            val referenceStored = referenceFrameBitmapFiles[index]
+            val hasReference = referenceResident != null ||
+                (referenceStored != null && referenceStored.isFile && referenceStored.length() > 0L)
+            if (hasReference) {
+                zip.putNextEntry(ZipEntry("frames/reference/frame_" + index + ".png"))
+                when {
+                    referenceResident != null -> {
+                        if (!referenceResident.compress(Bitmap.CompressFormat.PNG, 100, zip)) {
+                            throw java.io.IOException("No se pudo guardar la imagen de referencia del plano " + (index + 1))
+                        }
+                    }
+                    referenceStored != null && referenceStored.isFile -> referenceStored.inputStream().buffered().use {
+                        it.copyTo(zip, 64 * 1024)
+                    }
+                }
+                zip.closeEntry()
+                if (index != frame) spillReferenceImage(index)
+            }
+
         }
     }
 
@@ -6534,6 +6584,13 @@ class DrawingView(context: android.content.Context) : View(context) {
         backgroundFrameBitmapFiles.values.forEach { if (it.exists()) it.delete() }
         backgroundFrameBitmapFiles.clear()
         backgroundFrameBitmapDirectory.listFiles()?.forEach { it.delete() }
+        referenceFrameBitmaps.values.forEach { if (!it.isRecycled) it.recycle() }
+        referenceFrameBitmaps.clear()
+        referenceFrameBitmapFiles.values.forEach { if (it.exists()) it.delete() }
+        referenceFrameBitmapFiles.clear()
+        referenceFrameBitmapDirectory.listFiles()?.forEach { it.delete() }
+        referenceImageVisibleByFrame.clear()
+        referenceImageOpacityByFrame.clear()
         backgroundPencil = false
         backgroundEraser = false
         eyedropperActive = false
@@ -6566,6 +6623,12 @@ class DrawingView(context: android.content.Context) : View(context) {
             val frameObject = array.optJSONObject(i) ?: continue
             val index = frameObject.optInt("index", i)
             if (frameObject.has("paperColor")) framePaperColors[index] = frameObject.optInt("paperColor", paperColor)
+            if (frameObject.has("referenceImageVisible")) {
+                referenceImageVisibleByFrame[index] = frameObject.optBoolean("referenceImageVisible", true)
+            }
+            if (frameObject.has("referenceImageOpacity")) {
+                referenceImageOpacityByFrame[index] = frameObject.optInt("referenceImageOpacity", 100).coerceIn(0, 100)
+            }
             val strokeArray = frameObject.optJSONArray("strokes") ?: JSONArray()
             val loadedStrokes = mutableListOf<Stroke>()
             for (j in 0 until strokeArray.length()) {
@@ -6671,6 +6734,43 @@ class DrawingView(context: android.content.Context) : View(context) {
                     throw IllegalStateException("No se pudo recuperar el fondo del plano " + (index + 1) + ": " + e.message, e)
                 }
             }
+            val referenceEntry = frameObject.optString("referenceImageEntry", "")
+            if (referenceEntry.isNotBlank() && assetDirectory != null) {
+                val safeFileName = File(referenceEntry).name
+                val source = File(File(assetDirectory, "reference"), safeFileName)
+                if (!source.isFile || source.length() <= 0L) {
+                    throw IllegalStateException("Falta la imagen de referencia del plano " + (index + 1))
+                }
+                referenceFrameBitmapFiles[index] = source
+            }
+            val referenceData = frameObject.optString("referenceImage", "")
+            if (referenceData.isNotBlank() && !referenceFrameBitmapFiles.containsKey(index)) {
+                try {
+                    val encoded = Base64.decode(referenceData, Base64.DEFAULT)
+                    if (index == frame) {
+                        val decoded = BitmapFactory.decodeByteArray(encoded, 0, encoded.size)
+                            ?: throw IllegalStateException("PNG de referencia inválido en el plano " + (index + 1))
+                        val normalized = if (decoded.width == 1920 && decoded.height == 1080 &&
+                            decoded.config == Bitmap.Config.ARGB_8888) {
+                            decoded
+                        } else {
+                            Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888).also { target ->
+                                Canvas(target).drawBitmap(decoded, null, Rect(0, 0, 1920, 1080),
+                                    Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+                                if (!decoded.isRecycled) decoded.recycle()
+                            }
+                        }
+                        referenceFrameBitmaps[index] = normalized
+                    } else {
+                        val referenceFile = referenceImageFile(index)
+                        FileOutputStream(referenceFile).use { it.write(encoded) }
+                    }
+                } catch (e: Exception) {
+                    throw IllegalStateException("No se pudo recuperar la imagen de referencia del plano " +
+                        (index + 1) + ": " + e.message, e)
+                }
+            }
+
             val noteArray = frameObject.optJSONArray("notes") ?: JSONArray()
             if (noteArray.length() > 0) {
                 notes[index] = mutableListOf(noteArray.optString(0))
