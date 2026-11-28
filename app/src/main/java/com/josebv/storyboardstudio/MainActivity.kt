@@ -2376,6 +2376,65 @@ class MainActivity : Activity() {
         if (resultCode != RESULT_OK || data?.data == null) return
         val uri = data.data!!
         when (requestCode) {
+            REQUEST_MANNEQUIN_MODEL -> {
+                val loading = showImportLoading()
+                Thread {
+                    val modelDirectory = mannequinModelFile.parentFile
+                        ?: throw IllegalStateException("Carpeta interna del modelo inválida")
+                    if (!modelDirectory.exists() && !modelDirectory.mkdirs()) {
+                        throw IllegalStateException("No se pudo crear la carpeta del modelo")
+                    }
+                    val staged = File(modelDirectory, "X_Bot_Mixamo.glb.importing")
+                    val backup = File(modelDirectory, "X_Bot_Mixamo.glb.previous")
+                    try {
+                        contentResolver.openInputStream(uri)?.use { input ->
+                            FileOutputStream(staged).use { output -> input.copyTo(output, 64 * 1024) }
+                        } ?: throw IllegalStateException("No se pudo leer el GLB seleccionado")
+
+                        if (staged.length() < 20L || staged.length() > 100L * 1024L * 1024L) {
+                            throw IllegalArgumentException("El GLB está vacío o supera el límite de 100 MB")
+                        }
+                        val header = ByteArray(12)
+                        staged.inputStream().use { input ->
+                            if (input.read(header) != header.size) {
+                                throw IllegalArgumentException("Encabezado GLB incompleto")
+                            }
+                        }
+                        val glbHeader = java.nio.ByteBuffer.wrap(header).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                        if (header[0] != 'g'.code.toByte() || header[1] != 'l'.code.toByte() ||
+                            header[2] != 'T'.code.toByte() || header[3] != 'F'.code.toByte() ||
+                            glbHeader.getInt(4) != 2 || glbHeader.getInt(8).toLong() != staged.length()) {
+                            throw IllegalArgumentException("El archivo no es un GLB 2.0 válido")
+                        }
+
+                        if (backup.exists()) backup.delete()
+                        if (mannequinModelFile.exists() && !mannequinModelFile.renameTo(backup)) {
+                            throw IllegalStateException("No se pudo proteger el modelo instalado")
+                        }
+                        if (!staged.renameTo(mannequinModelFile)) {
+                            if (backup.exists()) backup.renameTo(mannequinModelFile)
+                            throw IllegalStateException("No se pudo instalar el modelo")
+                        }
+                        backup.delete()
+
+                        runOnUiThread {
+                            loading.dismiss()
+                            showMannequinViewer()
+                            mannequinView?.loadModel(mannequinModelFile)
+                            setStatus("X Bot instalado · cargando malla y esqueleto Mixamo")
+                            Toast.makeText(this, "Modelo X Bot instalado correctamente", Toast.LENGTH_SHORT).show()
+                        }
+                    } catch (error: Exception) {
+                        staged.delete()
+                        if (!mannequinModelFile.exists() && backup.exists()) backup.renameTo(mannequinModelFile)
+                        runOnUiThread {
+                            loading.dismiss()
+                            setStatus("No se pudo instalar el modelo: ${error.message}")
+                            Toast.makeText(this, "Error al importar el modelo 3D: ${error.message}", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }.start()
+            }
             REQUEST_SESSION -> {
                 val staged = File(cacheDir, "selected_session_${SystemClock.uptimeMillis()}.sbd")
                 try {
@@ -3272,7 +3331,13 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         saveSession(showMessage = false)
+        mannequinView?.pause3D()
         super.onPause()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        mannequinView?.resume3D()
     }
 
     override fun onDestroy() {
