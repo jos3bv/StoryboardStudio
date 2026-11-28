@@ -2380,22 +2380,25 @@ class MainActivity : Activity() {
                 val loading = showImportLoading()
                 Thread {
                     val modelDirectory = mannequinModelFile.parentFile
-                        ?: throw IllegalStateException("Carpeta interna del modelo inválida")
-                    if (!modelDirectory.exists() && !modelDirectory.mkdirs()) {
-                        throw IllegalStateException("No se pudo crear la carpeta del modelo")
-                    }
-                    val staged = File(modelDirectory, "X_Bot_Mixamo.glb.importing")
-                    val backup = File(modelDirectory, "X_Bot_Mixamo.glb.previous")
+                    val staged = if (modelDirectory != null) File(modelDirectory, "X_Bot_Mixamo.glb.importing") else null
+                    val backup = if (modelDirectory != null) File(modelDirectory, "X_Bot_Mixamo.glb.previous") else null
                     try {
+                        if (modelDirectory == null) throw IllegalStateException("Carpeta interna del modelo inválida")
+                        if (!modelDirectory.exists() && !modelDirectory.mkdirs()) {
+                            throw IllegalStateException("No se pudo crear la carpeta del modelo")
+                        }
+                        val stageFile = staged ?: throw IllegalStateException("No se pudo preparar la importación")
+                        val backupFile = backup ?: throw IllegalStateException("No se pudo preparar la copia de seguridad")
+
                         contentResolver.openInputStream(uri)?.use { input ->
-                            FileOutputStream(staged).use { output -> input.copyTo(output, 64 * 1024) }
+                            FileOutputStream(stageFile).use { output -> input.copyTo(output, 64 * 1024) }
                         } ?: throw IllegalStateException("No se pudo leer el GLB seleccionado")
 
-                        if (staged.length() < 20L || staged.length() > 100L * 1024L * 1024L) {
+                        if (stageFile.length() < 20L || stageFile.length() > 100L * 1024L * 1024L) {
                             throw IllegalArgumentException("El GLB está vacío o supera el límite de 100 MB")
                         }
                         val header = ByteArray(12)
-                        staged.inputStream().use { input ->
+                        stageFile.inputStream().use { input ->
                             if (input.read(header) != header.size) {
                                 throw IllegalArgumentException("Encabezado GLB incompleto")
                             }
@@ -2403,30 +2406,31 @@ class MainActivity : Activity() {
                         val glbHeader = java.nio.ByteBuffer.wrap(header).order(java.nio.ByteOrder.LITTLE_ENDIAN)
                         if (header[0] != 'g'.code.toByte() || header[1] != 'l'.code.toByte() ||
                             header[2] != 'T'.code.toByte() || header[3] != 'F'.code.toByte() ||
-                            glbHeader.getInt(4) != 2 || glbHeader.getInt(8).toLong() != staged.length()) {
+                            glbHeader.getInt(4) != 2 || glbHeader.getInt(8).toLong() != stageFile.length()) {
                             throw IllegalArgumentException("El archivo no es un GLB 2.0 válido")
                         }
 
-                        if (backup.exists()) backup.delete()
-                        if (mannequinModelFile.exists() && !mannequinModelFile.renameTo(backup)) {
+                        if (backupFile.exists()) backupFile.delete()
+                        if (mannequinModelFile.exists() && !mannequinModelFile.renameTo(backupFile)) {
                             throw IllegalStateException("No se pudo proteger el modelo instalado")
                         }
-                        if (!staged.renameTo(mannequinModelFile)) {
-                            if (backup.exists()) backup.renameTo(mannequinModelFile)
+                        if (!stageFile.renameTo(mannequinModelFile)) {
+                            if (backupFile.exists()) backupFile.renameTo(mannequinModelFile)
                             throw IllegalStateException("No se pudo instalar el modelo")
                         }
-                        backup.delete()
+                        backupFile.delete()
 
                         runOnUiThread {
                             loading.dismiss()
                             showMannequinViewer()
-                            mannequinView?.loadModel(mannequinModelFile)
                             setStatus("X Bot instalado · cargando malla y esqueleto Mixamo")
                             Toast.makeText(this, "Modelo X Bot instalado correctamente", Toast.LENGTH_SHORT).show()
                         }
                     } catch (error: Exception) {
-                        staged.delete()
-                        if (!mannequinModelFile.exists() && backup.exists()) backup.renameTo(mannequinModelFile)
+                        staged?.delete()
+                        if (!mannequinModelFile.exists() && backup?.exists() == true) {
+                            backup.renameTo(mannequinModelFile)
+                        }
                         runOnUiThread {
                             loading.dismiss()
                             setStatus("No se pudo instalar el modelo: ${error.message}")
