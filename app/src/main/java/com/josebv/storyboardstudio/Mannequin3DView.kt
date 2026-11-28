@@ -69,6 +69,19 @@ class Mannequin3DView(context: Context) : View(context) {
     private val jointHandles = linkedMapOf<String, JointHandle>()
     private val jointRotations = HashMap<String, JointRotation>()
     private val boneSpecs = XBotRig.bones.associateBy { it.name }
+    // The full FBX hierarchy still drives the shape, but only these principal joints
+    // receive visible/selectable handles. Fingers pivot at their base, not every phalanx.
+    private val controllerBoneNames = setOf(
+        "Hips", "Spine", "Spine1", "Spine2", "Neck", "Head",
+        "RightShoulder", "RightArm", "RightForeArm", "RightHand",
+        "LeftShoulder", "LeftArm", "LeftForeArm", "LeftHand",
+        "RightHandThumb1", "RightHandIndex1", "RightHandMiddle1",
+        "RightHandRing1", "RightHandPinky1",
+        "LeftHandThumb1", "LeftHandIndex1", "LeftHandMiddle1",
+        "LeftHandRing1", "LeftHandPinky1",
+        "RightUpLeg", "RightLeg", "RightFoot",
+        "LeftUpLeg", "LeftLeg", "LeftFoot"
+    )
     private val bonePose = HashMap<String, BonePose>()
     private val gizmoRings = HashMap<Char, List<GizmoPoint>>()
     private val skinnedBodyMesh = Mesh(FloatArray(bodyMesh.vertices.size), bodyMesh.indices)
@@ -97,11 +110,11 @@ class Mannequin3DView(context: Context) : View(context) {
     private var stylusManipulationEnabled = false
 
     private val cameraFovRadians = Math.toRadians(38.0).toFloat()
-    // Warm, restrained wood tones keep the reference readable without heavy textures.
-    private val modelTint = Color.rgb(157, 105, 62)
-    private val modelLight = Color.rgb(193, 145, 99)
-    private val modelShade = Color.rgb(116, 73, 43)
-    private val jointTint = Color.rgb(91, 59, 37)
+    // Neutral lead-gray materials with subtle light and shadow variation.
+    private val modelTint = Color.rgb(142, 147, 154)
+    private val modelLight = Color.rgb(181, 185, 192)
+    private val modelShade = Color.rgb(94, 100, 108)
+    private val jointTint = Color.rgb(65, 70, 78)
     private val selectedTint = Color.rgb(255, 183, 65)
     private val axisXColor = Color.rgb(235, 91, 87)
     private val axisYColor = Color.rgb(96, 206, 131)
@@ -114,7 +127,9 @@ class Mannequin3DView(context: Context) : View(context) {
         setWillNotDraw(false)
         XBotRig.bones.forEach { spec ->
             jointRotations[spec.name] = JointRotation()
-            jointHandles[spec.name] = JointHandle(spec.name, Vec3(spec.x, spec.y, spec.z))
+            if (spec.name in controllerBoneNames) {
+                jointHandles[spec.name] = JointHandle(spec.name, Vec3(spec.x, spec.y, spec.z))
+            }
         }
     }
 
@@ -226,7 +241,7 @@ class Mannequin3DView(context: Context) : View(context) {
     }
 
     /**
-     * Builds the lightweight wooden mannequin from the supplied X Bot bind pose.
+     * Builds the lightweight gray mannequin from the supplied X Bot bind pose.
      * The FBX is used only as a source of proportions and the 65-bone hierarchy:
      * no FBX geometry, textures or runtime loader are included in the application.
      */
@@ -252,11 +267,11 @@ class Mannequin3DView(context: Context) : View(context) {
         drawEllipsoid(jawCenter, 0.071f, 0.052f, 0.082f, modelTint,
             headRotation.x, headRotation.y, headRotation.z)
 
-        // Every visible limb and every finger segment follows the exact parent links
-        // extracted from the X Bot FBX. The end markers remain selectable as pivots.
+        // Keep the complete limb and finger geometry, but expose only principal controls:
+        // pelvis, three spine sections, neck/head, arm chains, finger bases and leg/foot.
         XBotRig.bones.forEach { spec ->
             val pose = bonePose[spec.name] ?: return@forEach
-            rememberJoint(spec.name, pose.position)
+            if (spec.name in controllerBoneNames) rememberJoint(spec.name, pose.position)
 
             val parentName = spec.parent
             if (parentName != null && shouldDrawBoneSegment(spec.name)) {
@@ -271,16 +286,18 @@ class Mannequin3DView(context: Context) : View(context) {
                 }
             }
 
-            if (spec.radius >= 0.018f && spec.name !in setOf("Head", "Neck")) {
-                val jointRadius = spec.radius * if (spec.name.contains("Hand")) 0.72f else 0.84f
-                drawEllipsoid(
-                    pose.position,
-                    jointRadius, jointRadius, jointRadius,
-                    jointTint
-                )
-            } else if (spec.radius in 0.008f..0.0179f) {
-                val jointRadius = spec.radius * 0.78f
-                drawEllipsoid(pose.position, jointRadius, jointRadius, jointRadius, modelShade)
+            if (spec.name in controllerBoneNames) {
+                if (spec.radius >= 0.018f && spec.name !in setOf("Head", "Neck")) {
+                    val jointRadius = spec.radius * if (spec.name.contains("Hand")) 0.72f else 0.84f
+                    drawEllipsoid(
+                        pose.position,
+                        jointRadius, jointRadius, jointRadius,
+                        jointTint
+                    )
+                } else if (spec.radius in 0.008f..0.0179f) {
+                    val jointRadius = spec.radius * 0.78f
+                    drawEllipsoid(pose.position, jointRadius, jointRadius, jointRadius, jointTint)
+                }
             }
         }
 
@@ -670,7 +687,7 @@ class Mannequin3DView(context: Context) : View(context) {
                 else -> 3.1f * density
             }
             paint.style = Paint.Style.FILL
-            paint.color = if (selected) selectedTint else Color.argb(205, 224, 192, 151)
+            paint.color = if (selected) selectedTint else Color.argb(225, 210, 215, 221)
             canvas.drawCircle(handle.screenX, handle.screenY, markerRadius, paint)
             if (selected) {
                 paint.style = Paint.Style.STROKE
@@ -905,7 +922,7 @@ class Mannequin3DView(context: Context) : View(context) {
                 } else if (event.pointerCount >= 2) {
                     val currentDistance = pointerDistance(event)
                     if (previousPointerDistance > 1f && currentDistance > 1f) {
-                        cameraDistance = (cameraDistance * previousPointerDistance / currentDistance).coerceIn(2.0f, 7.2f)
+                        cameraDistance = (cameraDistance * previousPointerDistance / currentDistance).coerceIn(0.58f, 7.2f)
                     }
                     val centerX = (event.getX(0) + event.getX(1)) * 0.5f
                     val centerY = (event.getY(0) + event.getY(1)) * 0.5f
