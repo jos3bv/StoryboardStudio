@@ -887,7 +887,7 @@ class MainActivity : Activity() {
             elevation = 0f
             stateListAnimator = null
             tag = true
-            setButtonIcon(this, "ic_visibility", 32)
+            setButtonIcon(this, "ic_visibility", 11)
             setOnClickListener { action() }
         }
         foregroundVisibilityButton = layerEyeButton("Ocultar trazo de lápiz") {
@@ -912,7 +912,7 @@ class MainActivity : Activity() {
             clipChildren = false
             clipToPadding = false
         }
-        fun importButton(iconName: String, description: String, action: () -> Unit): Button {
+        fun importButton(iconName: String, description: String, iconSizeDp: Int = 32, action: () -> Unit): Button {
             val b = Button(this).apply {
                 text = ""
                 contentDescription = description
@@ -928,7 +928,7 @@ class MainActivity : Activity() {
                 stateListAnimator = null
                 setPadding(0, 0, 0, 0)
                 setOnClickListener { action() }
-                setButtonIcon(this, iconName, 32)
+                setButtonIcon(this, iconName, iconSizeDp)
                 tag = false
                 compoundDrawables.getOrNull(1)?.alpha = 128
             }
@@ -938,7 +938,9 @@ class MainActivity : Activity() {
             return b
         }
         importButton("ic_import_image", "Importar imagen de referencia") { chooseImage() }
-        referenceImageVisibilityButton = importButton("ic_import_image", "Mostrar/Ocultar imagen de referencia") {
+        // Temporary icon: reuse the PDF export artwork until the final SRT icon is supplied.
+        importButton("ic_import_srt", "Importar archivo SRT") { chooseSrt() }
+        referenceImageVisibilityButton = importButton("ic_visibility", "Mostrar/Ocultar imagen de referencia", 11) {
             if (!drawing.hasReferenceImage()) {
                 Toast.makeText(this, "No hay una imagen de referencia cargada", Toast.LENGTH_SHORT).show()
             } else {
@@ -947,8 +949,6 @@ class MainActivity : Activity() {
                 scheduleAutosave()
             }
         }
-        // Temporary icon: reuse the PDF export artwork until the final SRT icon is supplied.
-        importButton("ic_import_srt", "Importar archivo SRT") { chooseSrt() }
         sideContent.addView(imports, LinearLayout.LayoutParams(-1, dp(36)))
 
         val referenceOpacityRow = LinearLayout(this).apply {
