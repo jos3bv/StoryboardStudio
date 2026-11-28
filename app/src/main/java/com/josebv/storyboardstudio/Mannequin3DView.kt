@@ -6,6 +6,7 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.opengl.Matrix
+import android.os.Build
 import android.view.MotionEvent
 import android.view.View
 import kotlin.math.abs
@@ -29,7 +30,12 @@ class Mannequin3DView(context: Context) : View(context) {
 
     private data class Face(
         val depth: Float,
-        val path: Path,
+        val x1: Float,
+        val y1: Float,
+        val x2: Float,
+        val y2: Float,
+        val x3: Float,
+        val y3: Float,
         val color: Int
     )
 
@@ -55,6 +61,8 @@ class Mannequin3DView(context: Context) : View(context) {
     private val transformPoint = FloatArray(4)
 
     private val faces = ArrayList<Face>(9000)
+    private var batchVertices = FloatArray(0)
+    private var batchColors = IntArray(0)
     private val jointHandles = linkedMapOf<String, JointHandle>()
     private val jointAngles = HashMap<String, Float>()
     private val jointDepthAngles = HashMap<String, Float>()
@@ -113,9 +121,19 @@ class Mannequin3DView(context: Context) : View(context) {
 
         canvas.save()
         canvas.clipRect(0f, 0f, width.toFloat(), height.toFloat())
-        faces.forEach { face ->
-            paint.color = face.color
-            canvas.drawPath(face.path, paint)
+        if (Build.VERSION.SDK_INT >= 29 && canvas.isHardwareAccelerated) {
+            drawFacesBatched(canvas)
+        } else {
+            faces.forEach { face ->
+                paint.color = face.color
+                val path = Path().apply {
+                    moveTo(face.x1, face.y1)
+                    lineTo(face.x2, face.y2)
+                    lineTo(face.x3, face.y3)
+                    close()
+                }
+                canvas.drawPath(path, paint)
+            }
         }
         drawJointHandles(canvas)
         drawGestureHint(canvas)
@@ -370,14 +388,54 @@ class Mannequin3DView(context: Context) : View(context) {
             val screenB = projectCamera(bx, by, bz) ?: continue
             val screenC = projectCamera(cx, cy, cz) ?: continue
 
-            val path = Path().apply {
-                moveTo(screenA.first, screenA.second)
-                lineTo(screenB.first, screenB.second)
-                lineTo(screenC.first, screenC.second)
-                close()
-            }
-            faces.add(Face((depthA + depthB + depthC) / 3f, path, faceColor))
+            faces.add(
+                Face(
+                    (depthA + depthB + depthC) / 3f,
+                    screenA.first, screenA.second,
+                    screenB.first, screenB.second,
+                    screenC.first, screenC.second,
+                    faceColor
+                )
+            )
         }
+    }
+
+    private fun drawFacesBatched(canvas: Canvas) {
+        val triangleCount = faces.size
+        val vertexCount = triangleCount * 3
+        val floatCount = vertexCount * 2
+        if (batchVertices.size < floatCount) batchVertices = FloatArray(floatCount)
+        if (batchColors.size < vertexCount) batchColors = IntArray(vertexCount)
+
+        var v = 0
+        var colorIndex = 0
+        faces.forEach { face ->
+            batchVertices[v++] = face.x1
+            batchVertices[v++] = face.y1
+            batchVertices[v++] = face.x2
+            batchVertices[v++] = face.y2
+            batchVertices[v++] = face.x3
+            batchVertices[v++] = face.y3
+            batchColors[colorIndex++] = face.color
+            batchColors[colorIndex++] = face.color
+            batchColors[colorIndex++] = face.color
+        }
+
+        paint.color = Color.WHITE
+        canvas.drawVertices(
+            Canvas.VertexMode.TRIANGLES,
+            vertexCount,
+            batchVertices,
+            0,
+            null,
+            0,
+            batchColors,
+            0,
+            null,
+            0,
+            0,
+            paint
+        )
     }
 
     private fun shadeColor(color: Int, shade: Float): Int = Color.rgb(
