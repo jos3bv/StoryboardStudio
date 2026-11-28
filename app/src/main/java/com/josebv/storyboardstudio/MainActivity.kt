@@ -752,9 +752,16 @@ class MainActivity : Activity() {
                 minimumHeight = 0
                 stateListAnimator = null
                 setOnClickListener {
-                    // Any other tool gives the S Pen back to the drawing surface.
-                    // Finger gestures remain available to rotate and pose the visible mannequin.
-                    if (description != "Maniquí 3D") mannequinView?.setStylusManipulationEnabled(false)
+                    // Any other tool gives the S Pen back to drawing while leaving the
+                    // visible X Bot available to finger gestures. Tapping its tool again
+                    // reactivates the S Pen without hiding the model.
+                    if (description != "Maniquí 3D") {
+                        mannequinView?.setStylusManipulationEnabled(false)
+                        if (mannequinView?.visibility == View.VISIBLE && mannequinActive) {
+                            mannequinActive = false
+                            updateMannequinButtonState()
+                        }
+                    }
                     if (description != "Selección tipo lazo") {
                         drawing.cancelSelection()
                         selectionActionsView?.visibility = View.GONE
