@@ -298,15 +298,14 @@ class XBot3DView(context: Context) : FrameLayout(context) {
         if (!isAttachedToWindow || modelSurface.width <= 0 || modelSurface.height <= 0) return null
         return try {
             val viewer = ModelViewer(modelSurface)
-            viewer.autoPlayAnimations = false
             viewer.view.blendMode = FilamentView.BlendMode.TRANSLUCENT
             viewer.scene.skybox = null
             val clear = viewer.renderer.clearOptions
             clear.clear = true
-            clear.clearColor[0] = 0.0
-            clear.clearColor[1] = 0.0
-            clear.clearColor[2] = 0.0
-            clear.clearColor[3] = 0.0
+            clear.clearColor[0] = 0f
+            clear.clearColor[1] = 0f
+            clear.clearColor[2] = 0f
+            clear.clearColor[3] = 0f
             viewer.renderer.clearOptions = clear
             modelViewer = viewer
             pendingModelFile?.let { loadModelIntoViewer(viewer, it) }
@@ -359,7 +358,7 @@ class XBot3DView(context: Context) : FrameLayout(context) {
                 if (!transformManager.hasComponent(entity)) return@forEach
                 val transformInstance = transformManager.getInstance(entity)
                 jointEntities[name] = entity
-                baseLocalTransforms[name] = transformManager.getTransform(transformInstance, null).copyOf()
+                baseLocalTransforms[name] = transformManager.getTransform(transformInstance, FloatArray(16)).copyOf()
                 jointRotations[name] = floatArrayOf(0f, 0f, 0f)
             }
             jointNameList = jointEntities.keys.toList()
@@ -447,8 +446,8 @@ class XBot3DView(context: Context) : FrameLayout(context) {
         val viewer = modelViewer ?: return
         if (jointEntities.isEmpty() || modelSurface.width <= 0 || modelSurface.height <= 0) return
         val tm = viewer.engine.transformManager
-        val viewMatrix = viewer.camera.getViewMatrix(null).map { it.toFloat() }.toFloatArray()
-        val projectionMatrix = viewer.camera.getProjectionMatrix(null).map { it.toFloat() }.toFloatArray()
+        val viewMatrix = viewer.camera.getViewMatrix(FloatArray(16))
+        val projectionMatrix = viewer.camera.getProjectionMatrix(FloatArray(16))
         val viewProjection = FloatArray(16)
         Matrix.multiplyMM(viewProjection, 0, projectionMatrix, 0, viewMatrix, 0)
 
@@ -496,7 +495,7 @@ class XBot3DView(context: Context) : FrameLayout(context) {
     }
 
     fun resetCamera() {
-        modelViewer?.resetToDefaultState()
+        // Restore the character's bind pose; the orbit camera remains under direct touch control.
         jointEntities.keys.forEach { setJointRotation(it, 0f, 0f, 0f) }
     }
 
