@@ -1,6 +1,6 @@
 package com.josebv.storyboardstudio
 
-// BV'Storyboarder 0.9.75 - experimental background pencil.
+// BV Storyboarder 0.9.92 - independent layer visibility and rolling autosave versions.
 
 import android.app.Activity
 import android.app.AlertDialog
@@ -109,7 +109,10 @@ class MainActivity : Activity() {
     private var restoringSession = false
     private var autosaveDirty = false
     private var autosaveScheduled = false
+    private var versionAutosaveDirty = false
+    private var versionAutosaveScheduled = false
     private var lastAutosaveChangeUptime = 0L
+    private val autosaveVersionsDirectory by lazy { File(appStorageDirectory, "Autosave/Versions") }
     private var audioUri: Uri? = null
     private var audioDurationMs = 0
     private var audioActionButton: View? = null
@@ -120,6 +123,8 @@ class MainActivity : Activity() {
     private var pressureToolButton: Button? = null
     private var lassoToolButton: Button? = null
     private var referenceImageVisibilityButton: Button? = null
+    private var foregroundVisibilityButton: Button? = null
+    private var backgroundVisibilityButton: Button? = null
     private var referenceImageOpacitySlider: SeekBar? = null
     private var referenceImageOpacityLabel: TextView? = null
     private var backgroundPencilToolButton: Button? = null
@@ -496,6 +501,9 @@ class MainActivity : Activity() {
         }?.forEach { it.deleteRecursively() }
         loadSession()
         handler.removeCallbacks(autosaveRunnable)
+        handler.removeCallbacks(versionAutosaveRunnable)
+        versionAutosaveScheduled = false
+        versionAutosaveDirty = false
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
@@ -866,6 +874,35 @@ class MainActivity : Activity() {
         sideContent.addView(importLabel, LinearLayout.LayoutParams(-1, dp(25)).apply {
             setMargins(0, dp(10), 0, 0)
         })
+        fun layerEyeButton(description: String, action: () -> Unit): Button = Button(this).apply {
+            text = ""
+            contentDescription = description
+            isAllCaps = false
+            minWidth = 0; minimumWidth = 0; minHeight = 0; minimumHeight = 0
+            setPadding(0, 0, 0, 0)
+            setTextColor(Color.LTGRAY)
+            background = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
+            elevation = 0f
+            stateListAnimator = null
+            tag = true
+            setButtonIcon(this, "ic_visibility", 27)
+            setOnClickListener { action() }
+        }
+        foregroundVisibilityButton = layerEyeButton("Ocultar trazo de lápiz") {
+            drawing.toggleForegroundVisibility()
+            updateLayerVisibilityControls()
+            scheduleAutosave()
+        }
+        backgroundVisibilityButton = layerEyeButton("Ocultar trazo de fondo") {
+            drawing.toggleBackgroundVisibility()
+            updateLayerVisibilityControls()
+            scheduleAutosave()
+        }
+        toolRow1.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        toolRow1.addView(foregroundVisibilityButton, LinearLayout.LayoutParams(dp(34), dp(40)))
+        toolRow3.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        toolRow3.addView(backgroundVisibilityButton, LinearLayout.LayoutParams(dp(34), dp(40)))
+
         val imports = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -1570,6 +1607,19 @@ class MainActivity : Activity() {
             if (slider.progress != opacity) slider.progress = opacity
         }
         referenceImageOpacityLabel?.text = "$opacity%"
+        updateLayerVisibilityControls()
+    }
+
+    private fun updateLayerVisibilityControls() {
+        if (!::drawing.isInitialized) return
+        fun update(button: Button?, visible: Boolean, label: String) {
+            button ?: return
+            button.tag = visible
+            button.contentDescription = if (visible) "Ocultar $label" else "Mostrar $label"
+            button.compoundDrawables.getOrNull(1)?.alpha = if (visible) 255 else 105
+        }
+        update(foregroundVisibilityButton, drawing.isForegroundVisible(), "trazo de lápiz")
+        update(backgroundVisibilityButton, drawing.isBackgroundVisible(), "trazo de fondo")
     }
 
     private fun showPaperColorDialog() {
@@ -2726,6 +2776,11 @@ class MainActivity : Activity() {
     private fun scheduleAutosave() {
         if (restoringSession) return
         autosaveDirty = true
+        versionAutosaveDirty = true
+        if (!versionAutosaveScheduled) {
+            versionAutosaveScheduled = true
+            handler.postDelayed(versionAutosaveRunnable, 180_000L)
+        }
         lastAutosaveChangeUptime = SystemClock.uptimeMillis()
         if (!autosaveScheduled) {
             autosaveScheduled = true
@@ -2751,6 +2806,42 @@ class MainActivity : Activity() {
                 return
             }
             saveSession(showMessage = false)
+        }
+    }
+
+    private val versionAutosaveRunnable = object : Runnable {
+        override fun run() {
+            if (isFinishing || isDestroyed || restoringSession || !::drawing.isInitialized) {
+                versionAutosaveScheduled = false
+                return
+            }
+            if (!versionAutosaveDirty) {
+                versionAutosaveScheduled = false
+                return
+            }
+            val quietTime = SystemClock.uptimeMillis() - lastAutosaveChangeUptime
+            if (drawing.isStrokeInProgress() || quietTime < 1_000L) {
+                handler.postDelayed(this, 500L)
+                return
+            }
+            try {
+                if (!autosaveVersionsDirectory.exists() && !autosaveVersionsDirectory.mkdirs()) {
+                    throw java.io.IOException("No se pudo crear la carpeta de versiones de autoguardado")
+                }
+                val snapshot = File(autosaveVersionsDirectory, "version_${System.currentTimeMillis()}.sbd")
+                writeProjectArchive(snapshot)
+                versionAutosaveDirty = false
+                versionAutosaveScheduled = false
+                autosaveVersionsDirectory.listFiles()
+                    ?.filter { it.isFile && it.extension.equals("sbd", ignoreCase = true) }
+                    ?.sortedByDescending { it.lastModified() }
+                    ?.drop(5)
+                    ?.forEach { it.delete() }
+            } catch (error: Exception) {
+                android.util.Log.e("StoryboardStudio", "Versioned autosave failed", error)
+                setStatus("Error en versión de autoguardado: ${error.message}")
+                handler.postDelayed(this, 30_000L)
+            }
         }
     }
 
@@ -3303,6 +3394,7 @@ class MainActivity : Activity() {
         activeSessionAssetDirectory = null
         stopPlayback()
         handler.removeCallbacksAndMessages(null)
+        versionAutosaveScheduled = false
         mediaPlayer?.release()
         mediaPlayer = null
         super.onDestroy()
@@ -4139,6 +4231,8 @@ class DrawingView(context: android.content.Context) : View(context) {
     private val referenceFrameBitmapDirectory = File(context.filesDir, "storyboard_reference_cache").apply { mkdirs() }
     private val referenceImageVisibleByFrame = mutableMapOf<Int, Boolean>()
     private val referenceImageOpacityByFrame = mutableMapOf<Int, Int>()
+    private val foregroundVisibleByFrame = mutableMapOf<Int, Boolean>()
+    private val backgroundVisibleByFrame = mutableMapOf<Int, Boolean>()
 
     private data class PlaybackPreviewSource(
         val foregroundScaled: Bitmap?,
@@ -4149,6 +4243,8 @@ class DrawingView(context: android.content.Context) : View(context) {
         val referenceFile: File?,
         val referenceVisible: Boolean,
         val referenceOpacity: Int,
+        val foregroundVisible: Boolean,
+        val backgroundVisible: Boolean,
         val paperColor: Int,
         val note: String?,
         val noteColor: Int
@@ -4196,6 +4292,8 @@ class DrawingView(context: android.content.Context) : View(context) {
             referenceFile = if (referenceMemory == null) referenceFrameBitmapFiles[index] else null,
             referenceVisible = referenceImageVisibleByFrame[index] ?: true,
             referenceOpacity = referenceImageOpacityByFrame[index] ?: 100,
+            foregroundVisible = foregroundVisibleByFrame[index] ?: true,
+            backgroundVisible = backgroundVisibleByFrame[index] ?: true,
             paperColor = canvasPaperColor(index),
             note = notes[index]?.firstOrNull(),
             noteColor = noteColors[index] ?: Color.RED
@@ -4235,8 +4333,8 @@ class DrawingView(context: android.content.Context) : View(context) {
                 reference?.let { canvas.drawBitmap(it, null, destination, paint) }
                 paint.alpha = 255
             }
-            background?.let { canvas.drawBitmap(it, null, destination, paint) }
-            foreground?.let { canvas.drawBitmap(it, null, destination, paint) }
+            if (source.backgroundVisible) background?.let { canvas.drawBitmap(it, null, destination, paint) }
+            if (source.foregroundVisible) foreground?.let { canvas.drawBitmap(it, null, destination, paint) }
             source.note?.takeIf { it.isNotBlank() }?.let { note ->
                 paint.color = source.noteColor
                 paint.textSize = 17f
@@ -4940,6 +5038,8 @@ class DrawingView(context: android.content.Context) : View(context) {
         referenceFrameBitmapDirectory.listFiles()?.forEach { it.delete() }
         referenceImageVisibleByFrame.clear()
         referenceImageOpacityByFrame.clear()
+        foregroundVisibleByFrame.clear()
+        backgroundVisibleByFrame.clear()
         backgroundPencil = false
         backgroundEraser = false
         paperColor = Color.WHITE
@@ -5114,6 +5214,30 @@ class DrawingView(context: android.content.Context) : View(context) {
     }
     fun changeBrush(delta: Float) { setActiveBrushSize(activeBrushSize() + delta) }
     fun brushSize(): Float = activeBrushSize()
+    fun isForegroundVisible(index: Int = frame): Boolean = foregroundVisibleByFrame[index] ?: true
+
+    fun isBackgroundVisible(index: Int = frame): Boolean = backgroundVisibleByFrame[index] ?: true
+
+    fun toggleForegroundVisibility(): Boolean {
+        val next = !isForegroundVisible(frame)
+        foregroundVisibleByFrame[frame] = next
+        invalidatePlaybackPreview(frame)
+        invalidate()
+        onChanged?.invoke()
+        onHistoryAction?.invoke()
+        return next
+    }
+
+    fun toggleBackgroundVisibility(): Boolean {
+        val next = !isBackgroundVisible(frame)
+        backgroundVisibleByFrame[frame] = next
+        invalidatePlaybackPreview(frame)
+        invalidate()
+        onChanged?.invoke()
+        onHistoryAction?.invoke()
+        return next
+    }
+
     fun hasReferenceImage(index: Int = frame): Boolean {
         val resident = referenceFrameBitmaps[index]
         if (resident != null && !resident.isRecycled) return true
@@ -5264,6 +5388,8 @@ class DrawingView(context: android.content.Context) : View(context) {
             ?.copy(Bitmap.Config.ARGB_8888, true)
         val sourceReferenceVisible = isReferenceImageVisible(source)
         val sourceReferenceOpacity = referenceImageOpacity(source)
+        val sourceForegroundVisible = isForegroundVisible(source)
+        val sourceBackgroundVisible = isBackgroundVisible(source)
         val sourceStrokes = frames[source]?.let { cloneStrokes(it) }
         val sourceNotes = notes[source]?.take(1)?.toMutableList()
         val sourceNoteColor = noteColors[source]
@@ -5278,6 +5404,8 @@ class DrawingView(context: android.content.Context) : View(context) {
             referenceImageVisibleByFrame[target] = sourceReferenceVisible
             referenceImageOpacityByFrame[target] = sourceReferenceOpacity
         }
+        foregroundVisibleByFrame[target] = sourceForegroundVisible
+        backgroundVisibleByFrame[target] = sourceBackgroundVisible
         if (sourceNotes != null) notes[target] = sourceNotes
         sourceNoteColor?.let { noteColors[target] = it }
         if (sourcePaperColor != paperColor) framePaperColors[target] = sourcePaperColor
@@ -5314,6 +5442,12 @@ class DrawingView(context: android.content.Context) : View(context) {
         val shiftedReferenceOpacity = mutableMapOf<Int, Int>()
         referenceImageOpacityByFrame.forEach { (k, v) -> shiftedReferenceOpacity[if (k >= at) k + 1 else k] = v }
         referenceImageOpacityByFrame.clear(); referenceImageOpacityByFrame.putAll(shiftedReferenceOpacity)
+        val shiftedForegroundVisibility = mutableMapOf<Int, Boolean>()
+        foregroundVisibleByFrame.forEach { (k, v) -> shiftedForegroundVisibility[if (k >= at) k + 1 else k] = v }
+        foregroundVisibleByFrame.clear(); foregroundVisibleByFrame.putAll(shiftedForegroundVisibility)
+        val shiftedBackgroundVisibility = mutableMapOf<Int, Boolean>()
+        backgroundVisibleByFrame.forEach { (k, v) -> shiftedBackgroundVisibility[if (k >= at) k + 1 else k] = v }
+        backgroundVisibleByFrame.clear(); backgroundVisibleByFrame.putAll(shiftedBackgroundVisibility)
         val shiftedImages = mutableMapOf<Int, Bitmap>(); importedImages.forEach { (k,v) -> shiftedImages[if(k>=at) k+1 else k]=v }; importedImages.clear(); importedImages.putAll(shiftedImages)
         val newNotes = mutableMapOf<Int, MutableList<String>>()
         notes.forEach { (key, value) -> newNotes[if (key >= at) key + 1 else key] = value }
@@ -5339,6 +5473,8 @@ class DrawingView(context: android.content.Context) : View(context) {
         deleteStoredReferenceImage(index)
         referenceImageVisibleByFrame.remove(index)
         referenceImageOpacityByFrame.remove(index)
+        foregroundVisibleByFrame.remove(index)
+        backgroundVisibleByFrame.remove(index)
         val shiftedBitmaps = mutableMapOf<Int, Bitmap>(); frameBitmaps.forEach { (k,v) -> shiftedBitmaps[if(k>index) k-1 else k]=v }; frameBitmaps.clear(); frameBitmaps.putAll(shiftedBitmaps)
         shiftStoredFrameFiles { old -> if (old == index) null else if (old > index) old - 1 else old }
         val shiftedBackgroundBitmaps = mutableMapOf<Int, Bitmap>()
@@ -5355,6 +5491,12 @@ class DrawingView(context: android.content.Context) : View(context) {
         val shiftedReferenceOpacity = mutableMapOf<Int, Int>()
         referenceImageOpacityByFrame.forEach { (k, v) -> if (k != index) shiftedReferenceOpacity[if (k > index) k - 1 else k] = v }
         referenceImageOpacityByFrame.clear(); referenceImageOpacityByFrame.putAll(shiftedReferenceOpacity)
+        val shiftedForegroundVisibility = mutableMapOf<Int, Boolean>()
+        foregroundVisibleByFrame.forEach { (k, v) -> if (k != index) shiftedForegroundVisibility[if (k > index) k - 1 else k] = v }
+        foregroundVisibleByFrame.clear(); foregroundVisibleByFrame.putAll(shiftedForegroundVisibility)
+        val shiftedBackgroundVisibility = mutableMapOf<Int, Boolean>()
+        backgroundVisibleByFrame.forEach { (k, v) -> if (k != index) shiftedBackgroundVisibility[if (k > index) k - 1 else k] = v }
+        backgroundVisibleByFrame.clear(); backgroundVisibleByFrame.putAll(shiftedBackgroundVisibility)
         val shiftedImages = mutableMapOf<Int, Bitmap>(); importedImages.forEach { (k,v) -> if(k!=index) shiftedImages[if(k>index) k-1 else k]=v }; importedImages.clear(); importedImages.putAll(shiftedImages)
         val newNotes = mutableMapOf<Int, MutableList<String>>()
         notes.forEach { (key, value) -> if (key != index) newNotes[if (key > index) key - 1 else key] = value }
@@ -5377,7 +5519,8 @@ class DrawingView(context: android.content.Context) : View(context) {
         if (from == to) return
         val allKeys = (frames.keys + frameBitmaps.keys + frameBitmapFiles.keys + backgroundFrameBitmaps.keys +
             backgroundFrameBitmapFiles.keys + referenceFrameBitmaps.keys + referenceFrameBitmapFiles.keys +
-            referenceImageVisibleByFrame.keys + referenceImageOpacityByFrame.keys + notes.keys +
+            referenceImageVisibleByFrame.keys + referenceImageOpacityByFrame.keys + foregroundVisibleByFrame.keys +
+            backgroundVisibleByFrame.keys + notes.keys +
             importedImages.keys + framePaperColors.keys).toSet()
         val newFrames = mutableMapOf<Int, MutableList<Stroke>>()
         val newNotes = mutableMapOf<Int, MutableList<String>>()
@@ -5420,6 +5563,18 @@ class DrawingView(context: android.content.Context) : View(context) {
             movedReferenceOpacity[new] = value
         }
         referenceImageOpacityByFrame.clear(); referenceImageOpacityByFrame.putAll(movedReferenceOpacity)
+        val movedForegroundVisibility = mutableMapOf<Int, Boolean>()
+        foregroundVisibleByFrame.forEach { (old, value) ->
+            val new = when { old == from -> to; from < to && old in (from + 1)..to -> old - 1; from > to && old in to until from -> old + 1; else -> old }
+            movedForegroundVisibility[new] = value
+        }
+        foregroundVisibleByFrame.clear(); foregroundVisibleByFrame.putAll(movedForegroundVisibility)
+        val movedBackgroundVisibility = mutableMapOf<Int, Boolean>()
+        backgroundVisibleByFrame.forEach { (old, value) ->
+            val new = when { old == from -> to; from < to && old in (from + 1)..to -> old - 1; from > to && old in to until from -> old + 1; else -> old }
+            movedBackgroundVisibility[new] = value
+        }
+        backgroundVisibleByFrame.clear(); backgroundVisibleByFrame.putAll(movedBackgroundVisibility)
         val movedImages = mutableMapOf<Int, Bitmap>(); importedImages.forEach { (old, bmp) -> val new = when { old==from -> to; from<to && old in (from+1)..to -> old-1; from>to && old in to until from -> old+1; else -> old }; movedImages[new]=bmp }; importedImages.clear(); importedImages.putAll(movedImages)
         notes.clear(); notes.putAll(newNotes)
         val movedNoteColors = mutableMapOf<Int, Int>()
@@ -5490,29 +5645,35 @@ class DrawingView(context: android.content.Context) : View(context) {
         val wetBitmap = inProgressBitmap
         val wetBounds = inProgressBounds
 
-        // Preview background strokes and erasures on the lower surface only.
-        if (current != null && inProgressBackground && wetBitmap != null && wetBounds != null) {
-            if (inProgressErase) {
-                val bgLayer = canvas.saveLayer(boardBounds, null)
-                backgroundBitmap?.let { canvas.drawBitmap(it, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG)) }
-                canvas.save()
-                canvas.clipRect(wetBounds)
-                canvas.drawBitmap(wetBitmap, 0f, 0f, inProgressErasePaint)
-                canvas.restore()
-                canvas.restoreToCount(bgLayer)
+        val showBackground = isBackgroundVisible(frame)
+        val showForeground = isForegroundVisible(frame)
+
+        if (showBackground) {
+            if (current != null && inProgressBackground && wetBitmap != null && wetBounds != null) {
+                if (inProgressErase) {
+                    val bgLayer = canvas.saveLayer(boardBounds, null)
+                    backgroundBitmap?.let { canvas.drawBitmap(it, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG)) }
+                    canvas.save()
+                    canvas.clipRect(wetBounds)
+                    canvas.drawBitmap(wetBitmap, 0f, 0f, inProgressErasePaint)
+                    canvas.restore()
+                    canvas.restoreToCount(bgLayer)
+                } else {
+                    backgroundBitmap?.let { canvas.drawBitmap(it, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG)) }
+                    canvas.save()
+                    canvas.clipRect(wetBounds)
+                    inProgressDisplayPaint.alpha = inProgressAlpha
+                    canvas.drawBitmap(wetBitmap, 0f, 0f, inProgressDisplayPaint)
+                    inProgressDisplayPaint.alpha = 255
+                    canvas.restore()
+                }
             } else {
                 backgroundBitmap?.let { canvas.drawBitmap(it, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG)) }
-                canvas.save()
-                canvas.clipRect(wetBounds)
-                inProgressDisplayPaint.alpha = inProgressAlpha
-                canvas.drawBitmap(wetBitmap, 0f, 0f, inProgressDisplayPaint)
-                inProgressDisplayPaint.alpha = 255
-                canvas.restore()
             }
-            canvas.drawBitmap(unifiedBitmap, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
-        } else {
-            backgroundBitmap?.let { canvas.drawBitmap(it, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG)) }
-            if (current != null && inProgressErase && wetBitmap != null && wetBounds != null) {
+        }
+
+        if (showForeground) {
+            if (current != null && inProgressErase && !inProgressBackground && wetBitmap != null && wetBounds != null) {
                 val inkLayer = canvas.saveLayer(boardBounds, null)
                 canvas.drawBitmap(unifiedBitmap, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
                 canvas.save()
@@ -5522,7 +5683,7 @@ class DrawingView(context: android.content.Context) : View(context) {
                 canvas.restoreToCount(inkLayer)
             } else {
                 canvas.drawBitmap(unifiedBitmap, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
-                if (current != null && wetBitmap != null && wetBounds != null) {
+                if (current != null && !inProgressBackground && wetBitmap != null && wetBounds != null) {
                     canvas.save()
                     canvas.clipRect(wetBounds)
                     inProgressDisplayPaint.alpha = inProgressAlpha
@@ -6414,11 +6575,13 @@ class DrawingView(context: android.content.Context) : View(context) {
         val indices = (frameBitmaps.keys + frameBitmapFiles.keys + frames.keys + notes.keys + importedImages.keys +
             backgroundFrameBitmaps.keys + backgroundFrameBitmapFiles.keys + referenceFrameBitmaps.keys +
             referenceFrameBitmapFiles.keys + referenceImageVisibleByFrame.keys + referenceImageOpacityByFrame.keys +
-            framePaperColors.keys).toSet().sorted()
+            foregroundVisibleByFrame.keys + backgroundVisibleByFrame.keys + framePaperColors.keys).toSet().sorted()
         indices.forEach { index ->
             val frameObject = JSONObject()
             frameObject.put("index", index)
             frameObject.put("paperColor", canvasPaperColor(index))
+            frameObject.put("foregroundVisible", foregroundVisibleByFrame[index] ?: true)
+            frameObject.put("backgroundVisible", backgroundVisibleByFrame[index] ?: true)
             bakeLegacyFrame(index)
 
             if (includeBitmapData) {
@@ -6626,6 +6789,12 @@ class DrawingView(context: android.content.Context) : View(context) {
             val frameObject = array.optJSONObject(i) ?: continue
             val index = frameObject.optInt("index", i)
             if (frameObject.has("paperColor")) framePaperColors[index] = frameObject.optInt("paperColor", paperColor)
+            if (frameObject.has("foregroundVisible")) {
+                foregroundVisibleByFrame[index] = frameObject.optBoolean("foregroundVisible", true)
+            }
+            if (frameObject.has("backgroundVisible")) {
+                backgroundVisibleByFrame[index] = frameObject.optBoolean("backgroundVisible", true)
+            }
             if (frameObject.has("referenceImageVisible")) {
                 referenceImageVisibleByFrame[index] = frameObject.optBoolean("referenceImageVisible", true)
             }
