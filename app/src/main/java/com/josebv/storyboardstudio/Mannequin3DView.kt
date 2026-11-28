@@ -219,96 +219,199 @@ class Mannequin3DView(context: Context) : View(context) {
         }
     }
 
+    /**
+     * Builds the lightweight wooden mannequin from the supplied X Bot bind pose.
+     * The FBX is used only as a source of proportions and the 65-bone hierarchy:
+     * no FBX geometry, textures or runtime loader are included in the application.
+     */
     private fun buildHumanModel() {
-        // One continuous chest, waist and pelvis surface replaces the former stack of ellipsoids.
+        buildBonePose()
+
+        // The torso is a low-poly loft sampled from the X Bot body silhouette.
+        // Vertex skinning is blended over the four spine/hip pivots.
         Matrix.setIdentityM(modelMatrix, 0)
-        addMeshFaces(bodyMesh, modelTint)
+        addSkinnedBodyFaces(modelTint)
 
-        // Shoulder and chest transitions are deliberately restrained to avoid visible seams.
-        drawEllipsoid(Vec3(-0.145f, 0.555f, 0.105f), 0.158f, 0.112f, 0.066f, modelLight)
-        drawEllipsoid(Vec3(0.145f, 0.555f, 0.105f), 0.158f, 0.112f, 0.066f, modelLight)
-        drawSegment(Vec3(0f, 0.705f, 0f), Vec3(0f, 0.895f, 0f), 0.086f, 0.078f, modelShade)
+        val spine2 = bonePosition("Spine2")
+        val neck = bonePosition("Neck")
+        val head = bonePosition("Head")
+        drawSegment(spine2, neck, 0.062f, 0.052f, modelShade)
+        drawSegment(neck, head, 0.052f, 0.052f, modelTint)
 
-        // Head: smooth cranium, jaw and simple sculpted facial landmarks.
-        val headRotation = rotation("head")
-        val headPivot = Vec3(0f, 0.88f, 0f)
-        val headCenter = add(headPivot, rotateVector(Vec3(0f, 0.19f, 0f), headRotation))
-        drawEllipsoid(headCenter, 0.151f, 0.196f, 0.137f, modelLight,
+        val headRotation = rotation("Head")
+        val headCenter = add(head, rotateVector(Vec3(0f, 0.072f, 0f), headRotation))
+        drawEllipsoid(headCenter, 0.088f, 0.116f, 0.103f, modelLight,
             headRotation.x, headRotation.y, headRotation.z)
-        val jawCenter = add(headCenter, rotateVector(Vec3(0f, -0.108f, 0.014f), headRotation))
-        drawEllipsoid(jawCenter, 0.119f, 0.096f, 0.122f, modelTint,
+        val jawCenter = add(head, rotateVector(Vec3(0f, -0.035f, 0.012f), headRotation))
+        drawEllipsoid(jawCenter, 0.071f, 0.052f, 0.082f, modelTint,
             headRotation.x, headRotation.y, headRotation.z)
-        val noseCenter = add(headCenter, rotateVector(Vec3(0f, -0.005f, 0.132f), headRotation))
-        drawEllipsoid(noseCenter, 0.023f, 0.043f, 0.031f, modelShade,
-            headRotation.x, headRotation.y, headRotation.z)
-        val earLeft = add(headCenter, rotateVector(Vec3(-0.151f, -0.005f, 0f), headRotation))
-        val earRight = add(headCenter, rotateVector(Vec3(0.151f, -0.005f, 0f), headRotation))
-        drawEllipsoid(earLeft, 0.027f, 0.052f, 0.034f, modelShade)
-        drawEllipsoid(earRight, 0.027f, 0.052f, 0.034f, modelShade)
-        rememberJoint("head", headPivot)
 
-        // Arms. Each upper arm and forearm follows the full XYZ rotation of its parent joints.
-        for (side in listOf(-1f, 1f)) {
-            val suffix = if (side < 0f) "L" else "R"
-            val shoulder = Vec3(side * 0.315f, 0.665f, 0f)
-            val shoulderRotation = rotation("shoulder" + suffix)
-            val elbowRotation = rotation("elbow" + suffix)
-            val elbow = limbEnd(shoulder, 0.37f, shoulderRotation)
-            val forearmRotation = combined(shoulderRotation, elbowRotation)
-            val wrist = limbEnd(elbow, 0.33f, forearmRotation)
-            val palm = add(wrist, rotateVector(Vec3(0f, -0.105f, 0f), forearmRotation))
+        // Every visible limb and every finger segment follows the exact parent links
+        // extracted from the X Bot FBX. The end markers remain selectable as pivots.
+        XBotRig.bones.forEach { spec ->
+            val pose = bonePose[spec.name] ?: return@forEach
+            rememberJoint(spec.name, pose.position)
 
-            drawEllipsoid(shoulder, 0.122f, 0.13f, 0.118f, modelLight)
-            drawSegment(shoulder, elbow, 0.105f, 0.083f, modelTint)
-            drawEllipsoid(elbow, 0.073f, 0.073f, 0.073f, jointTint)
-            drawSegment(elbow, wrist, 0.083f, 0.056f, modelLight)
-            drawEllipsoid(wrist, 0.054f, 0.054f, 0.054f, jointTint)
-            drawEllipsoid(palm, 0.071f, 0.105f, 0.046f, modelTint,
-                forearmRotation.x, forearmRotation.y, forearmRotation.z)
-
-            val fingerLengths = floatArrayOf(0.105f, 0.126f, 0.12f, 0.098f)
-            for (finger in 0..3) {
-                val spread = (finger - 1.5f) * 0.031f
-                val localStart = Vec3(spread, -0.06f, 0.008f)
-                val localEnd = Vec3(spread * 1.08f, -0.06f - fingerLengths[finger], 0.014f)
-                drawSegment(add(palm, rotateVector(localStart, forearmRotation)),
-                    add(palm, rotateVector(localEnd, forearmRotation)), 0.017f, 0.012f, modelLight)
+            val parentName = spec.parent
+            if (parentName != null && shouldDrawBoneSegment(spec.name)) {
+                val parentPose = bonePose[parentName]
+                val parentSpec = boneSpecs[parentName]
+                if (parentPose != null) {
+                    val startRadius = parentSpec?.radius?.takeIf { it > 0.004f }
+                        ?: max(0.012f, spec.radius * 1.08f)
+                    val endRadius = max(0.006f, spec.radius)
+                    val color = boneMaterial(spec.name)
+                    drawSegment(parentPose.position, pose.position, startRadius, endRadius, color)
+                }
             }
-            val thumbStart = add(palm, rotateVector(Vec3(side * 0.052f, 0.005f, 0.018f), forearmRotation))
-            val thumbEnd = add(palm, rotateVector(Vec3(side * 0.108f, -0.069f, 0.027f), forearmRotation))
-            drawSegment(thumbStart, thumbEnd, 0.023f, 0.016f, modelLight)
 
-            rememberJoint("shoulder" + suffix, shoulder)
-            rememberJoint("elbow" + suffix, elbow)
+            if (spec.radius >= 0.018f && spec.name !in setOf("Head", "Neck")) {
+                val jointRadius = spec.radius * if (spec.name.contains("Hand")) 0.72f else 0.84f
+                drawEllipsoid(
+                    pose.position,
+                    jointRadius, jointRadius, jointRadius,
+                    jointTint
+                )
+            } else if (spec.radius in 0.008f..0.0179f) {
+                val jointRadius = spec.radius * 0.78f
+                drawEllipsoid(pose.position, jointRadius, jointRadius, jointRadius, modelShade)
+            }
         }
 
-        // Legs: full upper/lower leg volumes with knees, ankles and shaped feet.
-        for (side in listOf(-1f, 1f)) {
-            val suffix = if (side < 0f) "L" else "R"
-            val hip = Vec3(side * 0.145f, -0.245f, 0f)
-            val hipRotation = rotation("hip" + suffix)
-            val kneeRotation = rotation("knee" + suffix)
-            val knee = limbEnd(hip, 0.49f, hipRotation)
-            val shinRotation = combined(hipRotation, kneeRotation)
-            val ankle = limbEnd(knee, 0.455f, shinRotation)
-            val footCenter = add(ankle, rotateVector(Vec3(0f, -0.052f, 0.105f), shinRotation))
+        // Palms use the FBX wrist and finger-root locations; finger chains are individual bones.
+        drawPalm("Left")
+        drawPalm("Right")
+    }
 
-            drawEllipsoid(hip, 0.148f, 0.145f, 0.136f, modelShade)
-            drawSegment(hip, knee, 0.139f, 0.101f, modelTint)
-            drawEllipsoid(knee, 0.088f, 0.088f, 0.091f, modelLight)
-            drawEllipsoid(Vec3(knee.x, knee.y, knee.z + 0.047f),
-                0.06f, 0.063f, 0.046f, modelShade)
-            drawSegment(knee, ankle, 0.101f, 0.061f, modelLight)
-            drawEllipsoid(ankle, 0.061f, 0.06f, 0.062f, jointTint)
-            drawEllipsoid(footCenter, 0.087f, 0.07f, 0.17f, modelShade,
-                shinRotation.x, shinRotation.y, shinRotation.z)
-            drawEllipsoid(add(footCenter, Vec3(0f, -0.008f, 0.082f)),
-                0.083f, 0.047f, 0.105f, modelTint,
-                shinRotation.x, shinRotation.y, shinRotation.z)
+    private fun shouldDrawBoneSegment(name: String): Boolean {
+        return name !in setOf("Hips", "Spine", "Spine1", "Spine2", "HeadTop_End")
+    }
 
-            rememberJoint("hip" + suffix, hip)
-            rememberJoint("knee" + suffix, knee)
+    private fun boneMaterial(name: String): Int = when {
+        name.contains("Thumb") || name.contains("Index") ||
+            name.contains("Middle") || name.contains("Ring") || name.contains("Pinky") -> modelLight
+        name.contains("ForeArm") || name.contains("Leg") -> modelTint
+        name.contains("Foot") || name.contains("Toe") -> modelShade
+        name.contains("Shoulder") || name == "Neck" -> modelLight
+        else -> modelTint
+    }
+
+    private fun drawPalm(side: String) {
+        val hand = bonePose["${side}Hand"]?.position ?: return
+        val fingerNames = listOf("Thumb1", "Index1", "Middle1", "Ring1", "Pinky1")
+        val roots = fingerNames.mapNotNull { bonePose["${side}Hand$it"]?.position }
+        if (roots.isEmpty()) return
+        val rootCenter = Vec3(
+            roots.map { it.x }.average().toFloat(),
+            roots.map { it.y }.average().toFloat(),
+            roots.map { it.z }.average().toFloat()
+        )
+        val center = Vec3(
+            hand.x * 0.46f + rootCenter.x * 0.54f,
+            hand.y * 0.46f + rootCenter.y * 0.54f,
+            hand.z * 0.46f + rootCenter.z * 0.54f
+        )
+        val handRotation = rotation("${side}Hand")
+        drawEllipsoid(
+            center, 0.066f, 0.036f, 0.031f, modelLight,
+            handRotation.x, handRotation.y, handRotation.z
+        )
+    }
+
+    private fun boneBindPosition(name: String): Vec3 {
+        val spec = boneSpecs[name] ?: return Vec3(0f, 0f, 0f)
+        return Vec3(spec.x, spec.y, spec.z)
+    }
+
+    private fun bonePosition(name: String): Vec3 =
+        bonePose[name]?.position ?: boneBindPosition(name)
+
+    private fun buildBonePose() {
+        bonePose.clear()
+        XBotRig.bones.forEach { spec ->
+            val bindPosition = Vec3(spec.x, spec.y, spec.z)
+            val localRotation = rotation(spec.name)
+            val parentName = spec.parent
+            if (parentName == null) {
+                bonePose[spec.name] = BonePose(bindPosition, localRotation)
+            } else {
+                val parentSpec = boneSpecs[parentName]
+                val parentPose = bonePose[parentName]
+                if (parentSpec == null || parentPose == null) {
+                    bonePose[spec.name] = BonePose(bindPosition, localRotation)
+                } else {
+                    val bindOffset = Vec3(
+                        spec.x - parentSpec.x,
+                        spec.y - parentSpec.y,
+                        spec.z - parentSpec.z
+                    )
+                    val posedOffset = rotateVector(bindOffset, parentPose.rotation)
+                    val worldPosition = add(parentPose.position, posedOffset)
+                    bonePose[spec.name] = BonePose(
+                        worldPosition,
+                        combined(parentPose.rotation, localRotation)
+                    )
+                }
+            }
         }
+    }
+
+    private fun transformBodyPoint(point: Vec3, boneName: String): Vec3 {
+        val spec = boneSpecs[boneName] ?: return point
+        val pose = bonePose[boneName] ?: return point
+        val offset = Vec3(point.x - spec.x, point.y - spec.y, point.z - spec.z)
+        return add(pose.position, rotateVector(offset, pose.rotation))
+    }
+
+    private fun blendPoint(a: Vec3, b: Vec3, amount: Float): Vec3 {
+        val t = amount.coerceIn(0f, 1f)
+        return Vec3(
+            a.x + (b.x - a.x) * t,
+            a.y + (b.y - a.y) * t,
+            a.z + (b.z - a.z) * t
+        )
+    }
+
+    private fun skinBodyPoint(point: Vec3): Vec3 {
+        val y = point.y
+        val pair = when {
+            y < 1.14456f -> Triple("Hips", "Spine", ((y - 1.04275f) / 0.10181f))
+            y < 1.24350f -> Triple("Spine", "Spine1", ((y - 1.14456f) / 0.09894f))
+            y < 1.33571f -> Triple("Spine1", "Spine2", ((y - 1.24350f) / 0.09221f))
+            else -> null
+        }
+
+        if (pair != null) {
+            val first = transformBodyPoint(point, pair.first)
+            val second = transformBodyPoint(point, pair.second)
+            return blendPoint(first, second, pair.third)
+        }
+
+        val spinePoint = transformBodyPoint(point, "Spine2")
+        val absX = abs(point.x)
+        if (absX < 0.075f || y < 1.34f) return spinePoint
+        val shoulderName = if (point.x < 0f) "RightShoulder" else "LeftShoulder"
+        val shoulderPoint = transformBodyPoint(point, shoulderName)
+        val shoulderWeight = ((absX - 0.075f) / 0.18f).coerceIn(0f, 0.58f)
+        return blendPoint(spinePoint, shoulderPoint, shoulderWeight)
+    }
+
+    private fun addSkinnedBodyFaces(color: Int) {
+        val source = bodyMesh.vertices
+        val target = skinnedBodyMesh.vertices
+        var offset = 0
+        while (offset < source.size) {
+            val point = skinBodyPoint(Vec3(source[offset], source[offset + 1], source[offset + 2]))
+            target[offset] = point.x
+            target[offset + 1] = point.y
+            target[offset + 2] = point.z
+            target[offset + 3] = source[offset + 3]
+            target[offset + 4] = source[offset + 4]
+            target[offset + 5] = source[offset + 5]
+            offset += 6
+        }
+        Matrix.setIdentityM(modelMatrix, 0)
+        addMeshFaces(skinnedBodyMesh, color)
     }
 
     private fun drawEllipsoid(
