@@ -449,6 +449,12 @@ class MainActivity : Activity() {
             (event.actionButton and sideButtonMask) != 0
         val pressEdge = actionButtonPressed || (sideButtonDown && !stylusSideButtonDown)
 
+        // While the mannequin tool owns the S Pen, its side button must not switch drawing tools.
+        if (mannequinView?.isStylusManipulationEnabled() == true) {
+            stylusSideButtonDown = sideButtonDown || actionButtonPressed
+            return
+        }
+
         // Handle the press itself, including generic-motion delivery from Samsung S Pen.
         if (pressEdge && !stylusSideButtonDown && ::drawing.isInitialized) {
             drawing.togglePencilEraser()
@@ -745,6 +751,9 @@ class MainActivity : Activity() {
                 minimumHeight = 0
                 stateListAnimator = null
                 setOnClickListener {
+                    // Any other tool gives the S Pen back to the drawing surface.
+                    // Finger gestures remain available to rotate and pose the visible mannequin.
+                    if (description != "Maniquí 3D") mannequinView?.setStylusManipulationEnabled(false)
                     if (description != "Selección tipo lazo") {
                         drawing.cancelSelection()
                         selectionActionsView?.visibility = View.GONE
@@ -977,6 +986,7 @@ class MainActivity : Activity() {
         // owned by DrawingView beneath it.
         val mannequinLayer = Mannequin3DView(this).apply {
             visibility = View.GONE
+            setStylusManipulationEnabled(false)
         }
         mannequinView = mannequinLayer
         canvasArea.addView(mannequinLayer, FrameLayout.LayoutParams(-1, -1))
@@ -1277,11 +1287,13 @@ class MainActivity : Activity() {
     private fun toggleMannequin() {
         mannequinActive = !mannequinActive
         mannequinView?.visibility = if (mannequinActive) View.VISIBLE else View.GONE
+        mannequinView?.setStylusManipulationEnabled(mannequinActive)
 
         if (mannequinActive) {
             mannequinView?.resetCamera()
-            setStatus("Maniquí 3D activo · arrastra articulaciones para posar; arrastra fuera para girar")
+            setStatus("Maniquí activo · S Pen y dedos manipulan el modelo; toca un hueso para rotarlo en XYZ")
         } else {
+            mannequinView?.clearJointSelection()
             setStatus("Maniquí 3D oculto")
         }
 
