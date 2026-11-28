@@ -26,7 +26,7 @@ android {
 }
 
 dependencies {
-    implementation("com.google.android.filament:filament-android:1.81.0")
-    implementation("com.google.android.filament:gltfio-android:1.81.0")
-    implementation("com.google.android.filament:filament-utils-android:1.81.0")
+    implementation("com.google.android.filament:filament-android:1.67.0")
+    implementation("com.google.android.filament:gltfio-android:1.67.0")
+    implementation("com.google.android.filament:filament-utils-android:1.67.0")
 }
