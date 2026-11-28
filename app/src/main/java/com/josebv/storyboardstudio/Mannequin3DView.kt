@@ -214,7 +214,7 @@ class Mannequin3DView(context: Context) : FrameLayout(context) {
     }
 
     private fun startRendering() {
-        if (!isAttachedToWindow || rendering || viewer == null) return
+        if (!isAttachedToWindow || !isShown || rendering || viewer == null) return
         rendering = true
         postFrame()
     }
