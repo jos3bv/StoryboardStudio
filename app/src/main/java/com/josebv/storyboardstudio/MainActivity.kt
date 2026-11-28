@@ -85,7 +85,7 @@ private data class HistoryCheckpoint(
 )
 
 class MainActivity : Activity() {
-    companion object { private const val REQUEST_IMAGE = 8042; private const val REQUEST_SRT = 8043; private const val REQUEST_SESSION = 8044 }
+    companion object { private const val REQUEST_IMAGE = 8042; private const val REQUEST_SRT = 8043; private const val REQUEST_SESSION = 8044; private const val REQUEST_MANNEQUIN_MODEL = 8045 }
     private lateinit var drawing: DrawingView
     private lateinit var timelineView: TimelineView
     private lateinit var status: TextView
@@ -120,8 +120,9 @@ class MainActivity : Activity() {
     private var pressureToolButton: Button? = null
     private var lassoToolButton: Button? = null
     private var mannequinToolButton: Button? = null
-    private var mannequinView: Mannequin3DView? = null
+    private var mannequinView: XBot3DView? = null
     private var mannequinActive = false
+    private val mannequinModelFile by lazy { File(filesDir, "models/X_Bot_Mixamo.glb") }
     private var backgroundPencilToolButton: Button? = null
     private var backgroundEraserToolButton: Button? = null
     private var eyedropperToolButton: Button? = null
@@ -984,7 +985,7 @@ class MainActivity : Activity() {
         // Transparent 3D surface overlays the drawing without flattening the reference
         // into the artwork. Its touch handler is pass-through so stylus strokes remain
         // owned by DrawingView beneath it.
-        val mannequinLayer = Mannequin3DView(this).apply {
+        val mannequinLayer = XBot3DView(this).apply {
             visibility = View.GONE
             setStylusManipulationEnabled(false)
         }
@@ -1284,22 +1285,50 @@ class MainActivity : Activity() {
         updateTimeline()
     }
 
-    private fun toggleMannequin() {
-        mannequinActive = !mannequinActive
-        mannequinView?.visibility = if (mannequinActive) View.VISIBLE else View.GONE
-        mannequinView?.setStylusManipulationEnabled(mannequinActive)
-
-        if (mannequinActive) {
-            mannequinView?.resetCamera()
-            setStatus("Maniquí activo · S Pen y dedos manipulan el modelo; toca un hueso para rotarlo en XYZ")
-        } else {
-            mannequinView?.clearJointSelection()
-            setStatus("Maniquí 3D oculto")
+    private fun chooseMannequinModel() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("model/gltf-binary", "application/octet-stream"))
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
         }
+        startActivityForResult(intent, REQUEST_MANNEQUIN_MODEL)
+    }
 
+    private fun updateMannequinButtonState() {
         mannequinToolButton?.let { button ->
             button.tag = mannequinActive
             button.compoundDrawables.getOrNull(1)?.alpha = if (mannequinActive) 255 else 128
+        }
+    }
+
+    private fun showMannequinViewer() {
+        mannequinActive = true
+        mannequinView?.visibility = View.VISIBLE
+        mannequinView?.setStylusManipulationEnabled(true)
+        if (mannequinModelFile.isFile && mannequinView?.isModelLoaded() != true) {
+            mannequinView?.loadModel(mannequinModelFile)
+        }
+        setStatus("X Bot activo · selecciona articulaciones y ajusta sus ejes XYZ")
+        updateMannequinButtonState()
+    }
+
+    private fun toggleMannequin() {
+        if (mannequinActive) {
+            mannequinActive = false
+            mannequinView?.setStylusManipulationEnabled(false)
+            mannequinView?.clearJointSelection()
+            mannequinView?.visibility = View.GONE
+            setStatus("Visor 3D oculto")
+            updateMannequinButtonState()
+            return
+        }
+
+        if (mannequinModelFile.isFile) {
+            showMannequinViewer()
+        } else {
+            setStatus("Selecciona el archivo X_Bot_Mixamo.glb para instalar el personaje")
+            chooseMannequinModel()
         }
     }
 
