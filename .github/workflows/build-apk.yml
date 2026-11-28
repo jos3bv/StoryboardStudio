@@ -21,6 +21,7 @@ on:
       - feature/mannequin-joints-xyz-0.9.87
       - feature/mannequin-depth-fix-0.9.88
       - feature/xbot-proportions-gizmo-0.9.89
+      - feature/mannequin-zoom-gray-rig-0.9.90
 
 permissions:
   contents: read
@@ -75,7 +76,7 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: BV-Storyboarder-0.9.89-debug
+          name: BV-Storyboarder-0.9.90-debug
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 30
