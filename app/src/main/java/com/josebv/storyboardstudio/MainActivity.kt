@@ -3121,6 +3121,7 @@ class MainActivity : Activity() {
     private fun prepareStorageFolders() {
         listOf(
             File(appStorageDirectory, "Autosave"),
+            autosaveVersionsDirectory,
             sessionsDirectory,
             exportsDirectory,
             pdfDirectory
@@ -6757,6 +6758,8 @@ class DrawingView(context: android.content.Context) : View(context) {
         referenceFrameBitmapDirectory.listFiles()?.forEach { it.delete() }
         referenceImageVisibleByFrame.clear()
         referenceImageOpacityByFrame.clear()
+        foregroundVisibleByFrame.clear()
+        backgroundVisibleByFrame.clear()
         backgroundPencil = false
         backgroundEraser = false
         eyedropperActive = false
