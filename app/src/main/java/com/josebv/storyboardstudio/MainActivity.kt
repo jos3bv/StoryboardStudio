@@ -1072,17 +1072,6 @@ class MainActivity : Activity() {
             bottomMargin = dp(12)
         })
 
-        val mannequinControls = createMannequinControls().apply {
-            visibility = View.GONE
-        }
-        mannequinControlsView = mannequinControls
-        canvasArea.addView(
-            mannequinControls,
-            FrameLayout.LayoutParams(dp(176), -2, Gravity.RIGHT or Gravity.CENTER_VERTICAL).apply {
-                rightMargin = dp(10)
-            }
-        )
-
         work.addView(canvasArea, LinearLayout.LayoutParams(0, -1, 0.83f))
         root.addView(work, LinearLayout.LayoutParams(-1, 0, 2.4f))
 
