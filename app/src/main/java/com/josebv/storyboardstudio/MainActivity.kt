@@ -940,7 +940,7 @@ class MainActivity : Activity() {
         importButton("ic_import_image", "Importar imagen de referencia") { chooseImage() }
         // Temporary icon: reuse the PDF export artwork until the final SRT icon is supplied.
         importButton("ic_import_srt", "Importar archivo SRT") { chooseSrt() }
-        referenceImageVisibilityButton = importButton("ic_visibility", "Mostrar/Ocultar imagen de referencia", 11) {
+        referenceImageVisibilityButton = importButton("ic_visibility_square", "Mostrar/Ocultar imagen de referencia", 32) {
             if (!drawing.hasReferenceImage()) {
                 Toast.makeText(this, "No hay una imagen de referencia cargada", Toast.LENGTH_SHORT).show()
             } else {
