@@ -7,7 +7,6 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
 import android.opengl.Matrix
-import android.os.Build
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
@@ -120,6 +119,16 @@ class Mannequin3DView(context: Context) : View(context) {
         activeJoint = null
         activeControlAxis = null
         invalidate()
+    }
+
+    override fun onDetachedFromWindow() {
+        depthBitmap?.let { if (!it.isRecycled) it.recycle() }
+        depthBitmap = null
+        depthBitmapWidth = 0
+        depthBitmapHeight = 0
+        colorBuffer = IntArray(0)
+        depthBuffer = FloatArray(0)
+        super.onDetachedFromWindow()
     }
 
     override fun onDraw(canvas: Canvas) {
