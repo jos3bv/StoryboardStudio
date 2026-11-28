@@ -5257,6 +5257,10 @@ class DrawingView(context: android.content.Context) : View(context) {
                 sourceFile.copyTo(it, overwrite = true)
             }
         }
+        val sourceReferenceBitmap = referenceImageFor(source, createIfMissing = false)
+            ?.copy(Bitmap.Config.ARGB_8888, true)
+        val sourceReferenceVisible = isReferenceImageVisible(source)
+        val sourceReferenceOpacity = referenceImageOpacity(source)
         val sourceStrokes = frames[source]?.let { cloneStrokes(it) }
         val sourceNotes = notes[source]?.take(1)?.toMutableList()
         val sourceNoteColor = noteColors[source]
@@ -5266,6 +5270,11 @@ class DrawingView(context: android.content.Context) : View(context) {
         sourceBitmap?.let { frameBitmaps[target] = it }
         sourceBackgroundBitmap?.let { backgroundFrameBitmaps[target] = it }
         sourceBackgroundFile?.let { backgroundFrameBitmapFiles[target] = it }
+        sourceReferenceBitmap?.let {
+            referenceFrameBitmaps[target] = it
+            referenceImageVisibleByFrame[target] = sourceReferenceVisible
+            referenceImageOpacityByFrame[target] = sourceReferenceOpacity
+        }
         if (sourceNotes != null) notes[target] = sourceNotes
         sourceNoteColor?.let { noteColors[target] = it }
         if (sourcePaperColor != paperColor) framePaperColors[target] = sourcePaperColor
@@ -5292,6 +5301,16 @@ class DrawingView(context: android.content.Context) : View(context) {
         backgroundFrameBitmaps.forEach { (k, v) -> shiftedBackgroundBitmaps[if (k >= at) k + 1 else k] = v }
         backgroundFrameBitmaps.clear(); backgroundFrameBitmaps.putAll(shiftedBackgroundBitmaps)
         shiftStoredBackgroundFrameFiles { old -> if (old >= at) old + 1 else old }
+        val shiftedReferenceBitmaps = mutableMapOf<Int, Bitmap>()
+        referenceFrameBitmaps.forEach { (k, v) -> shiftedReferenceBitmaps[if (k >= at) k + 1 else k] = v }
+        referenceFrameBitmaps.clear(); referenceFrameBitmaps.putAll(shiftedReferenceBitmaps)
+        shiftStoredReferenceImageFiles { old -> if (old >= at) old + 1 else old }
+        val shiftedReferenceVisibility = mutableMapOf<Int, Boolean>()
+        referenceImageVisibleByFrame.forEach { (k, v) -> shiftedReferenceVisibility[if (k >= at) k + 1 else k] = v }
+        referenceImageVisibleByFrame.clear(); referenceImageVisibleByFrame.putAll(shiftedReferenceVisibility)
+        val shiftedReferenceOpacity = mutableMapOf<Int, Int>()
+        referenceImageOpacityByFrame.forEach { (k, v) -> shiftedReferenceOpacity[if (k >= at) k + 1 else k] = v }
+        referenceImageOpacityByFrame.clear(); referenceImageOpacityByFrame.putAll(shiftedReferenceOpacity)
         val shiftedImages = mutableMapOf<Int, Bitmap>(); importedImages.forEach { (k,v) -> shiftedImages[if(k>=at) k+1 else k]=v }; importedImages.clear(); importedImages.putAll(shiftedImages)
         val newNotes = mutableMapOf<Int, MutableList<String>>()
         notes.forEach { (key, value) -> newNotes[if (key >= at) key + 1 else key] = value }
@@ -5314,12 +5333,25 @@ class DrawingView(context: android.content.Context) : View(context) {
         frames.putAll(newFrames)
         deleteStoredFrame(index)
         deleteStoredBackgroundFrame(index)
+        deleteStoredReferenceImage(index)
+        referenceImageVisibleByFrame.remove(index)
+        referenceImageOpacityByFrame.remove(index)
         val shiftedBitmaps = mutableMapOf<Int, Bitmap>(); frameBitmaps.forEach { (k,v) -> shiftedBitmaps[if(k>index) k-1 else k]=v }; frameBitmaps.clear(); frameBitmaps.putAll(shiftedBitmaps)
         shiftStoredFrameFiles { old -> if (old == index) null else if (old > index) old - 1 else old }
         val shiftedBackgroundBitmaps = mutableMapOf<Int, Bitmap>()
         backgroundFrameBitmaps.forEach { (k, v) -> shiftedBackgroundBitmaps[if (k > index) k - 1 else k] = v }
         backgroundFrameBitmaps.clear(); backgroundFrameBitmaps.putAll(shiftedBackgroundBitmaps)
         shiftStoredBackgroundFrameFiles { old -> if (old == index) null else if (old > index) old - 1 else old }
+        val shiftedReferenceBitmaps = mutableMapOf<Int, Bitmap>()
+        referenceFrameBitmaps.forEach { (k, v) -> if (k != index) shiftedReferenceBitmaps[if (k > index) k - 1 else k] = v }
+        referenceFrameBitmaps.clear(); referenceFrameBitmaps.putAll(shiftedReferenceBitmaps)
+        shiftStoredReferenceImageFiles { old -> if (old == index) null else if (old > index) old - 1 else old }
+        val shiftedReferenceVisibility = mutableMapOf<Int, Boolean>()
+        referenceImageVisibleByFrame.forEach { (k, v) -> if (k != index) shiftedReferenceVisibility[if (k > index) k - 1 else k] = v }
+        referenceImageVisibleByFrame.clear(); referenceImageVisibleByFrame.putAll(shiftedReferenceVisibility)
+        val shiftedReferenceOpacity = mutableMapOf<Int, Int>()
+        referenceImageOpacityByFrame.forEach { (k, v) -> if (k != index) shiftedReferenceOpacity[if (k > index) k - 1 else k] = v }
+        referenceImageOpacityByFrame.clear(); referenceImageOpacityByFrame.putAll(shiftedReferenceOpacity)
         val shiftedImages = mutableMapOf<Int, Bitmap>(); importedImages.forEach { (k,v) -> if(k!=index) shiftedImages[if(k>index) k-1 else k]=v }; importedImages.clear(); importedImages.putAll(shiftedImages)
         val newNotes = mutableMapOf<Int, MutableList<String>>()
         notes.forEach { (key, value) -> if (key != index) newNotes[if (key > index) key - 1 else key] = value }
@@ -5340,7 +5372,10 @@ class DrawingView(context: android.content.Context) : View(context) {
 
     fun moveFrame(from: Int, to: Int) {
         if (from == to) return
-        val allKeys = (frames.keys + frameBitmaps.keys + frameBitmapFiles.keys + backgroundFrameBitmaps.keys + backgroundFrameBitmapFiles.keys + notes.keys + importedImages.keys + framePaperColors.keys).toSet()
+        val allKeys = (frames.keys + frameBitmaps.keys + frameBitmapFiles.keys + backgroundFrameBitmaps.keys +
+            backgroundFrameBitmapFiles.keys + referenceFrameBitmaps.keys + referenceFrameBitmapFiles.keys +
+            referenceImageVisibleByFrame.keys + referenceImageOpacityByFrame.keys + notes.keys +
+            importedImages.keys + framePaperColors.keys).toSet()
         val newFrames = mutableMapOf<Int, MutableList<Stroke>>()
         val newNotes = mutableMapOf<Int, MutableList<String>>()
         allKeys.forEach { old ->
@@ -5363,6 +5398,25 @@ class DrawingView(context: android.content.Context) : View(context) {
         }
         backgroundFrameBitmaps.clear(); backgroundFrameBitmaps.putAll(movedBackgroundBitmaps)
         shiftStoredBackgroundFrameFiles { old -> when { old == from -> to; from < to && old in (from + 1)..to -> old - 1; from > to && old in to until from -> old + 1; else -> old } }
+        val movedReferenceBitmaps = mutableMapOf<Int, Bitmap>()
+        referenceFrameBitmaps.forEach { (old, bmp) ->
+            val new = when { old == from -> to; from < to && old in (from + 1)..to -> old - 1; from > to && old in to until from -> old + 1; else -> old }
+            movedReferenceBitmaps[new] = bmp
+        }
+        referenceFrameBitmaps.clear(); referenceFrameBitmaps.putAll(movedReferenceBitmaps)
+        shiftStoredReferenceImageFiles { old -> when { old == from -> to; from < to && old in (from + 1)..to -> old - 1; from > to && old in to until from -> old + 1; else -> old } }
+        val movedReferenceVisibility = mutableMapOf<Int, Boolean>()
+        referenceImageVisibleByFrame.forEach { (old, value) ->
+            val new = when { old == from -> to; from < to && old in (from + 1)..to -> old - 1; from > to && old in to until from -> old + 1; else -> old }
+            movedReferenceVisibility[new] = value
+        }
+        referenceImageVisibleByFrame.clear(); referenceImageVisibleByFrame.putAll(movedReferenceVisibility)
+        val movedReferenceOpacity = mutableMapOf<Int, Int>()
+        referenceImageOpacityByFrame.forEach { (old, value) ->
+            val new = when { old == from -> to; from < to && old in (from + 1)..to -> old - 1; from > to && old in to until from -> old + 1; else -> old }
+            movedReferenceOpacity[new] = value
+        }
+        referenceImageOpacityByFrame.clear(); referenceImageOpacityByFrame.putAll(movedReferenceOpacity)
         val movedImages = mutableMapOf<Int, Bitmap>(); importedImages.forEach { (old, bmp) -> val new = when { old==from -> to; from<to && old in (from+1)..to -> old-1; from>to && old in to until from -> old+1; else -> old }; movedImages[new]=bmp }; importedImages.clear(); importedImages.putAll(movedImages)
         notes.clear(); notes.putAll(newNotes)
         val movedNoteColors = mutableMapOf<Int, Int>()
