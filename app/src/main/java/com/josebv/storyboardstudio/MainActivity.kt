@@ -2828,8 +2828,18 @@ class MainActivity : Activity() {
                 if (!autosaveVersionsDirectory.exists() && !autosaveVersionsDirectory.mkdirs()) {
                     throw java.io.IOException("No se pudo crear la carpeta de versiones de autoguardado")
                 }
+                if (autosaveDirty) saveSession(showMessage = false)
+                if (autosaveDirty) throw java.io.IOException("No se pudo actualizar el archivo principal antes de crear la versión")
+                if (!sessionFile.isFile || sessionFile.length() <= 0L) {
+                    throw java.io.IOException("No existe un autoguardado principal válido para copiar")
+                }
                 val snapshot = File(autosaveVersionsDirectory, "version_${System.currentTimeMillis()}.sbd")
-                writeProjectArchive(snapshot)
+                val snapshotTemp = File(autosaveVersionsDirectory, snapshot.name + ".writing")
+                sessionFile.copyTo(snapshotTemp, overwrite = true)
+                if (!snapshotTemp.renameTo(snapshot)) {
+                    snapshotTemp.delete()
+                    throw java.io.IOException("No se pudo finalizar la versión histórica")
+                }
                 versionAutosaveDirty = false
                 versionAutosaveScheduled = false
                 autosaveVersionsDirectory.listFiles()
