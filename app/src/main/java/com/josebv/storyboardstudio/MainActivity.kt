@@ -4910,6 +4910,7 @@ class DrawingView(context: android.content.Context) : View(context) {
         cancelSelection()
         spillFrameBitmap(frame)
         spillBackgroundFrameBitmap(frame)
+        spillReferenceImage(frame)
         frame = index
         bitmapFor(frame)
         invalidate()
@@ -4929,6 +4930,13 @@ class DrawingView(context: android.content.Context) : View(context) {
         backgroundFrameBitmapFiles.values.forEach { if (it.exists()) it.delete() }
         backgroundFrameBitmapFiles.clear()
         backgroundFrameBitmapDirectory.listFiles()?.forEach { it.delete() }
+        referenceFrameBitmaps.values.forEach { if (!it.isRecycled) it.recycle() }
+        referenceFrameBitmaps.clear()
+        referenceFrameBitmapFiles.values.forEach { if (it.exists()) it.delete() }
+        referenceFrameBitmapFiles.clear()
+        referenceFrameBitmapDirectory.listFiles()?.forEach { it.delete() }
+        referenceImageVisibleByFrame.clear()
+        referenceImageOpacityByFrame.clear()
         backgroundPencil = false
         backgroundEraser = false
         paperColor = Color.WHITE
@@ -4978,6 +4986,12 @@ class DrawingView(context: android.content.Context) : View(context) {
         val pixelY = kotlin.math.floor(point.y).toInt().coerceIn(0, 1079)
         bakeLegacyFrame(frame)
         var result = canvasPaperColor(frame)
+        val reference = referenceImageFor(frame, createIfMissing = false)
+        if (reference != null && isReferenceImageVisible(frame)) {
+            val pixel = reference.getPixel(pixelX, pixelY)
+            val alpha = (Color.alpha(pixel) * referenceImageOpacity(frame) / 100f).roundToInt().coerceIn(0, 255)
+            result = compositeSourceOver(Color.argb(alpha, Color.red(pixel), Color.green(pixel), Color.blue(pixel)), result)
+        }
         backgroundBitmapFor(frame, createIfMissing = false)?.let { layer ->
             result = compositeSourceOver(layer.getPixel(pixelX, pixelY), result)
         }
@@ -5097,29 +5111,70 @@ class DrawingView(context: android.content.Context) : View(context) {
     }
     fun changeBrush(delta: Float) { setActiveBrushSize(activeBrushSize() + delta) }
     fun brushSize(): Float = activeBrushSize()
-    fun addImportedImage(bitmap: Bitmap) {
+    fun hasReferenceImage(index: Int = frame): Boolean {
+        val resident = referenceFrameBitmaps[index]
+        if (resident != null && !resident.isRecycled) return true
+        val stored = referenceFrameBitmapFiles[index]
+        return stored != null && stored.isFile && stored.length() > 0L
+    }
+
+    fun isReferenceImageVisible(index: Int = frame): Boolean =
+        hasReferenceImage(index) && (referenceImageVisibleByFrame[index] ?: true)
+
+    fun referenceImageOpacity(index: Int = frame): Int =
+        (referenceImageOpacityByFrame[index] ?: 100).coerceIn(0, 100)
+
+    fun toggleReferenceImageVisibility(): Boolean {
+        if (!hasReferenceImage(frame)) return false
+        val next = !isReferenceImageVisible(frame)
+        referenceImageVisibleByFrame[frame] = next
+        invalidatePlaybackPreview(frame)
+        invalidate()
+        onChanged?.invoke()
+        onHistoryAction?.invoke()
+        return next
+    }
+
+    fun setReferenceImageOpacity(percent: Int) {
+        if (!hasReferenceImage(frame)) return
+        val next = percent.coerceIn(0, 100)
+        if (referenceImageOpacity(frame) == next) return
+        referenceImageOpacityByFrame[frame] = next
+        invalidatePlaybackPreview(frame)
+        invalidate()
+        onChanged?.invoke()
+    }
+
+    fun addReferenceImage(bitmap: Bitmap) {
         if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) {
             throw IllegalArgumentException("La imagen no contiene datos válidos")
         }
-        var fitted: Bitmap? = null
+        val maxW = 1920
+        val maxH = 1080
+        val scale = min(maxW.toFloat() / bitmap.width, maxH.toFloat() / bitmap.height)
+        val imageWidth = max(1, (bitmap.width * scale).toInt())
+        val imageHeight = max(1, (bitmap.height * scale).toInt())
+        val left = (maxW - imageWidth) / 2f
+        val top = (maxH - imageHeight) / 2f
+        val replacement = Bitmap.createBitmap(maxW, maxH, Bitmap.Config.ARGB_8888)
         try {
-            val maxW = 1920
-            val maxH = 1080
-            val scale = min(maxW.toFloat() / bitmap.width, maxH.toFloat() / bitmap.height)
-            val w = max(1, (bitmap.width * scale).toInt())
-            val h = max(1, (bitmap.height * scale).toInt())
-            fitted = Bitmap.createScaledBitmap(bitmap, w, h, true)
-            val left = (maxW - w) / 2f
-            val top = (maxH - h) / 2f
-            // bitmapFor() guarantees a mutable ARGB_8888 target before Canvas wraps it.
-            Canvas(bitmapFor()).drawBitmap(
-                fitted, null, RectF(left, top, left + w, top + h),
+            Canvas(replacement).drawBitmap(
+                bitmap, null, RectF(left, top, left + imageWidth, top + imageHeight),
                 Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
             )
+        } catch (error: Exception) {
+            replacement.recycle()
+            throw error
         } finally {
-            fitted?.let { if (it !== bitmap && !it.isRecycled) it.recycle() }
             if (!bitmap.isRecycled) bitmap.recycle()
         }
+
+        deleteStoredReferenceImage(frame)
+        referenceFrameBitmaps[frame] = replacement
+        referenceImageVisibleByFrame[frame] = true
+        referenceImageOpacityByFrame[frame] = 100
+        spillInactiveReferenceImages(frame)
+        invalidatePlaybackPreview(frame)
         invalidate()
         onChanged?.invoke()
         onHistoryAction?.invoke()
@@ -5169,6 +5224,10 @@ class DrawingView(context: android.content.Context) : View(context) {
         frames.remove(frame)
         importedImages.remove(frame)?.let { if (!it.isRecycled) it.recycle() }
         deleteStoredBackgroundFrame(frame)
+        deleteStoredReferenceImage(frame)
+        referenceImageVisibleByFrame.remove(frame)
+        referenceImageOpacityByFrame.remove(frame)
+        invalidatePlaybackPreview(frame)
         invalidate()
         onChanged?.invoke()
         onHistoryAction?.invoke()
@@ -5366,6 +5425,8 @@ class DrawingView(context: android.content.Context) : View(context) {
         }
         // The editable bitmap stays transparent; the paper color is composited underneath.
         canvas.drawRect(boardBounds, Paint().apply { color = canvasPaperColor(frame); style = Paint.Style.FILL })
+        // Reference image is always behind the background-pencil and foreground-pencil layers.
+        drawReferenceImageLayer(canvas, frame)
         // One RGBA bitmap is the complete artwork for this frame; transparency is preserved.
         val backgroundBitmap = backgroundBitmapFor(frame, createIfMissing = false)
         val unifiedBitmap = bitmapFor(frame)
@@ -6569,12 +6630,14 @@ class DrawingView(context: android.content.Context) : View(context) {
     fun drawFrameToCanvas(index: Int, canvas: Canvas) {
         bakeLegacyFrame(index)
         canvas.drawRect(0f, 0f, 1920f, 1080f, Paint().apply { color = canvasPaperColor(index); style = Paint.Style.FILL })
+        drawReferenceImageLayer(canvas, index)
         backgroundBitmapFor(index, createIfMissing = false)?.let {
             canvas.drawBitmap(it, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
         }
         val frameBitmap = bitmapFor(index)
         canvas.drawBitmap(frameBitmap, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
         if (index != frame) {
+            spillReferenceImage(index)
             spillBackgroundFrameBitmap(index)
             spillFrameBitmap(index)
             bitmapFor(frame)
@@ -6603,12 +6666,14 @@ class DrawingView(context: android.content.Context) : View(context) {
         val canvas = Canvas(bitmap)
         canvas.drawColor(canvasPaperColor(index))
         bakeLegacyFrame(index)
+        drawReferenceImageLayer(canvas, index)
         backgroundBitmapFor(index, createIfMissing = false)?.let {
             canvas.drawBitmap(it, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
         }
         val frameBitmap = bitmapFor(index)
         canvas.drawBitmap(frameBitmap, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
         if (index != frame) {
+            spillReferenceImage(index)
             spillBackgroundFrameBitmap(index)
             spillFrameBitmap(index)
             bitmapFor(frame)
