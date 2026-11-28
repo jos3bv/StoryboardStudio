@@ -85,7 +85,7 @@ private data class HistoryCheckpoint(
 )
 
 class MainActivity : Activity() {
-    companion object { private const val REQUEST_IMAGE = 8042; private const val REQUEST_SRT = 8043; private const val REQUEST_SESSION = 8044 }
+    companion object { private const val REQUEST_IMAGE = 8042; private const val REQUEST_SRT = 8043; private const val REQUEST_SESSION = 8044; private const val REQUEST_MODEL = 8045 }
     private lateinit var drawing: DrawingView
     private lateinit var timelineView: TimelineView
     private lateinit var status: TextView
@@ -989,7 +989,22 @@ class MainActivity : Activity() {
             setStylusManipulationEnabled(false)
         }
         mannequinView = mannequinLayer
+        mannequinLayer.onRequestModelImport = { chooseMannequinModel() }
+        mannequinLayer.onModelStatus = { message -> runOnUiThread { setStatus(message) } }
         canvasArea.addView(mannequinLayer, FrameLayout.LayoutParams(-1, -1))
+
+        // Keep the selected character between sessions without publishing the Mixamo source asset.
+        val savedModel = File(filesDir, "mannequin_models/current.glb")
+        if (savedModel.isFile && savedModel.length() > 20L) {
+            Thread {
+                try {
+                    val bytes = savedModel.readBytes()
+                    runOnUiThread { mannequinView?.loadModelBytes(bytes) }
+                } catch (e: Exception) {
+                    runOnUiThread { setStatus("No se pudo recuperar el modelo 3D: " + e.message) }
+                }
+            }.start()
+        }
 
         val canvasButtons = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -2129,6 +2144,16 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this).setTitle("Fill Color").setView(panel).setPositiveButton("Listo", null).show()
     }
 
+    private fun chooseMannequinModel() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("model/gltf-binary", "model/gltf+json", "application/octet-stream"))
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+        }
+        startActivityForResult(intent, REQUEST_MODEL)
+    }
+
     private fun chooseImage() {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
@@ -2365,6 +2390,53 @@ class MainActivity : Activity() {
                     setStatus("No se pudo abrir la sesión: ${e.message}")
                     Toast.makeText(this, "Error al abrir la sesión: ${e.message}", Toast.LENGTH_LONG).show()
                 } finally { staged.delete() }
+            }
+            REQUEST_MODEL -> {
+                val loading = showImportLoading()
+                Thread {
+                    var loadedBytes: ByteArray? = null
+                    var loadError: String? = null
+                    try {
+                        val modelDirectory = File(filesDir, "mannequin_models")
+                        if (!modelDirectory.exists() && !modelDirectory.mkdirs()) {
+                            throw java.io.IOException("No se pudo crear la carpeta local del modelo")
+                        }
+                        val destination = File(modelDirectory, "current.glb")
+                        val staged = File(modelDirectory, "current.glb.writing")
+                        staged.delete()
+                        contentResolver.openInputStream(uri)?.use { input ->
+                            FileOutputStream(staged).use { output -> input.copyTo(output, 64 * 1024) }
+                        } ?: throw java.io.IOException("No se pudo leer el archivo seleccionado")
+                        if (staged.length() < 20L) throw IllegalArgumentException("El archivo GLB está incompleto")
+                        val header = staged.inputStream().use { input -> ByteArray(4).also { input.read(it) } }
+                        if (!header.contentEquals(byteArrayOf(0x67, 0x6C, 0x54, 0x46))) {
+                            throw IllegalArgumentException("El archivo no tiene cabecera GLB válida")
+                        }
+                        if (destination.exists() && !destination.delete()) {
+                            throw java.io.IOException("No se pudo reemplazar el modelo anterior")
+                        }
+                        if (!staged.renameTo(destination)) {
+                            throw java.io.IOException("No se pudo guardar el modelo importado")
+                        }
+                        loadedBytes = destination.readBytes()
+                    } catch (e: Exception) {
+                        loadError = e.message ?: "Error desconocido"
+                    }
+                    runOnUiThread {
+                        try {
+                            val bytes = loadedBytes
+                            if (bytes != null) {
+                                mannequinView?.loadModelBytes(bytes)
+                                setStatus("Modelo guardado localmente · cargando X Bot")
+                            } else {
+                                setStatus("No se pudo importar el modelo: " + loadError)
+                                Toast.makeText(this, "No se pudo importar el modelo: " + loadError, Toast.LENGTH_LONG).show()
+                            }
+                        } finally {
+                            loading.dismiss()
+                        }
+                    }
+                }.start()
             }
             REQUEST_SRT -> {
                 val loading = showImportLoading()
