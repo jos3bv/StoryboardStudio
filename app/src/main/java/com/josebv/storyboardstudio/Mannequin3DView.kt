@@ -653,20 +653,24 @@ class Mannequin3DView(context: Context) : View(context) {
     }
 
     private fun drawJointHandles(canvas: Canvas) {
-        val radius = 4.3f * density
-        val ringRadius = 10.5f * density
         jointHandles.values.forEach { handle ->
             if (!handle.visible) return@forEach
             val selected = handle.key == selectedJoint
+            val spec = boneSpecs[handle.key]
+            val markerRadius = when {
+                selected -> 5.4f * density
+                spec == null || spec.radius <= 0.009f -> 2.0f * density
+                spec.radius < 0.02f -> 2.5f * density
+                else -> 3.1f * density
+            }
             paint.style = Paint.Style.FILL
-            paint.color = if (selected) selectedTint else Color.argb(205, 236, 242, 247)
-            canvas.drawCircle(handle.screenX, handle.screenY,
-                if (selected) radius + 1.8f * density else radius, paint)
+            paint.color = if (selected) selectedTint else Color.argb(205, 224, 192, 151)
+            canvas.drawCircle(handle.screenX, handle.screenY, markerRadius, paint)
             if (selected) {
                 paint.style = Paint.Style.STROKE
-                paint.strokeWidth = 2.2f * density
+                paint.strokeWidth = 1.8f * density
                 paint.color = selectedTint
-                canvas.drawCircle(handle.screenX, handle.screenY, ringRadius, paint)
+                canvas.drawCircle(handle.screenX, handle.screenY, 8.4f * density, paint)
             }
         }
         paint.style = Paint.Style.FILL
@@ -798,9 +802,9 @@ class Mannequin3DView(context: Context) : View(context) {
 
     private fun drawGestureHint(canvas: Canvas) {
         val text = if (selectedJoint == null) {
-            "Toca una articulación para seleccionarla · arrastra fuera del modelo para girar"
+            "Toca un hueso para seleccionar · arrastra fuera del modelo para girar la cámara"
         } else {
-            "Arrastra el hueso para posar o ajusta sus ejes XYZ"
+            "Gizmo XYZ en el hueso seleccionado · arrastra un anillo para rotar"
         }
         paint.color = Color.argb(155, 24, 29, 35)
         paint.textSize = 9.5f * density
@@ -850,10 +854,13 @@ class Mannequin3DView(context: Context) : View(context) {
             MotionEvent.ACTION_DOWN -> {
                 multiTouchActive = false
                 activeControlAxis = null
-                val controlAxis = hitRotationAxis(event.x, event.y)
-                if (controlAxis != null) {
-                    activeControlAxis = controlAxis
-                    updateRotationFromControl(controlAxis, event.x)
+                val axis = hitGizmoAxis(event.x, event.y)
+                if (axis != null) {
+                    activeControlAxis = axis
+                    lastGizmoPointerAngle = kotlin.math.atan2(
+                        event.y - gizmoCenterY,
+                        event.x - gizmoCenterX
+                    )
                     return true
                 }
 
@@ -888,7 +895,7 @@ class Mannequin3DView(context: Context) : View(context) {
 
             MotionEvent.ACTION_MOVE -> {
                 if (activeControlAxis != null) {
-                    updateRotationFromControl(activeControlAxis!!, event.x)
+                    updateGizmoRotation(activeControlAxis!!, event.x, event.y)
                 } else if (event.pointerCount >= 2) {
                     val currentDistance = pointerDistance(event)
                     if (previousPointerDistance > 1f && currentDistance > 1f) {
@@ -912,8 +919,9 @@ class Mannequin3DView(context: Context) : View(context) {
                     if (joint != null) {
                         val old = rotation(joint)
                         jointRotations[joint] = old.copy(
-                            x = (old.x - deltaY * 0.62f).coerceIn(-180f, 180f),
-                            z = (old.z + deltaX * 0.62f).coerceIn(-180f, 180f)
+                            x = (old.x - deltaY * 0.58f).coerceIn(-180f, 180f),
+                            z = (old.z + deltaX * 0.58f).coerceIn(-180f, 180f),
+                            y = (old.y + deltaX * 0.18f).coerceIn(-180f, 180f)
                         )
                     } else {
                         cameraYaw = (cameraYaw + deltaX * 0.58f) % 360f
