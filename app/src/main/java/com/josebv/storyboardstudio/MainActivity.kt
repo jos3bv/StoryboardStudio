@@ -976,10 +976,11 @@ class MainActivity : Activity() {
         // Transparent 3D surface overlays the drawing without flattening the reference
         // into the artwork. Its touch handler is pass-through so stylus strokes remain
         // owned by DrawingView beneath it.
-        mannequinView = Mannequin3DView(this).apply {
+        val mannequinLayer = Mannequin3DView(this).apply {
             visibility = View.GONE
         }
-        canvasArea.addView(mannequinView, FrameLayout.LayoutParams(-1, -1))
+        mannequinView = mannequinLayer
+        canvasArea.addView(mannequinLayer, FrameLayout.LayoutParams(-1, -1))
 
         val canvasButtons = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1072,11 +1073,12 @@ class MainActivity : Activity() {
             bottomMargin = dp(12)
         })
 
-        mannequinControlsView = createMannequinControls().apply {
+        val mannequinControls = createMannequinControls().apply {
             visibility = View.GONE
         }
+        mannequinControlsView = mannequinControls
         canvasArea.addView(
-            mannequinControlsView,
+            mannequinControls,
             FrameLayout.LayoutParams(dp(176), -2, Gravity.RIGHT or Gravity.CENTER_VERTICAL).apply {
                 rightMargin = dp(10)
             }
@@ -1418,7 +1420,20 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER
             textSize = 10f
         }
-        lateinit var angleSlider: SeekBar
+        val angleSlider = SeekBar(this).apply {
+            max = 270
+            progress = 135
+            setPadding(dp(2), 0, dp(2), 0)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    val angle = progress - 135
+                    angleValue.text = "Ángulo: ${angle}°"
+                    if (fromUser) mannequinView?.setJointAngle(selectedJoint, angle.toFloat())
+                }
+                override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+                override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
+            })
+        }
         val jointSpinner = Spinner(this).apply {
             adapter = ArrayAdapter(
                 this@MainActivity,
@@ -1442,20 +1457,6 @@ class MainActivity : Activity() {
         }
         panel.addView(jointSpinner, LinearLayout.LayoutParams(-1, dp(38)))
         panel.addView(angleValue, LinearLayout.LayoutParams(-1, dp(19)))
-        angleSlider = SeekBar(this).apply {
-            max = 270
-            progress = 135
-            setPadding(dp(2), 0, dp(2), 0)
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                    val angle = progress - 135
-                    angleValue.text = "Ángulo: ${angle}°"
-                    if (fromUser) mannequinView?.setJointAngle(selectedJoint, angle.toFloat())
-                }
-                override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
-                override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
-            })
-        }
         panel.addView(angleSlider, LinearLayout.LayoutParams(-1, dp(34)))
 
         val resetPose = controlButton("Restablecer pose", "Dejar todas las articulaciones en posición neutra") {
