@@ -887,7 +887,7 @@ class MainActivity : Activity() {
             elevation = 0f
             stateListAnimator = null
             tag = true
-            setButtonIcon(this, "ic_visibility", 11)
+            setButtonIcon(this, "ic_visibility_square", 32)
             setOnClickListener { action() }
         }
         foregroundVisibilityButton = layerEyeButton("Ocultar trazo de lápiz") {
