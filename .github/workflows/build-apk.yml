@@ -25,6 +25,7 @@ on:
       - feature/all-square-eye-icons-0.9.97
       - feature/reorganize-layer-tools-0.9.98
       - feature/reference-image-transform-0.9.99
+      - feature/three-drawing-layers-0.9.100
 
 permissions:
   contents: read
@@ -79,7 +80,7 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: BV-Storyboarder-0.9.99-debug
+          name: BV-Storyboarder-0.9.100-debug
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 30
