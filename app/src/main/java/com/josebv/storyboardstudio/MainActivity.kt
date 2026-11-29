@@ -5397,9 +5397,18 @@ class DrawingView(context: android.content.Context) : View(context) {
     }
 
     fun clear() {
-        clearForegroundLayer()
-        clearBackgroundLayer()
-        clearReferenceImage()
+        bakeLegacyFrame(frame)
+        deleteStoredFrame(frame)
+        frames.remove(frame)
+        importedImages.remove(frame)?.let { if (!it.isRecycled) it.recycle() }
+        deleteStoredBackgroundFrame(frame)
+        deleteStoredReferenceImage(frame)
+        referenceImageVisibleByFrame.remove(frame)
+        referenceImageOpacityByFrame.remove(frame)
+        invalidatePlaybackPreview(frame)
+        invalidate()
+        onChanged?.invoke()
+        onHistoryAction?.invoke()
     }
 
     fun currentNote(): String = notes[frame]?.firstOrNull().orEmpty()
