@@ -123,6 +123,8 @@ class MainActivity : Activity() {
     private var pressureToolButton: Button? = null
     private var lassoToolButton: Button? = null
     private var referenceImageVisibilityButton: Button? = null
+    private var referenceImageTransformButton: Button? = null
+    private var referenceTransformActions: View? = null
     private var foregroundVisibilityButton: Button? = null
     private var backgroundVisibilityButton: Button? = null
     private var referenceImageOpacitySlider: SeekBar? = null
@@ -942,6 +944,22 @@ class MainActivity : Activity() {
             return b
         }
         importButton("ic_import_image", "Cargar imagen de referencia") { chooseImage() }
+        referenceImageTransformButton = Button(this).apply {
+            text = ""
+            contentDescription = "Transformar imagen"
+            setPadding(0,0,0,0); minWidth=0; minimumWidth=0; minHeight=0; minimumHeight=0
+            background = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
+            elevation=0f; stateListAnimator=null
+            CanvasFullscreenControls.updateToggleIcon(this@MainActivity, this, false)
+            setOnClickListener {
+                if (drawing.beginReferenceImageTransform()) {
+                    referenceTransformActions?.visibility = View.VISIBLE
+                    referenceImageOpacitySlider?.isEnabled = false
+                    referenceImageTransformButton?.isEnabled = false
+                } else Toast.makeText(this@MainActivity, "Primero carga una imagen", Toast.LENGTH_SHORT).show()
+            }
+        }
+        imports.addView(referenceImageTransformButton, LinearLayout.LayoutParams(dp(34),dp(34)).apply { setMargins(0,0,dp(1),0) })
         importButton("ic_clear", "Limpiar imagen de referencia") {
             if (drawing.hasReferenceImage()) {
                 drawing.clearReferenceImage()
@@ -959,6 +977,30 @@ class MainActivity : Activity() {
             }
         }
         sideContent.addView(imports, LinearLayout.LayoutParams(-1, dp(36)))
+        val transformActions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER; visibility = View.GONE
+        }
+        val acceptTransform = Button(this).apply { text = "Aceptar"; textSize = 11f; isAllCaps = false
+            setOnClickListener {
+                drawing.confirmReferenceImageTransform()
+                visibility = View.GONE
+                referenceImageTransformButton?.isEnabled = true
+                referenceImageOpacitySlider?.isEnabled = drawing.hasReferenceImage()
+                scheduleAutosave()
+            }
+        }
+        val cancelTransform = Button(this).apply { text = "Cancelar"; textSize = 11f; isAllCaps = false
+            setOnClickListener {
+                drawing.cancelReferenceImageTransform()
+                transformActions.visibility = View.GONE
+                referenceImageTransformButton?.isEnabled = true
+                referenceImageOpacitySlider?.isEnabled = drawing.hasReferenceImage()
+            }
+        }
+        transformActions.addView(acceptTransform, LinearLayout.LayoutParams(0,dp(36),1f))
+        transformActions.addView(cancelTransform, LinearLayout.LayoutParams(0,dp(36),1f))
+        referenceTransformActions = transformActions
+        sideContent.addView(transformActions, LinearLayout.LayoutParams(-1,dp(38)))
 
         val referenceOpacityRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -4253,6 +4295,10 @@ class DrawingView(context: android.content.Context) : View(context) {
     private val referenceFrameBitmapDirectory = File(context.filesDir, "storyboard_reference_cache").apply { mkdirs() }
     private val referenceImageVisibleByFrame = mutableMapOf<Int, Boolean>()
     private val referenceImageOpacityByFrame = mutableMapOf<Int, Int>()
+    private val referenceImageTransformXByFrame = mutableMapOf<Int, Float>()
+    private val referenceImageTransformYByFrame = mutableMapOf<Int, Float>()
+    private val referenceImageTransformScaleByFrame = mutableMapOf<Int, Float>()
+    private val referenceImageTransformRotationByFrame = mutableMapOf<Int, Float>()
     private val foregroundVisibleByFrame = mutableMapOf<Int, Boolean>()
     private val backgroundVisibleByFrame = mutableMapOf<Int, Boolean>()
 
@@ -4735,7 +4781,28 @@ class DrawingView(context: android.content.Context) : View(context) {
         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
             alpha = opacity * 255 / 100
         }
+        val imageScale = (referenceImageTransformScaleByFrame[index] ?: 1f).coerceIn(0.1f, 8f)
+        canvas.save()
+        canvas.translate(960f + (referenceImageTransformXByFrame[index] ?: 0f), 540f + (referenceImageTransformYByFrame[index] ?: 0f))
+        canvas.rotate(referenceImageTransformRotationByFrame[index] ?: 0f)
+        canvas.scale(imageScale, imageScale)
+        canvas.translate(-960f, -540f)
         canvas.drawBitmap(image, 0f, 0f, paint)
+        canvas.restore()
+        if (index == frame && referenceTransformActive) {
+            canvas.save()
+            canvas.translate(960f + (referenceImageTransformXByFrame[index] ?: 0f), 540f + (referenceImageTransformYByFrame[index] ?: 0f))
+            canvas.rotate(referenceImageTransformRotationByFrame[index] ?: 0f)
+            canvas.scale(imageScale, imageScale)
+            val border = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(35, 155, 235); style = Paint.Style.STROKE; strokeWidth = 4f }
+            val handle = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(35, 155, 235); style = Paint.Style.FILL }
+            canvas.drawRect(0f, 0f, 1920f, 1080f, border)
+            canvas.drawCircle(1920f, 0f, 18f, handle)
+            canvas.drawCircle(0f, 0f, 12f, handle)
+            canvas.drawCircle(1920f, 1080f, 12f, handle)
+            canvas.drawCircle(0f, 1080f, 12f, handle)
+            canvas.restore()
+        }
     }
 
     private fun rasterizeStroke(target: Bitmap, stroke: Stroke) {
@@ -4845,6 +4912,15 @@ class DrawingView(context: android.content.Context) : View(context) {
     private var selectionLastY = 0f
     private var selectionLastSpan = 0f
     private var selectionLastAngle = 0f
+    private var referenceTransformActive = false
+    private var referenceTransformStartX = 0f
+    private var referenceTransformStartY = 0f
+    private var referenceTransformStartScale = 1f
+    private var referenceTransformStartRotation = 0f
+    private var referenceTransformLastX = 0f
+    private var referenceTransformLastY = 0f
+    private var referenceTransformLastSpan = 0f
+    private var referenceTransformLastAngle = 0f
     private var selectionOriginals = mutableListOf<Stroke>()
     private var selectionFrameBackup: MutableList<Stroke>? = null
     private val selectionParts = mutableListOf<Pair<Boolean, Stroke>>()
@@ -5272,6 +5348,28 @@ class DrawingView(context: android.content.Context) : View(context) {
 
     fun referenceImageOpacity(index: Int = frame): Int =
         (referenceImageOpacityByFrame[index] ?: 100).coerceIn(0, 100)
+
+    fun beginReferenceImageTransform(): Boolean {
+        if (!hasReferenceImage()) return false
+        referenceTransformStartX = referenceImageTransformXByFrame[frame] ?: 0f
+        referenceTransformStartY = referenceImageTransformYByFrame[frame] ?: 0f
+        referenceTransformStartScale = referenceImageTransformScaleByFrame[frame] ?: 1f
+        referenceTransformStartRotation = referenceImageTransformRotationByFrame[frame] ?: 0f
+        referenceTransformActive = true; invalidate(); return true
+    }
+    fun confirmReferenceImageTransform() {
+        if (!referenceTransformActive) return
+        referenceTransformActive = false; invalidate(); onChanged?.invoke(); onHistoryAction?.invoke()
+    }
+    fun cancelReferenceImageTransform() {
+        if (!referenceTransformActive) return
+        referenceImageTransformXByFrame[frame] = referenceTransformStartX
+        referenceImageTransformYByFrame[frame] = referenceTransformStartY
+        referenceImageTransformScaleByFrame[frame] = referenceTransformStartScale
+        referenceImageTransformRotationByFrame[frame] = referenceTransformStartRotation
+        referenceTransformActive = false; invalidate()
+    }
+    fun isReferenceImageTransformActive() = referenceTransformActive
 
     fun toggleReferenceImageVisibility(): Boolean {
         if (!hasReferenceImage(frame)) return false
@@ -6309,6 +6407,56 @@ class DrawingView(context: android.content.Context) : View(context) {
         val left = (width - boardW) / 2f
         val top = (height - boardH) / 2f
 
+        if (referenceTransformActive) {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    referenceTransformLastX = event.x; referenceTransformLastY = event.y
+                    referenceTransformLastSpan = 0f
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                    return true
+                }
+                MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_MOVE -> {
+                    if (event.pointerCount >= 2) {
+                        val p0 = viewToDrawingPoint(event.getX(0), event.getY(0), left, top, boardScale)
+                        val p1 = viewToDrawingPoint(event.getX(1), event.getY(1), left, top, boardScale)
+                        val cx = (p0.x+p1.x)/2f; val cy = (p0.y+p1.y)/2f
+                        val dx = p1.x-p0.x; val dy = p1.y-p0.y
+                        val span = kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
+                        val angle = Math.toDegrees(kotlin.math.atan2(dy.toDouble(), dx.toDouble())).toFloat()
+                        if (referenceTransformLastSpan > 0f && span > 0f) {
+                            referenceImageTransformScaleByFrame[frame] = ((referenceImageTransformScaleByFrame[frame] ?: 1f)*span/referenceTransformLastSpan).coerceIn(0.1f,8f)
+                            var da = angle-referenceTransformLastAngle
+                            while (da > 180f) da -= 360f
+                            while (da < -180f) da += 360f
+                            referenceImageTransformRotationByFrame[frame] = (referenceImageTransformRotationByFrame[frame] ?: 0f)+da
+                            referenceImageTransformXByFrame[frame] = (referenceImageTransformXByFrame[frame] ?: 0f)+cx-referenceTransformLastX
+                            referenceImageTransformYByFrame[frame] = (referenceImageTransformYByFrame[frame] ?: 0f)+cy-referenceTransformLastY
+                        }
+                        referenceTransformLastX=cx; referenceTransformLastY=cy
+                        referenceTransformLastSpan=span; referenceTransformLastAngle=angle
+                    } else if (event.actionMasked == MotionEvent.ACTION_MOVE) {
+                        val point=viewToDrawingPoint(event.x,event.y,left,top,boardScale)
+                        val prev=viewToDrawingPoint(referenceTransformLastX,referenceTransformLastY,left,top,boardScale)
+                        referenceImageTransformXByFrame[frame]=(referenceImageTransformXByFrame[frame] ?: 0f)+point.x-prev.x
+                        referenceImageTransformYByFrame[frame]=(referenceImageTransformYByFrame[frame] ?: 0f)+point.y-prev.y
+                        referenceTransformLastX=event.x; referenceTransformLastY=event.y
+                    }
+                    invalidate(); return true
+                }
+                MotionEvent.ACTION_POINTER_UP -> {
+                    referenceTransformLastSpan=0f
+                    val remaining=if(event.actionIndex==0) 1 else 0
+                    if(remaining<event.pointerCount){referenceTransformLastX=event.getX(remaining);referenceTransformLastY=event.getY(remaining)}
+                    return true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    referenceTransformLastSpan=0f
+                    parent?.requestDisallowInterceptTouchEvent(false); return true
+                }
+            }
+            return true
+        }
+
         if (eyedropperTouchInProgress) {
             if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
                 eyedropperTouchInProgress = false
@@ -6687,6 +6835,10 @@ class DrawingView(context: android.content.Context) : View(context) {
             if (hasReference) {
                 frameObject.put("referenceImageVisible", referenceImageVisibleByFrame[index] ?: true)
                 frameObject.put("referenceImageOpacity", (referenceImageOpacityByFrame[index] ?: 100).coerceIn(0, 100))
+                frameObject.put("referenceTransformX", referenceImageTransformXByFrame[index] ?: 0f)
+                frameObject.put("referenceTransformY", referenceImageTransformYByFrame[index] ?: 0f)
+                frameObject.put("referenceTransformScale", referenceImageTransformScaleByFrame[index] ?: 1f)
+                frameObject.put("referenceTransformRotation", referenceImageTransformRotationByFrame[index] ?: 0f)
                 if (includeBitmapData) {
                     val referenceBytes = when {
                         referenceResident != null -> java.io.ByteArrayOutputStream().use { out ->
@@ -6854,6 +7006,10 @@ class DrawingView(context: android.content.Context) : View(context) {
             if (frameObject.has("referenceImageOpacity")) {
                 referenceImageOpacityByFrame[index] = frameObject.optInt("referenceImageOpacity", 100).coerceIn(0, 100)
             }
+            if (frameObject.has("referenceTransformX")) referenceImageTransformXByFrame[index] = frameObject.optDouble("referenceTransformX", 0.0).toFloat()
+            if (frameObject.has("referenceTransformY")) referenceImageTransformYByFrame[index] = frameObject.optDouble("referenceTransformY", 0.0).toFloat()
+            if (frameObject.has("referenceTransformScale")) referenceImageTransformScaleByFrame[index] = frameObject.optDouble("referenceTransformScale", 1.0).toFloat().coerceIn(0.1f, 8f)
+            if (frameObject.has("referenceTransformRotation")) referenceImageTransformRotationByFrame[index] = frameObject.optDouble("referenceTransformRotation", 0.0).toFloat()
             val strokeArray = frameObject.optJSONArray("strokes") ?: JSONArray()
             val loadedStrokes = mutableListOf<Stroke>()
             for (j in 0 until strokeArray.length()) {
