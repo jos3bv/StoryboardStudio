@@ -5445,6 +5445,10 @@ class DrawingView(context: android.content.Context) : View(context) {
         referenceFrameBitmaps[frame] = replacement
         referenceImageVisibleByFrame[frame] = true
         referenceImageOpacityByFrame[frame] = 100
+        referenceImageTransformXByFrame.remove(frame)
+        referenceImageTransformYByFrame.remove(frame)
+        referenceImageTransformScaleByFrame.remove(frame)
+        referenceImageTransformRotationByFrame.remove(frame)
         spillInactiveReferenceImages(frame)
         invalidatePlaybackPreview(frame)
         invalidate()
