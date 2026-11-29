@@ -769,7 +769,7 @@ class MainActivity : Activity() {
                     if (description != "Selección tipo lazo") updateModeToolAlpha(lassoActive = false)
                     if (description == "Lápiz" || description == "Goma" ||
                         description == "Lápiz de fondo" || description == "Goma de fondo" ||
-                        description == "Cuentagotas") {
+                        description == "Lápiz capa 3" || description == "Goma capa 3" || description == "Cuentagotas") {
                         updateActiveToolButton()
                     }
                 }
