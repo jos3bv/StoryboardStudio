@@ -5425,6 +5425,8 @@ class DrawingView(context: android.content.Context) : View(context) {
         if (value) {
             backgroundPencil = true
             backgroundEraser = false
+            thirdPencil = false
+            thirdEraser = false
             eraser = false
             eyedropperActive = false
         } else {
@@ -5436,6 +5438,8 @@ class DrawingView(context: android.content.Context) : View(context) {
         if (value) {
             backgroundEraser = true
             backgroundPencil = false
+            thirdPencil = false
+            thirdEraser = false
             eraser = false
             eyedropperActive = false
         } else {
