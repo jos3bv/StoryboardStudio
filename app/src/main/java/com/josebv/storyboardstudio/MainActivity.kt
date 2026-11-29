@@ -983,7 +983,7 @@ class MainActivity : Activity() {
         val acceptTransform = Button(this).apply { text = "Aceptar"; textSize = 11f; isAllCaps = false
             setOnClickListener {
                 drawing.confirmReferenceImageTransform()
-                visibility = View.GONE
+                transformActions.visibility = View.GONE
                 referenceImageTransformButton?.isEnabled = true
                 referenceImageOpacitySlider?.isEnabled = drawing.hasReferenceImage()
                 scheduleAutosave()
