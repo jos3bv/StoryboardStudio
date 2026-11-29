@@ -4726,7 +4726,7 @@ class DrawingView(context: android.content.Context) : View(context) {
             .also { thirdFrameBitmapFiles[index] = it }
     }
 
-    private fun spillThirdLayerFrameBitmap(index: Int) {
+    private fun spillThirdFrameBitmap(index: Int) {
         val bitmap = thirdFrameBitmaps[index] ?: return
         if (bitmap.isRecycled) {
             thirdFrameBitmaps.remove(index)
@@ -4755,11 +4755,11 @@ class DrawingView(context: android.content.Context) : View(context) {
         }
     }
 
-    private fun spillInactiveThirdLayerFrameBitmaps(keepIndex: Int) {
-        thirdFrameBitmaps.keys.toList().filter { it != keepIndex }.forEach { spillThirdLayerFrameBitmap(it) }
+    private fun spillInactiveThirdFrameBitmaps(keepIndex: Int) {
+        thirdFrameBitmaps.keys.toList().filter { it != keepIndex }.forEach { spillThirdFrameBitmap(it) }
     }
 
-    private fun backgroundBitmapFor(index: Int = frame, createIfMissing: Boolean = true): Bitmap? {
+    private fun thirdBitmapFor(index: Int = frame, createIfMissing: Boolean = true): Bitmap? {
         thirdFrameBitmaps[index]?.let { if (!it.isRecycled) return it }
         spillInactiveThirdLayerFrameBitmaps(index)
         val file = thirdFrameBitmapFiles[index]
@@ -4792,12 +4792,12 @@ class DrawingView(context: android.content.Context) : View(context) {
         return bitmap
     }
 
-    private fun deleteStoredThirdLayerFrame(index: Int) {
+    private fun deleteStoredThirdFrame(index: Int) {
         thirdFrameBitmapFiles.remove(index)?.let { if (it.exists()) it.delete() }
         thirdFrameBitmaps.remove(index)?.let { if (!it.isRecycled) it.recycle() }
     }
 
-    private fun shiftStoredThirdLayerFrameFiles(mapIndex: (Int) -> Int?) {
+    private fun shiftStoredThirdFrameFiles(mapIndex: (Int) -> Int?) {
         val moved = mutableMapOf<Int, File>()
         thirdFrameBitmapFiles.forEach { (old, file) ->
             mapIndex(old)?.let { moved[it] = file } ?: file.delete()
