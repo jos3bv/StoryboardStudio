@@ -66,7 +66,7 @@ data class StrokeHistoryPatch(
 
 data class StoredStrokeHistoryPatch(
     val frame: Int,
-    val background: Boolean,
+    val layer: Int,
     val left: Int,
     val top: Int,
     val beforeFile: File,
@@ -5386,6 +5386,7 @@ class DrawingView(context: android.content.Context) : View(context) {
             val alpha = (Color.alpha(pixel) * referenceImageOpacity(frame) / 100f).roundToInt().coerceIn(0, 255)
             result = compositeSourceOver(Color.argb(alpha, Color.red(pixel), Color.green(pixel), Color.blue(pixel)), result)
         }
+        thirdBitmapFor(frame, false)?.takeIf { isThirdVisible(frame) }?.let { result = compositeSourceOver(it.getPixel(pixelX, pixelY), result) }
         backgroundBitmapFor(frame, createIfMissing = false)?.let { layer ->
             result = compositeSourceOver(layer.getPixel(pixelX, pixelY), result)
         }
@@ -6072,13 +6073,16 @@ class DrawingView(context: android.content.Context) : View(context) {
         // Reference image is always behind the background-pencil and foreground-pencil layers.
         drawReferenceImageLayer(canvas, frame, showTransformHandles = true)
         // One RGBA bitmap is the complete artwork for this frame; transparency is preserved.
+        val thirdBitmap = thirdBitmapFor(frame, createIfMissing = false)
         val backgroundBitmap = backgroundBitmapFor(frame, createIfMissing = false)
         val unifiedBitmap = bitmapFor(frame)
         val wetBitmap = inProgressBitmap
         val wetBounds = inProgressBounds
 
+        val showThird = isThirdVisible(frame)
         val showBackground = isBackgroundVisible(frame)
         val showForeground = isForegroundVisible(frame)
+        if (showThird && thirdBitmap != null) canvas.drawBitmap(thirdBitmap, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
 
         if (showBackground) {
             if (current != null && inProgressBackground && wetBitmap != null && wetBounds != null) {
@@ -7474,6 +7478,7 @@ class DrawingView(context: android.content.Context) : View(context) {
         val frameBitmap = bitmapFor(index)
         canvas.drawBitmap(frameBitmap, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
         if (index != frame) {
+            spillThirdFrameBitmap(index)
             spillReferenceImage(index)
             spillBackgroundFrameBitmap(index)
             spillFrameBitmap(index)
@@ -7504,7 +7509,8 @@ class DrawingView(context: android.content.Context) : View(context) {
         canvas.drawColor(canvasPaperColor(index))
         bakeLegacyFrame(index)
         drawReferenceImageLayer(canvas, index)
-        backgroundBitmapFor(index, createIfMissing = false)?.let {
+        thirdBitmapFor(index, false)?.takeIf { isThirdVisible(index) }?.let { canvas.drawBitmap(it, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG)) }
+        backgroundBitmapFor(index, createIfMissing = false)?.takeIf { isBackgroundVisible(index) }?.let {
             canvas.drawBitmap(it, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
         }
         val frameBitmap = bitmapFor(index)
