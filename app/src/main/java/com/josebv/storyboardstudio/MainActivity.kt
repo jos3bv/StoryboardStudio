@@ -1000,7 +1000,6 @@ class MainActivity : Activity() {
         transformActions.addView(acceptTransform, LinearLayout.LayoutParams(0,dp(36),1f))
         transformActions.addView(cancelTransform, LinearLayout.LayoutParams(0,dp(36),1f))
         referenceTransformActions = transformActions
-        sideContent.addView(transformActions, LinearLayout.LayoutParams(-1,dp(38)))
 
         val referenceOpacityRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1149,6 +1148,12 @@ class MainActivity : Activity() {
             updateModeToolAlpha(lassoActive = false)
         }
         selectionActionsView = selectionActions
+        referenceTransformActions?.let { actions ->
+            canvasArea.addView(actions, FrameLayout.LayoutParams(-2, dp(50), Gravity.TOP or Gravity.RIGHT).apply {
+                rightMargin = dp(12)
+                topMargin = dp(12)
+            })
+        }
         listOf(cutSelection, copySelection, cancelSelection).forEach { button ->
             button.layoutParams = button.layoutParams.apply { width = dp(92); height = dp(48) }
             button.textSize = 13f
@@ -4790,6 +4795,27 @@ class DrawingView(context: android.content.Context) : View(context) {
         referenceFrameBitmapFiles.putAll(moved)
     }
 
+    private fun calculateReferenceImageBounds(bitmap: Bitmap?): RectF? {
+        if (bitmap == null || bitmap.isRecycled) return null
+        val row = IntArray(bitmap.width)
+        var minX = bitmap.width
+        var minY = bitmap.height
+        var maxX = -1
+        var maxY = -1
+        for (y in 0 until bitmap.height) {
+            bitmap.getPixels(row, 0, bitmap.width, 0, y, bitmap.width, 1)
+            for (x in 0 until bitmap.width) {
+                if (Color.alpha(row[x]) > 8) {
+                    if (x < minX) minX = x
+                    if (x > maxX) maxX = x
+                    if (y < minY) minY = y
+                    if (y > maxY) maxY = y
+                }
+            }
+        }
+        return if (maxX >= minX && maxY >= minY) RectF(minX.toFloat(), minY.toFloat(), (maxX + 1).toFloat(), (maxY + 1).toFloat()) else null
+    }
+
     private fun drawReferenceImageLayer(canvas: Canvas, index: Int, showTransformHandles: Boolean = false) {
         if (!(referenceImageVisibleByFrame[index] ?: true)) return
         val opacity = (referenceImageOpacityByFrame[index] ?: 100).coerceIn(0, 100)
@@ -4811,13 +4837,23 @@ class DrawingView(context: android.content.Context) : View(context) {
             canvas.translate(960f + (referenceImageTransformXByFrame[index] ?: 0f), 540f + (referenceImageTransformYByFrame[index] ?: 0f))
             canvas.rotate(referenceImageTransformRotationByFrame[index] ?: 0f)
             canvas.scale(imageScale, imageScale)
-            val border = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(35, 155, 235); style = Paint.Style.STROKE; strokeWidth = 4f }
-            val handle = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(35, 155, 235); style = Paint.Style.FILL }
-            canvas.drawRect(0f, 0f, 1920f, 1080f, border)
-            canvas.drawCircle(1920f, 0f, 18f, handle)
-            canvas.drawCircle(0f, 0f, 12f, handle)
-            canvas.drawCircle(1920f, 1080f, 12f, handle)
-            canvas.drawCircle(0f, 1080f, 12f, handle)
+            val bounds = referenceTransformImageBounds
+            if (bounds != null) {
+                val border = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.rgb(35, 155, 235)
+                    style = Paint.Style.STROKE
+                    strokeWidth = 4f
+                }
+                val handle = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.rgb(35, 155, 235)
+                    style = Paint.Style.FILL
+                }
+                canvas.drawRect(bounds, border)
+                canvas.drawCircle(bounds.right, bounds.top, 18f, handle)
+                canvas.drawCircle(bounds.left, bounds.top, 12f, handle)
+                canvas.drawCircle(bounds.right, bounds.bottom, 12f, handle)
+                canvas.drawCircle(bounds.left, bounds.bottom, 12f, handle)
+            }
             canvas.restore()
         }
     }
@@ -4938,6 +4974,7 @@ class DrawingView(context: android.content.Context) : View(context) {
     private var referenceTransformLastY = 0f
     private var referenceTransformLastSpan = 0f
     private var referenceTransformLastAngle = 0f
+    private var referenceTransformImageBounds: RectF? = null
     private var selectionOriginals = mutableListOf<Stroke>()
     private var selectionFrameBackup: MutableList<Stroke>? = null
     private val selectionParts = mutableListOf<Pair<Boolean, Stroke>>()
@@ -5376,11 +5413,13 @@ class DrawingView(context: android.content.Context) : View(context) {
         referenceTransformStartY = referenceImageTransformYByFrame[frame] ?: 0f
         referenceTransformStartScale = referenceImageTransformScaleByFrame[frame] ?: 1f
         referenceTransformStartRotation = referenceImageTransformRotationByFrame[frame] ?: 0f
+        referenceTransformImageBounds = calculateReferenceImageBounds(referenceImageFor(frame, createIfMissing = false))
         referenceTransformActive = true; invalidate(); return true
     }
     fun confirmReferenceImageTransform() {
         if (!referenceTransformActive) return
         referenceTransformActive = false
+        referenceTransformImageBounds = null
         invalidatePlaybackPreview(frame)
         invalidate(); onChanged?.invoke(); onHistoryAction?.invoke()
     }
@@ -5391,6 +5430,7 @@ class DrawingView(context: android.content.Context) : View(context) {
         referenceImageTransformScaleByFrame[frame] = referenceTransformStartScale
         referenceImageTransformRotationByFrame[frame] = referenceTransformStartRotation
         referenceTransformActive = false
+        referenceTransformImageBounds = null
         invalidatePlaybackPreview(frame)
         invalidate()
     }
