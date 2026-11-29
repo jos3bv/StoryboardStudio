@@ -7002,7 +7002,7 @@ class DrawingView(context: android.content.Context) : View(context) {
     fun applyHistoryPatches(patches: List<StoredStrokeHistoryPatch>) {
         if (patches.isEmpty()) return
         patches.groupBy { it.frame }.forEach { (frameIndex, framePatches) ->
-            val foregroundPatches = framePatches.filterNot { it.layer == 1 }
+            val foregroundPatches = framePatches.filter { it.layer == 0 }
             if (foregroundPatches.isNotEmpty()) {
                 val target = bitmapFor(frameIndex)
                 val paint = Paint().apply {
