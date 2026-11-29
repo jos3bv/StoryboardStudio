@@ -1,4 +1,4 @@
-name: Build BV Storyboarder APK
+name: Build BV Storyboarder APK # release 0.9.102
 
 on:
   workflow_dispatch:
