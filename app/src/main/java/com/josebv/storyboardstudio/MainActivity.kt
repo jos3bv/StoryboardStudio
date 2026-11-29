@@ -4773,7 +4773,7 @@ class DrawingView(context: android.content.Context) : View(context) {
         referenceFrameBitmapFiles.putAll(moved)
     }
 
-    private fun drawReferenceImageLayer(canvas: Canvas, index: Int) {
+    private fun drawReferenceImageLayer(canvas: Canvas, index: Int, showTransformHandles: Boolean = false) {
         if (!(referenceImageVisibleByFrame[index] ?: true)) return
         val opacity = (referenceImageOpacityByFrame[index] ?: 100).coerceIn(0, 100)
         if (opacity <= 0) return
@@ -4789,7 +4789,7 @@ class DrawingView(context: android.content.Context) : View(context) {
         canvas.translate(-960f, -540f)
         canvas.drawBitmap(image, 0f, 0f, paint)
         canvas.restore()
-        if (index == frame && referenceTransformActive) {
+        if (showTransformHandles && index == frame && referenceTransformActive) {
             canvas.save()
             canvas.translate(960f + (referenceImageTransformXByFrame[index] ?: 0f), 540f + (referenceImageTransformYByFrame[index] ?: 0f))
             canvas.rotate(referenceImageTransformRotationByFrame[index] ?: 0f)
@@ -5843,7 +5843,7 @@ class DrawingView(context: android.content.Context) : View(context) {
         // The editable bitmap stays transparent; the paper color is composited underneath.
         canvas.drawRect(boardBounds, Paint().apply { color = canvasPaperColor(frame); style = Paint.Style.FILL })
         // Reference image is always behind the background-pencil and foreground-pencil layers.
-        drawReferenceImageLayer(canvas, frame)
+        drawReferenceImageLayer(canvas, frame, showTransformHandles = true)
         // One RGBA bitmap is the complete artwork for this frame; transparency is preserved.
         val backgroundBitmap = backgroundBitmapFor(frame, createIfMissing = false)
         val unifiedBitmap = bitmapFor(frame)
