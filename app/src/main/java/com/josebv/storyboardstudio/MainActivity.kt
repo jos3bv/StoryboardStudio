@@ -7274,6 +7274,12 @@ class DrawingView(context: android.content.Context) : View(context) {
         backgroundFrameBitmapFiles.values.forEach { if (it.exists()) it.delete() }
         backgroundFrameBitmapFiles.clear()
         backgroundFrameBitmapDirectory.listFiles()?.forEach { it.delete() }
+        thirdFrameBitmaps.values.forEach { if (!it.isRecycled) it.recycle() }
+        thirdFrameBitmaps.clear()
+        thirdFrameBitmapFiles.values.forEach { if (it.exists()) it.delete() }
+        thirdFrameBitmapFiles.clear()
+        thirdFrameBitmapDirectory.listFiles()?.forEach { it.delete() }
+        thirdVisibleByFrame.clear()
         referenceFrameBitmaps.values.forEach { if (!it.isRecycled) it.recycle() }
         referenceFrameBitmaps.clear()
         referenceFrameBitmapFiles.values.forEach { if (it.exists()) it.delete() }
