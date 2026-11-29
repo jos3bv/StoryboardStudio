@@ -131,6 +131,9 @@ class MainActivity : Activity() {
     private var referenceImageOpacityLabel: TextView? = null
     private var backgroundPencilToolButton: Button? = null
     private var backgroundEraserToolButton: Button? = null
+    private var thirdPencilToolButton: Button? = null
+    private var thirdEraserToolButton: Button? = null
+    private var thirdVisibilityButton: Button? = null
     private var eyedropperToolButton: Button? = null
     private var paperColorIndicator: View? = null
     private var waveform = FloatArray(0)
@@ -872,8 +875,15 @@ class MainActivity : Activity() {
         // Tool buttons are flush: row height matches button height exactly, with no hidden vertical gap.
         toolsGrid.addView(toolRow1, LinearLayout.LayoutParams(-1, dp(34)))
         toolsGrid.addView(toolRow2, LinearLayout.LayoutParams(-1, dp(34)))
+        val toolRow4 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER; setPadding(0, 0, 0, 0); clipChildren = false; clipToPadding = false }
+        thirdPencilToolButton = tool("ic_pencil", "Lápiz capa 3") { drawing.setThirdPencil(true); refreshActiveToolControls(); setStatus("Lápiz de la capa 3 activo") }
+        addToolCell(toolRow3, thirdPencilToolButton!!)
+        thirdEraserToolButton = tool("ic_eraser", "Goma capa 3") { drawing.setThirdEraser(true); refreshActiveToolControls(); setStatus("Goma de la capa 3 activa") }
+        addToolCell(toolRow3, thirdEraserToolButton!!)
+        addToolCell(toolRow3, tool("ic_clear", "Limpiar capa 3", iconSizeDp = 32) { drawing.clearThirdLayer(); updateLayerVisibilityControls(); scheduleAutosave() })
         toolsGrid.addView(toolRow3, LinearLayout.LayoutParams(-1, dp(34)))
-        sideContent.addView(toolsGrid, LinearLayout.LayoutParams(-1, dp(102)))
+        toolsGrid.addView(toolRow4, LinearLayout.LayoutParams(-1, dp(34)))
+        sideContent.addView(toolsGrid, LinearLayout.LayoutParams(-1, dp(136)))
 
         val importLabel = TextView(this).apply {
             text = "Imagen"
@@ -910,6 +920,8 @@ class MainActivity : Activity() {
         }
         addToolCell(toolRow1, foregroundVisibilityButton!!)
         addToolCell(toolRow2, backgroundVisibilityButton!!)
+        thirdVisibilityButton = layerEyeButton("Ocultar tercera capa") { drawing.toggleThirdVisibility(); updateLayerVisibilityControls(); scheduleAutosave() }
+        addToolCell(toolRow3, thirdVisibilityButton!!)
 
         val imports = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1591,10 +1603,12 @@ class MainActivity : Activity() {
             drawing.isEyedropperActive() -> eyedropperToolButton
             drawing.isBackgroundPencil() -> backgroundPencilToolButton
             drawing.isBackgroundEraser() -> backgroundEraserToolButton
+            drawing.isThirdPencil() -> thirdPencilToolButton
+            drawing.isThirdEraser() -> thirdEraserToolButton
             drawing.isEraser() -> eraserToolButton
             else -> pencilToolButton
         }
-        listOf(pencilToolButton, eraserToolButton, backgroundPencilToolButton, backgroundEraserToolButton, eyedropperToolButton).forEach { button ->
+        listOf(pencilToolButton, eraserToolButton, backgroundPencilToolButton, backgroundEraserToolButton, thirdPencilToolButton, thirdEraserToolButton, eyedropperToolButton).forEach { button ->
             button ?: return@forEach
             val selected = button === activeToolButton
             button.tag = selected
@@ -1678,6 +1692,7 @@ class MainActivity : Activity() {
         }
         update(foregroundVisibilityButton, drawing.isForegroundVisible(), "trazo de lápiz")
         update(backgroundVisibilityButton, drawing.isBackgroundVisible(), "trazo de fondo")
+        update(thirdVisibilityButton, drawing.isThirdVisible(), "tercera capa")
     }
 
     private fun showPaperColorDialog() {
@@ -5496,6 +5511,8 @@ class DrawingView(context: android.content.Context) : View(context) {
     fun isForegroundVisible(index: Int = frame): Boolean = foregroundVisibleByFrame[index] ?: true
 
     fun isBackgroundVisible(index: Int = frame): Boolean = backgroundVisibleByFrame[index] ?: true
+    fun isThirdPencil(): Boolean = thirdPencil
+    fun isThirdEraser(): Boolean = thirdEraser
     fun isThirdVisible(index: Int = frame): Boolean = thirdVisibleByFrame[index] ?: true
 
     fun toggleForegroundVisibility(): Boolean {
@@ -5676,6 +5693,11 @@ class DrawingView(context: android.content.Context) : View(context) {
         invalidate()
         onChanged?.invoke()
         onHistoryAction?.invoke()
+    }
+
+    fun clearThirdLayer() {
+        deleteStoredThirdFrame(frame)
+        invalidatePlaybackPreview(frame); invalidate(); onChanged?.invoke(); onHistoryAction?.invoke()
     }
 
     fun clearBackgroundLayer() {
