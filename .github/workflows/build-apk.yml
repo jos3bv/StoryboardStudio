@@ -27,6 +27,7 @@ on:
       - feature/reference-image-transform-0.9.99
       - feature/three-drawing-layers-0.9.100
       - feature/three-drawing-layers-transform-bounds-0.9.102
+      - feature/reference-crop-live-third-layer-0.9.103
 
 permissions:
   contents: read
