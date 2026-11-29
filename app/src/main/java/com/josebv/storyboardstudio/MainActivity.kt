@@ -800,6 +800,13 @@ class MainActivity : Activity() {
             clipChildren = false
             clipToPadding = false
         }
+        val toolRow4 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, 0)
+            clipChildren = false
+            clipToPadding = false
+        }
 
         fun addToolCell(row: LinearLayout, button: Button, widthDp: Int = 34) {
             row.addView(button, LinearLayout.LayoutParams(dp(widthDp), dp(34)).apply {
@@ -851,20 +858,20 @@ class MainActivity : Activity() {
             setStatus(if (drawing.pressureEnabled()) "Presión activada" else "Presión desactivada")
             scheduleAutosave()
         }
-        addToolCell(toolRow3, pressureToolButton!!)
+        addToolCell(toolRow4, pressureToolButton!!)
         lassoToolButton = tool("ic_lasso", "Selección tipo lazo", iconSizeDp = 32) {
             drawing.startLassoSelection()
             selectionActionsView?.visibility = View.VISIBLE
             updateModeToolAlpha(lassoActive = true)
         }
-        addToolCell(toolRow3, lassoToolButton!!)
+        addToolCell(toolRow4, lassoToolButton!!)
         eyedropperToolButton = tool("ic_eyedropper", "Cuentagotas") {
             drawing.activateEyedropper()
             updateActiveToolButton()
             setStatus("Toca el lienzo para capturar un color")
         }
-        addToolCell(toolRow3, eyedropperToolButton!!)
-        addToolCell(toolRow3, tool("ic_import_srt", "Importar archivo SRT", iconSizeDp = 32) { chooseSrt() })
+        addToolCell(toolRow4, eyedropperToolButton!!)
+        addToolCell(toolRow4, tool("ic_import_srt", "Importar archivo SRT", iconSizeDp = 32) { chooseSrt() })
         toolButtons.forEach { button ->
             button.tag = false
             button.compoundDrawables.getOrNull(1)?.alpha = 128
@@ -875,7 +882,6 @@ class MainActivity : Activity() {
         // Tool buttons are flush: row height matches button height exactly, with no hidden vertical gap.
         toolsGrid.addView(toolRow1, LinearLayout.LayoutParams(-1, dp(34)))
         toolsGrid.addView(toolRow2, LinearLayout.LayoutParams(-1, dp(34)))
-        val toolRow4 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER; setPadding(0, 0, 0, 0); clipChildren = false; clipToPadding = false }
         thirdPencilToolButton = tool("ic_pencil", "Lápiz capa 3") { drawing.setThirdPencil(true); refreshActiveToolControls(); setStatus("Lápiz de la capa 3 activo") }
         addToolCell(toolRow3, thirdPencilToolButton!!)
         thirdEraserToolButton = tool("ic_eraser", "Goma capa 3") { drawing.setThirdEraser(true); refreshActiveToolControls(); setStatus("Goma de la capa 3 activa") }
