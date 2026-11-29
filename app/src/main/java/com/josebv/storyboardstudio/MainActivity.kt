@@ -4776,7 +4776,7 @@ class DrawingView(context: android.content.Context) : View(context) {
 
     private fun thirdBitmapFor(index: Int = frame, createIfMissing: Boolean = true): Bitmap? {
         thirdFrameBitmaps[index]?.let { if (!it.isRecycled) return it }
-        spillInactiveThirdLayerFrameBitmaps(index)
+        spillInactiveThirdFrameBitmaps(index)
         val file = thirdFrameBitmapFiles[index]
         val loaded = if (file != null && file.isFile && file.length() > 0L) {
             try { BitmapFactory.decodeFile(file.absolutePath) } catch (_: Exception) { null }
