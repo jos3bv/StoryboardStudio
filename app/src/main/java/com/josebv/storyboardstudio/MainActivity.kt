@@ -4311,6 +4311,10 @@ class DrawingView(context: android.content.Context) : View(context) {
         val referenceFile: File?,
         val referenceVisible: Boolean,
         val referenceOpacity: Int,
+        val referenceTransformX: Float,
+        val referenceTransformY: Float,
+        val referenceTransformScale: Float,
+        val referenceTransformRotation: Float,
         val foregroundVisible: Boolean,
         val backgroundVisible: Boolean,
         val paperColor: Int,
@@ -4360,6 +4364,10 @@ class DrawingView(context: android.content.Context) : View(context) {
             referenceFile = if (referenceMemory == null) referenceFrameBitmapFiles[index] else null,
             referenceVisible = referenceImageVisibleByFrame[index] ?: true,
             referenceOpacity = referenceImageOpacityByFrame[index] ?: 100,
+            referenceTransformX = referenceImageTransformXByFrame[index] ?: 0f,
+            referenceTransformY = referenceImageTransformYByFrame[index] ?: 0f,
+            referenceTransformScale = referenceImageTransformScaleByFrame[index] ?: 1f,
+            referenceTransformRotation = referenceImageTransformRotationByFrame[index] ?: 0f,
             foregroundVisible = foregroundVisibleByFrame[index] ?: true,
             backgroundVisible = backgroundVisibleByFrame[index] ?: true,
             paperColor = canvasPaperColor(index),
@@ -4398,7 +4406,16 @@ class DrawingView(context: android.content.Context) : View(context) {
             val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
             if (source.referenceVisible && source.referenceOpacity > 0) {
                 paint.alpha = (source.referenceOpacity.coerceIn(0, 100) * 255 / 100)
-                reference?.let { canvas.drawBitmap(it, null, destination, paint) }
+                reference?.let {
+                    canvas.save()
+                    canvas.translate(playbackPreviewWidth / 2f + source.referenceTransformX * 0.5f,
+                        playbackPreviewHeight / 2f + source.referenceTransformY * 0.5f)
+                    canvas.rotate(source.referenceTransformRotation)
+                    canvas.scale(source.referenceTransformScale, source.referenceTransformScale)
+                    canvas.translate(-playbackPreviewWidth / 2f, -playbackPreviewHeight / 2f)
+                    canvas.drawBitmap(it, null, destination, paint)
+                    canvas.restore()
+                }
                 paint.alpha = 255
             }
             if (source.backgroundVisible) background?.let { canvas.drawBitmap(it, null, destination, paint) }
@@ -5363,7 +5380,9 @@ class DrawingView(context: android.content.Context) : View(context) {
     }
     fun confirmReferenceImageTransform() {
         if (!referenceTransformActive) return
-        referenceTransformActive = false; invalidate(); onChanged?.invoke(); onHistoryAction?.invoke()
+        referenceTransformActive = false
+        invalidatePlaybackPreview(frame)
+        invalidate(); onChanged?.invoke(); onHistoryAction?.invoke()
     }
     fun cancelReferenceImageTransform() {
         if (!referenceTransformActive) return
@@ -5371,7 +5390,9 @@ class DrawingView(context: android.content.Context) : View(context) {
         referenceImageTransformYByFrame[frame] = referenceTransformStartY
         referenceImageTransformScaleByFrame[frame] = referenceTransformStartScale
         referenceImageTransformRotationByFrame[frame] = referenceTransformStartRotation
-        referenceTransformActive = false; invalidate()
+        referenceTransformActive = false
+        invalidatePlaybackPreview(frame)
+        invalidate()
     }
     fun isReferenceImageTransformActive() = referenceTransformActive
 
