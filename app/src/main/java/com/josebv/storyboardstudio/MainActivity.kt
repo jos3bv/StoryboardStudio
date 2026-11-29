@@ -1924,7 +1924,7 @@ class MainActivity : Activity() {
         val beforeFile = File(historyDirectory, "stroke_${id}_before.png")
         val afterFile = File(historyDirectory, "stroke_${id}_after.png")
         val stored = StoredStrokeHistoryPatch(
-            patch.frame, patch.layer == 1, patch.left, patch.top, beforeFile, afterFile
+            patch.frame, patch.layer, patch.left, patch.top, beforeFile, afterFile
         )
         val future = historyExecutor.submit {
             val beforeTemp = File(beforeFile.parentFile, beforeFile.name + ".writing")
@@ -6084,6 +6084,12 @@ class DrawingView(context: android.content.Context) : View(context) {
         val showForeground = isForegroundVisible(frame)
         if (showThird && thirdBitmap != null) canvas.drawBitmap(thirdBitmap, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
 
+        if (showThird && current != null && inProgressThirdLayer && wetBitmap != null && wetBounds != null) {
+            thirdBitmap?.let { canvas.drawBitmap(it, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG)) }
+            canvas.save(); canvas.clipRect(wetBounds); inProgressDisplayPaint.alpha = inProgressAlpha
+            canvas.drawBitmap(wetBitmap, 0f, 0f, inProgressDisplayPaint); inProgressDisplayPaint.alpha = 255; canvas.restore()
+        } else if (showThird) thirdBitmap?.let { canvas.drawBitmap(it, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG)) }
+
         if (showBackground) {
             if (current != null && inProgressBackground && wetBitmap != null && wetBounds != null) {
                 if (inProgressErase) {
@@ -7015,6 +7021,17 @@ class DrawingView(context: android.content.Context) : View(context) {
                 if (frameIndex != frame) spillFrameBitmap(frameIndex)
             }
 
+            val thirdPatches = framePatches.filter { it.layer == 2 }
+            if (thirdPatches.isNotEmpty()) {
+                val target = thirdBitmapFor(frameIndex, true)!!
+                val paint = Paint().apply { xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.SRC) }
+                thirdPatches.forEach { patch ->
+                    val image = BitmapFactory.decodeFile(patch.afterFile.absolutePath) ?: throw IllegalStateException("No se pudo recuperar un trazo de la tercera capa")
+                    try { Canvas(target).drawBitmap(image, patch.left.toFloat(), patch.top.toFloat(), paint) } finally { image.recycle() }
+                }
+                paint.xfermode = null
+                if (frameIndex != frame) spillThirdFrameBitmap(frameIndex)
+            }
             val backgroundPatches = framePatches.filter { it.layer == 1 }
             if (backgroundPatches.isNotEmpty()) {
                 val target = backgroundBitmapFor(frameIndex, createIfMissing = true)!!
@@ -7203,6 +7220,16 @@ class DrawingView(context: android.content.Context) : View(context) {
                 }
                 zip.closeEntry()
                 if (index != frame) spillBackgroundFrameBitmap(index)
+            }
+
+            val thirdResident = thirdFrameBitmaps[index]?.takeIf { !it.isRecycled }
+            val thirdStored = thirdFrameBitmapFiles[index]
+            if (thirdResident != null || (thirdStored != null && thirdStored.isFile && thirdStored.length() > 0L)) {
+                zip.putNextEntry(ZipEntry("frames/third_layer/frame_" + index + ".png"))
+                if (thirdResident != null) thirdResident.compress(Bitmap.CompressFormat.PNG, 100, zip)
+                else thirdStored!!.inputStream().buffered().use { it.copyTo(zip, 64 * 1024) }
+                zip.closeEntry()
+                if (index != frame) spillThirdFrameBitmap(index)
             }
 
             val referenceResident = referenceFrameBitmaps[index]?.takeIf { !it.isRecycled }
@@ -7480,6 +7507,7 @@ class DrawingView(context: android.content.Context) : View(context) {
         if (index != frame) {
             spillThirdFrameBitmap(index)
             spillReferenceImage(index)
+            spillThirdFrameBitmap(index)
             spillBackgroundFrameBitmap(index)
             spillFrameBitmap(index)
             bitmapFor(frame)
