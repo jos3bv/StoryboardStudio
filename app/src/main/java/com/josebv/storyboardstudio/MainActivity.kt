@@ -5280,6 +5280,7 @@ class DrawingView(context: android.content.Context) : View(context) {
         cancelSelection()
         spillFrameBitmap(frame)
         spillBackgroundFrameBitmap(frame)
+        spillThirdFrameBitmap(frame)
         spillReferenceImage(frame)
         frame = index
         bitmapFor(frame)
@@ -5297,9 +5298,15 @@ class DrawingView(context: android.content.Context) : View(context) {
         frameBitmapDirectory.listFiles()?.forEach { it.delete() }
         backgroundFrameBitmaps.values.forEach { if (!it.isRecycled) it.recycle() }
         backgroundFrameBitmaps.clear()
+        thirdFrameBitmaps.values.forEach { if (!it.isRecycled) it.recycle() }
+        thirdFrameBitmaps.clear()
         backgroundFrameBitmapFiles.values.forEach { if (it.exists()) it.delete() }
         backgroundFrameBitmapFiles.clear()
+        thirdFrameBitmapFiles.values.forEach { if (it.exists()) it.delete() }
+        thirdFrameBitmapFiles.clear()
         backgroundFrameBitmapDirectory.listFiles()?.forEach { it.delete() }
+        thirdFrameBitmapDirectory.listFiles()?.forEach { it.delete() }
+        thirdVisibleByFrame.clear()
         referenceFrameBitmaps.values.forEach { if (!it.isRecycled) it.recycle() }
         referenceFrameBitmaps.clear()
         referenceFrameBitmapFiles.values.forEach { if (it.exists()) it.delete() }
@@ -5929,7 +5936,7 @@ class DrawingView(context: android.content.Context) : View(context) {
     fun moveFrame(from: Int, to: Int) {
         if (from == to) return
         val allKeys = (frames.keys + frameBitmaps.keys + frameBitmapFiles.keys + backgroundFrameBitmaps.keys +
-            backgroundFrameBitmapFiles.keys + referenceFrameBitmaps.keys + referenceFrameBitmapFiles.keys +
+            backgroundFrameBitmapFiles.keys + thirdFrameBitmaps.keys + thirdFrameBitmapFiles.keys + thirdVisibleByFrame.keys + referenceFrameBitmaps.keys + referenceFrameBitmapFiles.keys +
             referenceImageVisibleByFrame.keys + referenceImageOpacityByFrame.keys +
             referenceImageTransformXByFrame.keys + referenceImageTransformYByFrame.keys +
             referenceImageTransformScaleByFrame.keys + referenceImageTransformRotationByFrame.keys + foregroundVisibleByFrame.keys +
@@ -7041,7 +7048,7 @@ class DrawingView(context: android.content.Context) : View(context) {
         root.put("paperColor", paperColor)
         val frameArray = JSONArray()
         val indices = (frameBitmaps.keys + frameBitmapFiles.keys + frames.keys + notes.keys + importedImages.keys +
-            backgroundFrameBitmaps.keys + backgroundFrameBitmapFiles.keys + referenceFrameBitmaps.keys +
+            backgroundFrameBitmaps.keys + backgroundFrameBitmapFiles.keys + thirdFrameBitmaps.keys + thirdFrameBitmapFiles.keys + thirdVisibleByFrame.keys + referenceFrameBitmaps.keys +
             referenceFrameBitmapFiles.keys + referenceImageVisibleByFrame.keys + referenceImageOpacityByFrame.keys +
             foregroundVisibleByFrame.keys + backgroundVisibleByFrame.keys + framePaperColors.keys).toSet().sorted()
         indices.forEach { index ->
@@ -7050,6 +7057,7 @@ class DrawingView(context: android.content.Context) : View(context) {
             frameObject.put("paperColor", canvasPaperColor(index))
             frameObject.put("foregroundVisible", foregroundVisibleByFrame[index] ?: true)
             frameObject.put("backgroundVisible", backgroundVisibleByFrame[index] ?: true)
+            frameObject.put("thirdVisible", thirdVisibleByFrame[index] ?: true)
             bakeLegacyFrame(index)
 
             if (includeBitmapData) {
@@ -7097,6 +7105,15 @@ class DrawingView(context: android.content.Context) : View(context) {
                 }
             }
 
+            val thirdResident = thirdFrameBitmaps[index]?.takeIf { !it.isRecycled }
+            val thirdStored = thirdFrameBitmapFiles[index]
+            val hasThird = thirdResident != null || (thirdStored != null && thirdStored.isFile && thirdStored.length() > 0L)
+            if (hasThird) {
+                if (includeBitmapData) {
+                    val bytes = if (thirdResident != null) java.io.ByteArrayOutputStream().use { out -> thirdResident.compress(Bitmap.CompressFormat.PNG, 100, out); out.toByteArray() } else thirdStored!!.readBytes()
+                    frameObject.put("thirdLayerBitmap", Base64.encodeToString(bytes, Base64.NO_WRAP))
+                } else frameObject.put("thirdLayerBitmapEntry", "third_layer/frame_" + index + ".png")
+            }
             val referenceResident = referenceFrameBitmaps[index]?.takeIf { !it.isRecycled }
             val referenceStored = referenceFrameBitmapFiles[index]
             val hasReference = referenceResident != null ||
@@ -7143,7 +7160,7 @@ class DrawingView(context: android.content.Context) : View(context) {
 
     fun writeFramePngEntries(zip: ZipOutputStream) {
         val indices = (frameBitmaps.keys + frameBitmapFiles.keys + frames.keys + notes.keys + importedImages.keys +
-            backgroundFrameBitmaps.keys + backgroundFrameBitmapFiles.keys + referenceFrameBitmaps.keys +
+            backgroundFrameBitmaps.keys + backgroundFrameBitmapFiles.keys + thirdFrameBitmaps.keys + thirdFrameBitmapFiles.keys + thirdVisibleByFrame.keys + referenceFrameBitmaps.keys +
             referenceFrameBitmapFiles.keys + referenceImageVisibleByFrame.keys + referenceImageOpacityByFrame.keys +
             foregroundVisibleByFrame.keys + backgroundVisibleByFrame.keys + framePaperColors.keys).toSet().sorted()
         indices.forEach { index ->
@@ -7273,6 +7290,7 @@ class DrawingView(context: android.content.Context) : View(context) {
             if (frameObject.has("backgroundVisible")) {
                 backgroundVisibleByFrame[index] = frameObject.optBoolean("backgroundVisible", true)
             }
+            if (frameObject.has("thirdVisible")) thirdVisibleByFrame[index] = frameObject.optBoolean("thirdVisible", true)
             if (frameObject.has("referenceImageVisible")) {
                 referenceImageVisibleByFrame[index] = frameObject.optBoolean("referenceImageVisible", true)
             }
@@ -7387,6 +7405,18 @@ class DrawingView(context: android.content.Context) : View(context) {
                 } catch (e: Exception) {
                     throw IllegalStateException("No se pudo recuperar el fondo del plano " + (index + 1) + ": " + e.message, e)
                 }
+            }
+            val thirdEntry = frameObject.optString("thirdLayerBitmapEntry", "")
+            if (thirdEntry.isNotBlank() && assetDirectory != null) {
+                val source = File(File(assetDirectory, "third_layer"), File(thirdEntry).name)
+                if (!source.isFile || source.length() <= 0L) throw IllegalStateException("Falta la tercera capa del plano " + (index + 1))
+                thirdFrameBitmapFiles[index] = source
+            }
+            val thirdData = frameObject.optString("thirdLayerBitmap", "")
+            if (thirdData.isNotBlank() && !thirdFrameBitmapFiles.containsKey(index)) {
+                val bytes = Base64.decode(thirdData, Base64.DEFAULT)
+                if (index == frame) thirdFrameBitmaps[index] = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.copy(Bitmap.Config.ARGB_8888, true) ?: throw IllegalStateException("PNG de la tercera capa inválido")
+                else FileOutputStream(thirdFrameFile(index)).use { it.write(bytes) }
             }
             val referenceEntry = frameObject.optString("referenceImageEntry", "")
             if (referenceEntry.isNotBlank() && assetDirectory != null) {
