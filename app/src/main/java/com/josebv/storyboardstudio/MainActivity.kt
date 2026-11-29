@@ -5136,6 +5136,10 @@ class DrawingView(context: android.content.Context) : View(context) {
         referenceFrameBitmapDirectory.listFiles()?.forEach { it.delete() }
         referenceImageVisibleByFrame.clear()
         referenceImageOpacityByFrame.clear()
+        referenceImageTransformXByFrame.clear()
+        referenceImageTransformYByFrame.clear()
+        referenceImageTransformScaleByFrame.clear()
+        referenceImageTransformRotationByFrame.clear()
         foregroundVisibleByFrame.clear()
         backgroundVisibleByFrame.clear()
         backgroundPencil = false
@@ -5488,6 +5492,10 @@ class DrawingView(context: android.content.Context) : View(context) {
         deleteStoredReferenceImage(frame)
         referenceImageVisibleByFrame.remove(frame)
         referenceImageOpacityByFrame.remove(frame)
+        referenceImageTransformXByFrame.remove(frame)
+        referenceImageTransformYByFrame.remove(frame)
+        referenceImageTransformScaleByFrame.remove(frame)
+        referenceImageTransformRotationByFrame.remove(frame)
         invalidatePlaybackPreview(frame)
         invalidate()
         onChanged?.invoke()
@@ -5503,6 +5511,10 @@ class DrawingView(context: android.content.Context) : View(context) {
         deleteStoredReferenceImage(frame)
         referenceImageVisibleByFrame.remove(frame)
         referenceImageOpacityByFrame.remove(frame)
+        referenceImageTransformXByFrame.remove(frame)
+        referenceImageTransformYByFrame.remove(frame)
+        referenceImageTransformScaleByFrame.remove(frame)
+        referenceImageTransformRotationByFrame.remove(frame)
         invalidatePlaybackPreview(frame)
         invalidate()
         onChanged?.invoke()
@@ -5537,6 +5549,10 @@ class DrawingView(context: android.content.Context) : View(context) {
             ?.copy(Bitmap.Config.ARGB_8888, true)
         val sourceReferenceVisible = isReferenceImageVisible(source)
         val sourceReferenceOpacity = referenceImageOpacity(source)
+        val sourceTransformX = referenceImageTransformXByFrame[source] ?: 0f
+        val sourceTransformY = referenceImageTransformYByFrame[source] ?: 0f
+        val sourceTransformScale = referenceImageTransformScaleByFrame[source] ?: 1f
+        val sourceTransformRotation = referenceImageTransformRotationByFrame[source] ?: 0f
         val sourceForegroundVisible = isForegroundVisible(source)
         val sourceBackgroundVisible = isBackgroundVisible(source)
         val sourceStrokes = frames[source]?.let { cloneStrokes(it) }
@@ -5552,6 +5568,10 @@ class DrawingView(context: android.content.Context) : View(context) {
             referenceFrameBitmaps[target] = it
             referenceImageVisibleByFrame[target] = sourceReferenceVisible
             referenceImageOpacityByFrame[target] = sourceReferenceOpacity
+            referenceImageTransformXByFrame[target] = sourceTransformX
+            referenceImageTransformYByFrame[target] = sourceTransformY
+            referenceImageTransformScaleByFrame[target] = sourceTransformScale
+            referenceImageTransformRotationByFrame[target] = sourceTransformRotation
         }
         foregroundVisibleByFrame[target] = sourceForegroundVisible
         backgroundVisibleByFrame[target] = sourceBackgroundVisible
@@ -5591,6 +5611,15 @@ class DrawingView(context: android.content.Context) : View(context) {
         val shiftedReferenceOpacity = mutableMapOf<Int, Int>()
         referenceImageOpacityByFrame.forEach { (k, v) -> shiftedReferenceOpacity[if (k >= at) k + 1 else k] = v }
         referenceImageOpacityByFrame.clear(); referenceImageOpacityByFrame.putAll(shiftedReferenceOpacity)
+        fun shiftTransformMap(source: MutableMap<Int, Float>, mapper: (Int) -> Int?) {
+            val shifted = mutableMapOf<Int, Float>()
+            source.forEach { (k,v) -> mapper(k)?.let { shifted[it] = v } }
+            source.clear(); source.putAll(shifted)
+        }
+        shiftTransformMap(referenceImageTransformXByFrame) { if (it >= at) it + 1 else it }
+        shiftTransformMap(referenceImageTransformYByFrame) { if (it >= at) it + 1 else it }
+        shiftTransformMap(referenceImageTransformScaleByFrame) { if (it >= at) it + 1 else it }
+        shiftTransformMap(referenceImageTransformRotationByFrame) { if (it >= at) it + 1 else it }
         val shiftedForegroundVisibility = mutableMapOf<Int, Boolean>()
         foregroundVisibleByFrame.forEach { (k, v) -> shiftedForegroundVisibility[if (k >= at) k + 1 else k] = v }
         foregroundVisibleByFrame.clear(); foregroundVisibleByFrame.putAll(shiftedForegroundVisibility)
@@ -5622,6 +5651,10 @@ class DrawingView(context: android.content.Context) : View(context) {
         deleteStoredReferenceImage(index)
         referenceImageVisibleByFrame.remove(index)
         referenceImageOpacityByFrame.remove(index)
+        referenceImageTransformXByFrame.remove(index)
+        referenceImageTransformYByFrame.remove(index)
+        referenceImageTransformScaleByFrame.remove(index)
+        referenceImageTransformRotationByFrame.remove(index)
         foregroundVisibleByFrame.remove(index)
         backgroundVisibleByFrame.remove(index)
         val shiftedBitmaps = mutableMapOf<Int, Bitmap>(); frameBitmaps.forEach { (k,v) -> shiftedBitmaps[if(k>index) k-1 else k]=v }; frameBitmaps.clear(); frameBitmaps.putAll(shiftedBitmaps)
@@ -5640,6 +5673,15 @@ class DrawingView(context: android.content.Context) : View(context) {
         val shiftedReferenceOpacity = mutableMapOf<Int, Int>()
         referenceImageOpacityByFrame.forEach { (k, v) -> if (k != index) shiftedReferenceOpacity[if (k > index) k - 1 else k] = v }
         referenceImageOpacityByFrame.clear(); referenceImageOpacityByFrame.putAll(shiftedReferenceOpacity)
+        fun removeShiftTransformMap(source: MutableMap<Int, Float>) {
+            val shifted = mutableMapOf<Int, Float>()
+            source.forEach { (k,v) -> if (k != index) shifted[if (k > index) k - 1 else k] = v }
+            source.clear(); source.putAll(shifted)
+        }
+        removeShiftTransformMap(referenceImageTransformXByFrame)
+        removeShiftTransformMap(referenceImageTransformYByFrame)
+        removeShiftTransformMap(referenceImageTransformScaleByFrame)
+        removeShiftTransformMap(referenceImageTransformRotationByFrame)
         val shiftedForegroundVisibility = mutableMapOf<Int, Boolean>()
         foregroundVisibleByFrame.forEach { (k, v) -> if (k != index) shiftedForegroundVisibility[if (k > index) k - 1 else k] = v }
         foregroundVisibleByFrame.clear(); foregroundVisibleByFrame.putAll(shiftedForegroundVisibility)
@@ -5668,7 +5710,9 @@ class DrawingView(context: android.content.Context) : View(context) {
         if (from == to) return
         val allKeys = (frames.keys + frameBitmaps.keys + frameBitmapFiles.keys + backgroundFrameBitmaps.keys +
             backgroundFrameBitmapFiles.keys + referenceFrameBitmaps.keys + referenceFrameBitmapFiles.keys +
-            referenceImageVisibleByFrame.keys + referenceImageOpacityByFrame.keys + foregroundVisibleByFrame.keys +
+            referenceImageVisibleByFrame.keys + referenceImageOpacityByFrame.keys +
+            referenceImageTransformXByFrame.keys + referenceImageTransformYByFrame.keys +
+            referenceImageTransformScaleByFrame.keys + referenceImageTransformRotationByFrame.keys + foregroundVisibleByFrame.keys +
             backgroundVisibleByFrame.keys + notes.keys +
             importedImages.keys + framePaperColors.keys).toSet()
         val newFrames = mutableMapOf<Int, MutableList<Stroke>>()
@@ -5712,6 +5756,18 @@ class DrawingView(context: android.content.Context) : View(context) {
             movedReferenceOpacity[new] = value
         }
         referenceImageOpacityByFrame.clear(); referenceImageOpacityByFrame.putAll(movedReferenceOpacity)
+        fun moveTransformMap(source: MutableMap<Int, Float>) {
+            val moved = mutableMapOf<Int, Float>()
+            source.forEach { (old,value) ->
+                val new = when { old == from -> to; from < to && old in (from + 1)..to -> old - 1; from > to && old in to until from -> old + 1; else -> old }
+                moved[new] = value
+            }
+            source.clear(); source.putAll(moved)
+        }
+        moveTransformMap(referenceImageTransformXByFrame)
+        moveTransformMap(referenceImageTransformYByFrame)
+        moveTransformMap(referenceImageTransformScaleByFrame)
+        moveTransformMap(referenceImageTransformRotationByFrame)
         val movedForegroundVisibility = mutableMapOf<Int, Boolean>()
         foregroundVisibleByFrame.forEach { (old, value) ->
             val new = when { old == from -> to; from < to && old in (from + 1)..to -> old - 1; from > to && old in to until from -> old + 1; else -> old }
@@ -6960,6 +7016,10 @@ class DrawingView(context: android.content.Context) : View(context) {
         referenceFrameBitmapDirectory.listFiles()?.forEach { it.delete() }
         referenceImageVisibleByFrame.clear()
         referenceImageOpacityByFrame.clear()
+        referenceImageTransformXByFrame.clear()
+        referenceImageTransformYByFrame.clear()
+        referenceImageTransformScaleByFrame.clear()
+        referenceImageTransformRotationByFrame.clear()
         foregroundVisibleByFrame.clear()
         backgroundVisibleByFrame.clear()
         backgroundPencil = false
