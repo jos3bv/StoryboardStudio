@@ -4372,6 +4372,8 @@ class DrawingView(context: android.content.Context) : View(context) {
             foregroundFile = if (foregroundMemory == null) frameBitmapFiles[index] else null,
             backgroundScaled = scaledPlaybackLayer(backgroundMemory),
             backgroundFile = if (backgroundMemory == null) backgroundFrameBitmapFiles[index] else null,
+            thirdScaled = scaledPlaybackLayer(thirdFrameBitmaps[index]?.takeIf { !it.isRecycled }),
+            thirdFile = if (thirdFrameBitmaps[index] == null) thirdFrameBitmapFiles[index] else null,
             referenceScaled = scaledPlaybackLayer(referenceMemory),
             referenceFile = if (referenceMemory == null) referenceFrameBitmapFiles[index] else null,
             referenceVisible = referenceImageVisibleByFrame[index] ?: true,
@@ -4382,6 +4384,7 @@ class DrawingView(context: android.content.Context) : View(context) {
             referenceTransformRotation = referenceImageTransformRotationByFrame[index] ?: 0f,
             foregroundVisible = foregroundVisibleByFrame[index] ?: true,
             backgroundVisible = backgroundVisibleByFrame[index] ?: true,
+            thirdVisible = thirdVisibleByFrame[index] ?: true,
             paperColor = canvasPaperColor(index),
             note = notes[index]?.firstOrNull(),
             noteColor = noteColors[index] ?: Color.RED
@@ -4403,14 +4406,14 @@ class DrawingView(context: android.content.Context) : View(context) {
         canvas.drawColor(source.paperColor)
         var decodedReference: Bitmap? = null
         var decodedBackground: Bitmap? = null
+        var decodedThird: Bitmap? = null
         var decodedForeground: Bitmap? = null
         try {
             val reference = source.referenceScaled ?: decodePlaybackLayer(source.referenceFile).also {
                 decodedReference = it
             }
-            val background = source.backgroundScaled ?: decodePlaybackLayer(source.backgroundFile).also {
-                decodedBackground = it
-            }
+            val background = source.backgroundScaled ?: decodePlaybackLayer(source.backgroundFile).also { decodedBackground = it }
+            val third = source.thirdScaled ?: decodePlaybackLayer(source.thirdFile).also { decodedThird = it }
             val foreground = source.foregroundScaled ?: decodePlaybackLayer(source.foregroundFile).also {
                 decodedForeground = it
             }
@@ -4430,6 +4433,7 @@ class DrawingView(context: android.content.Context) : View(context) {
                 }
                 paint.alpha = 255
             }
+            if (source.thirdVisible) third?.let { canvas.drawBitmap(it, null, destination, paint) }
             if (source.backgroundVisible) background?.let { canvas.drawBitmap(it, null, destination, paint) }
             if (source.foregroundVisible) foreground?.let { canvas.drawBitmap(it, null, destination, paint) }
             source.note?.takeIf { it.isNotBlank() }?.let { note ->
@@ -5309,6 +5313,7 @@ class DrawingView(context: android.content.Context) : View(context) {
         eyedropperActive = false
         eyedropperTouchInProgress = false
         inProgressBackground = false
+        inProgressThirdLayer = false
         activeStylusPointerId = MotionEvent.INVALID_POINTER_ID
         notes.clear()
         noteColors.clear()
@@ -5383,6 +5388,14 @@ class DrawingView(context: android.content.Context) : View(context) {
         thirdPencil = false
         thirdEraser = false
         eyedropperActive = false
+        invalidate()
+    }
+    fun setThirdPencil(value: Boolean) {
+        if (value) { thirdPencil = true; thirdEraser = false; backgroundPencil = false; backgroundEraser = false; eraser = false; eyedropperActive = false } else thirdPencil = false
+        invalidate()
+    }
+    fun setThirdEraser(value: Boolean) {
+        if (value) { thirdEraser = true; thirdPencil = false; backgroundPencil = false; backgroundEraser = false; eraser = false; eyedropperActive = false } else thirdEraser = false
         invalidate()
     }
     fun setBackgroundPencil(value: Boolean) {
@@ -5483,6 +5496,7 @@ class DrawingView(context: android.content.Context) : View(context) {
     fun isForegroundVisible(index: Int = frame): Boolean = foregroundVisibleByFrame[index] ?: true
 
     fun isBackgroundVisible(index: Int = frame): Boolean = backgroundVisibleByFrame[index] ?: true
+    fun isThirdVisible(index: Int = frame): Boolean = thirdVisibleByFrame[index] ?: true
 
     fun toggleForegroundVisibility(): Boolean {
         val next = !isForegroundVisible(frame)
@@ -5492,6 +5506,11 @@ class DrawingView(context: android.content.Context) : View(context) {
         onChanged?.invoke()
         onHistoryAction?.invoke()
         return next
+    }
+
+    fun toggleThirdVisibility(): Boolean {
+        val next = !isThirdVisible(frame); thirdVisibleByFrame[frame] = next
+        invalidatePlaybackPreview(frame); invalidate(); onChanged?.invoke(); onHistoryAction?.invoke(); return next
     }
 
     fun toggleBackgroundVisibility(): Boolean {
@@ -6549,7 +6568,8 @@ class DrawingView(context: android.content.Context) : View(context) {
         parent?.requestDisallowInterceptTouchEvent(true)
         activeStylusPointerId = event.getPointerId(pointerIndex)
 
-        val eraseStroke = eraser || backgroundEraser || event.getToolType(pointerIndex) == MotionEvent.TOOL_TYPE_ERASER
+        val eraseStroke = eraser || backgroundEraser || thirdEraser || event.getToolType(pointerIndex) == MotionEvent.TOOL_TYPE_ERASER
+        inProgressThirdLayer = thirdPencil || thirdEraser
         inProgressBackground = backgroundPencil || backgroundEraser
         val activeSettings = activeSettings()
         if (!eraseStroke) onColorUsed?.invoke(activeSettings.color)
@@ -6575,12 +6595,8 @@ class DrawingView(context: android.content.Context) : View(context) {
     private fun finishStylusStroke() {
         val completed = current
         if (completed != null) {
-            val targetBackground = inProgressBackground
-            val targetBitmap = if (targetBackground) {
-                backgroundBitmapFor(frame, createIfMissing = true)!!
-            } else {
-                bitmapFor(frame)
-            }
+            val targetLayer = if (inProgressThirdLayer) 2 else if (inProgressBackground) 1 else 0
+            val targetBitmap = when (targetLayer) { 2 -> thirdBitmapFor(frame, true)!!; 1 -> backgroundBitmapFor(frame, true)!!; else -> bitmapFor(frame) }
             // Keep the exact pixels before and after the committed stroke.
             // The two small regions are compressed asynchronously off the UI thread.
             val bounds = inProgressBounds
@@ -6597,7 +6613,7 @@ class DrawingView(context: android.content.Context) : View(context) {
                         commitInProgressBitmap(targetBitmap)
                         val afterBitmap = Bitmap.createBitmap(targetBitmap, left, top, patchWidth, patchHeight)
                         val historyPatch = StrokeHistoryPatch(
-                            frame, targetBackground, left, top, beforeBitmap, afterBitmap
+                            frame, targetLayer, left, top, beforeBitmap, afterBitmap
                         )
                         val callback = onStrokeCommitted
                         if (callback != null) callback(historyPatch) else {
@@ -6919,11 +6935,7 @@ class DrawingView(context: android.content.Context) : View(context) {
     }
 
     private fun applyStoredPatchImage(patch: StoredStrokeHistoryPatch, file: File) {
-        val target = if (patch.layer == 1) {
-            backgroundBitmapFor(patch.frame, createIfMissing = true)!!
-        } else {
-            bitmapFor(patch.frame)
-        }
+        val target = when (patch.layer) { 2 -> thirdBitmapFor(patch.frame, true)!!; 1 -> backgroundBitmapFor(patch.frame, true)!!; else -> bitmapFor(patch.frame) }
         val image = BitmapFactory.decodeFile(file.absolutePath)
             ?: throw IllegalStateException("No se pudo recuperar un trazo del historial")
         val paint = Paint().apply {
@@ -6939,9 +6951,9 @@ class DrawingView(context: android.content.Context) : View(context) {
 
     fun applyHistoryPatch(patch: StoredStrokeHistoryPatch, useAfter: Boolean) {
         applyStoredPatchImage(patch, if (useAfter) patch.afterFile else patch.beforeFile)
-        if (patch.layer == 1) {
-            if (patch.frame != frame) spillBackgroundFrameBitmap(patch.frame)
-        } else if (patch.frame != frame) {
+        if (patch.layer == 2) { if (patch.frame != frame) spillThirdFrameBitmap(patch.frame) }
+        else if (patch.layer == 1) { if (patch.frame != frame) spillBackgroundFrameBitmap(patch.frame) }
+        else if (patch.frame != frame) {
             spillFrameBitmap(patch.frame)
         }
         invalidatePlaybackPreview(patch.frame)
@@ -7405,9 +7417,8 @@ class DrawingView(context: android.content.Context) : View(context) {
         bakeLegacyFrame(index)
         canvas.drawRect(0f, 0f, 1920f, 1080f, Paint().apply { color = canvasPaperColor(index); style = Paint.Style.FILL })
         drawReferenceImageLayer(canvas, index)
-        backgroundBitmapFor(index, createIfMissing = false)?.let {
-            canvas.drawBitmap(it, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
-        }
+        thirdBitmapFor(index, false)?.takeIf { isThirdVisible(index) }?.let { canvas.drawBitmap(it, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG)) }
+        backgroundBitmapFor(index, false)?.takeIf { isBackgroundVisible(index) }?.let { canvas.drawBitmap(it, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG)) }
         val frameBitmap = bitmapFor(index)
         canvas.drawBitmap(frameBitmap, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
         if (index != frame) {
