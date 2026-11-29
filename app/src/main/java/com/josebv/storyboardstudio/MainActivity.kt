@@ -57,7 +57,7 @@ import kotlin.math.min
 
 data class StrokeHistoryPatch(
     val frame: Int,
-    val background: Boolean,
+    val layer: Int,
     val left: Int,
     val top: Int,
     val beforeBitmap: Bitmap,
@@ -1909,7 +1909,7 @@ class MainActivity : Activity() {
         val beforeFile = File(historyDirectory, "stroke_${id}_before.png")
         val afterFile = File(historyDirectory, "stroke_${id}_after.png")
         val stored = StoredStrokeHistoryPatch(
-            patch.frame, patch.background, patch.left, patch.top, beforeFile, afterFile
+            patch.frame, patch.layer == 1, patch.left, patch.top, beforeFile, afterFile
         )
         val future = historyExecutor.submit {
             val beforeTemp = File(beforeFile.parentFile, beforeFile.name + ".writing")
@@ -4293,6 +4293,9 @@ class DrawingView(context: android.content.Context) : View(context) {
     private val backgroundFrameBitmaps = mutableMapOf<Int, Bitmap>()
     private val backgroundFrameBitmapFiles = mutableMapOf<Int, File>()
     private val backgroundFrameBitmapDirectory = File(context.filesDir, "storyboard_background_cache").apply { mkdirs() }
+    private val thirdFrameBitmaps = mutableMapOf<Int, Bitmap>()
+    private val thirdFrameBitmapFiles = mutableMapOf<Int, File>()
+    private val thirdFrameBitmapDirectory = File(context.filesDir, "storyboard_third_layer_cache").apply { mkdirs() }
 
     // Imported reference image: a dedicated, non-destructive layer beneath both drawing layers.
     private val referenceFrameBitmaps = mutableMapOf<Int, Bitmap>()
@@ -4306,12 +4309,15 @@ class DrawingView(context: android.content.Context) : View(context) {
     private val referenceImageTransformRotationByFrame = mutableMapOf<Int, Float>()
     private val foregroundVisibleByFrame = mutableMapOf<Int, Boolean>()
     private val backgroundVisibleByFrame = mutableMapOf<Int, Boolean>()
+    private val thirdVisibleByFrame = mutableMapOf<Int, Boolean>()
 
     private data class PlaybackPreviewSource(
         val foregroundScaled: Bitmap?,
         val foregroundFile: File?,
         val backgroundScaled: Bitmap?,
         val backgroundFile: File?,
+        val thirdScaled: Bitmap?,
+        val thirdFile: File?,
         val referenceScaled: Bitmap?,
         val referenceFile: File?,
         val referenceVisible: Boolean,
@@ -4322,6 +4328,7 @@ class DrawingView(context: android.content.Context) : View(context) {
         val referenceTransformRotation: Float,
         val foregroundVisible: Boolean,
         val backgroundVisible: Boolean,
+        val thirdVisible: Boolean,
         val paperColor: Int,
         val note: String?,
         val noteColor: Int
@@ -4709,6 +4716,92 @@ class DrawingView(context: android.content.Context) : View(context) {
         backgroundFrameBitmapFiles.putAll(moved)
     }
 
+    private fun thirdFrameFile(index: Int): File {
+        thirdFrameBitmapFiles[index]?.let { return it }
+        return File(thirdFrameBitmapDirectory, "third_" + index + "_" + java.util.UUID.randomUUID() + ".png")
+            .also { thirdFrameBitmapFiles[index] = it }
+    }
+
+    private fun spillThirdLayerFrameBitmap(index: Int) {
+        val bitmap = thirdFrameBitmaps[index] ?: return
+        if (bitmap.isRecycled) {
+            thirdFrameBitmaps.remove(index)
+            return
+        }
+        val target = thirdFrameFile(index)
+        val temp = File(target.parentFile, target.name + ".tmp")
+        val saved = try {
+            FileOutputStream(temp).use { out ->
+                if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                    throw java.io.IOException("No se pudo comprimir el tercera capa del plano " + (index + 1))
+                }
+                out.flush()
+            }
+            if (target.exists()) target.delete()
+            temp.renameTo(target) || temp.copyTo(target, overwrite = true).let { temp.delete(); true }
+        } catch (_: Exception) {
+            temp.delete()
+            false
+        }
+        if (saved) {
+            thirdFrameBitmaps.remove(index)
+            bitmap.recycle()
+        } else {
+            throw IllegalStateException("No se pudo liberar la memoria del tercera capa del plano " + (index + 1))
+        }
+    }
+
+    private fun spillInactiveThirdLayerFrameBitmaps(keepIndex: Int) {
+        thirdFrameBitmaps.keys.toList().filter { it != keepIndex }.forEach { spillThirdLayerFrameBitmap(it) }
+    }
+
+    private fun backgroundBitmapFor(index: Int = frame, createIfMissing: Boolean = true): Bitmap? {
+        thirdFrameBitmaps[index]?.let { if (!it.isRecycled) return it }
+        spillInactiveThirdLayerFrameBitmaps(index)
+        val file = thirdFrameBitmapFiles[index]
+        val loaded = if (file != null && file.isFile && file.length() > 0L) {
+            try { BitmapFactory.decodeFile(file.absolutePath) } catch (_: Exception) { null }
+        } else null
+        val bitmap = if (loaded != null) {
+            val normalized = if (loaded.width == 1920 && loaded.height == 1080 &&
+                loaded.config == Bitmap.Config.ARGB_8888 && loaded.isMutable) {
+                loaded
+            } else {
+                Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888).also { target ->
+                    Canvas(target).drawBitmap(
+                        loaded, null, Rect(0, 0, 1920, 1080),
+                        Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+                    )
+                    if (!loaded.isRecycled) loaded.recycle()
+                }
+            }
+            thirdFrameBitmapFiles.remove(index)?.let { if (it.exists()) it.delete() }
+            normalized
+        } else {
+            if (file != null && file.exists() && file.length() > 0L) {
+                throw IllegalStateException("No se pudo recuperar el tercera capa del plano " + (index + 1))
+            }
+            if (!createIfMissing) return null
+            Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888)
+        }
+        thirdFrameBitmaps[index] = bitmap
+        return bitmap
+    }
+
+    private fun deleteStoredThirdLayerFrame(index: Int) {
+        thirdFrameBitmapFiles.remove(index)?.let { if (it.exists()) it.delete() }
+        thirdFrameBitmaps.remove(index)?.let { if (!it.isRecycled) it.recycle() }
+    }
+
+    private fun shiftStoredThirdLayerFrameFiles(mapIndex: (Int) -> Int?) {
+        val moved = mutableMapOf<Int, File>()
+        thirdFrameBitmapFiles.forEach { (old, file) ->
+            mapIndex(old)?.let { moved[it] = file } ?: file.delete()
+        }
+        thirdFrameBitmapFiles.clear()
+        thirdFrameBitmapFiles.putAll(moved)
+    }
+
     private fun referenceImageFile(index: Int): File {
         referenceFrameBitmapFiles[index]?.let { return it }
         return File(referenceFrameBitmapDirectory, "reference_" + index + "_" + java.util.UUID.randomUUID() + ".png")
@@ -4904,6 +4997,8 @@ class DrawingView(context: android.content.Context) : View(context) {
     private val eraserSettings = BrushSettings(20f, Color.BLACK, 255)
     private val backgroundPencilSettings = BrushSettings(4f, Color.BLACK, 255)
     private val backgroundEraserSettings = BrushSettings(20f, Color.BLACK, 255)
+    private val thirdPencilSettings = BrushSettings(4f, Color.BLACK, 255)
+    private val thirdEraserSettings = BrushSettings(20f, Color.BLACK, 255)
     private val importedImages = mutableMapOf<Int, Bitmap>()
     // Reusable wet-ink surface. Samples are rasterized once as they arrive; onDraw
     // only composites this bitmap instead of rebuilding the entire stroke every frame.
@@ -4930,6 +5025,7 @@ class DrawingView(context: android.content.Context) : View(context) {
     private var inProgressLastWidth = 0f
     private var inProgressErase = false
     private var inProgressBackground = false
+    private var inProgressThirdLayer = false
     private var inProgressColor = Color.BLACK
     private var inProgressAlpha = 255
     // Pointer indices can change between MotionEvents. Keep the active S Pen by stable pointer ID.
@@ -4943,6 +5039,8 @@ class DrawingView(context: android.content.Context) : View(context) {
     private var eraser = false
     private var backgroundPencil = false
     private var backgroundEraser = false
+    private var thirdPencil = false
+    private var thirdEraser = false
     private var eyedropperActive = false
     private var eyedropperTouchInProgress = false
     private var paperColor = Color.WHITE
@@ -5198,6 +5296,14 @@ class DrawingView(context: android.content.Context) : View(context) {
         backgroundVisibleByFrame.clear()
         backgroundPencil = false
         backgroundEraser = false
+        thirdPencil = false
+        thirdEraser = false
+        thirdFrameBitmaps.values.forEach { if (!it.isRecycled) it.recycle() }
+        thirdFrameBitmaps.clear()
+        thirdFrameBitmapFiles.values.forEach { if (it.exists()) it.delete() }
+        thirdFrameBitmapFiles.clear()
+        thirdFrameBitmapDirectory.listFiles()?.forEach { it.delete() }
+        thirdVisibleByFrame.clear()
         paperColor = Color.WHITE
         framePaperColors.clear()
         eyedropperActive = false
@@ -5216,6 +5322,8 @@ class DrawingView(context: android.content.Context) : View(context) {
         onChanged?.invoke()
     }
     private fun activeSettings(): BrushSettings = when {
+        thirdPencil -> thirdPencilSettings
+        thirdEraser -> thirdEraserSettings
         backgroundPencil -> backgroundPencilSettings
         backgroundEraser -> backgroundEraserSettings
         eraser -> eraserSettings
@@ -5272,6 +5380,8 @@ class DrawingView(context: android.content.Context) : View(context) {
         eraser = value
         backgroundPencil = false
         backgroundEraser = false
+        thirdPencil = false
+        thirdEraser = false
         eyedropperActive = false
         invalidate()
     }
@@ -5517,6 +5627,8 @@ class DrawingView(context: android.content.Context) : View(context) {
         writeToolSetting("eraser", eraserSettings, this)
         writeToolSetting("backgroundPencil", backgroundPencilSettings, this)
         writeToolSetting("backgroundEraser", backgroundEraserSettings, this)
+        writeToolSetting("thirdPencil", thirdPencilSettings, this)
+        writeToolSetting("thirdEraser", thirdEraserSettings, this)
         put("pressureSensitivity", pressureSensitivity)
     }
 
@@ -5531,6 +5643,8 @@ class DrawingView(context: android.content.Context) : View(context) {
         readSetting("eraser", eraserSettings)
         readSetting("backgroundPencil", backgroundPencilSettings)
         readSetting("backgroundEraser", backgroundEraserSettings)
+        readSetting("thirdPencil", thirdPencilSettings)
+        readSetting("thirdEraser", thirdEraserSettings)
         pressureSensitivity = snapshot.optBoolean("pressureSensitivity", pressureSensitivity)
     }
 
@@ -6805,7 +6919,7 @@ class DrawingView(context: android.content.Context) : View(context) {
     }
 
     private fun applyStoredPatchImage(patch: StoredStrokeHistoryPatch, file: File) {
-        val target = if (patch.background) {
+        val target = if (patch.layer == 1) {
             backgroundBitmapFor(patch.frame, createIfMissing = true)!!
         } else {
             bitmapFor(patch.frame)
@@ -6825,7 +6939,7 @@ class DrawingView(context: android.content.Context) : View(context) {
 
     fun applyHistoryPatch(patch: StoredStrokeHistoryPatch, useAfter: Boolean) {
         applyStoredPatchImage(patch, if (useAfter) patch.afterFile else patch.beforeFile)
-        if (patch.background) {
+        if (patch.layer == 1) {
             if (patch.frame != frame) spillBackgroundFrameBitmap(patch.frame)
         } else if (patch.frame != frame) {
             spillFrameBitmap(patch.frame)
@@ -6837,7 +6951,7 @@ class DrawingView(context: android.content.Context) : View(context) {
     fun applyHistoryPatches(patches: List<StoredStrokeHistoryPatch>) {
         if (patches.isEmpty()) return
         patches.groupBy { it.frame }.forEach { (frameIndex, framePatches) ->
-            val foregroundPatches = framePatches.filterNot { it.background }
+            val foregroundPatches = framePatches.filterNot { it.layer == 1 }
             if (foregroundPatches.isNotEmpty()) {
                 val target = bitmapFor(frameIndex)
                 val paint = Paint().apply {
@@ -6856,7 +6970,7 @@ class DrawingView(context: android.content.Context) : View(context) {
                 if (frameIndex != frame) spillFrameBitmap(frameIndex)
             }
 
-            val backgroundPatches = framePatches.filter { it.background }
+            val backgroundPatches = framePatches.filter { it.layer == 1 }
             if (backgroundPatches.isNotEmpty()) {
                 val target = backgroundBitmapFor(frameIndex, createIfMissing = true)!!
                 val paint = Paint().apply {
