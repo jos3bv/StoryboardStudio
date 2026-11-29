@@ -4934,6 +4934,55 @@ class DrawingView(context: android.content.Context) : View(context) {
         return if (maxX >= minX && maxY >= minY) RectF(minX.toFloat(), minY.toFloat(), (maxX + 1).toFloat(), (maxY + 1).toFloat()) else null
     }
 
+    /**
+     * Keeps the transformed visible pixels of the reference image inside the 1920x1080 board.
+     * Bounds are measured from the image alpha, so transparent padding never affects the frame.
+     */
+    private fun clampReferenceImageToBoard(index: Int) {
+        val imageBounds = referenceTransformImageBounds
+            ?: calculateReferenceImageBounds(referenceImageFor(index, createIfMissing = false))
+            ?: return
+        referenceTransformImageBounds = imageBounds
+        val rotation = Math.toRadians((referenceImageTransformRotationByFrame[index] ?: 0f).toDouble())
+        val cosA = kotlin.math.cos(rotation).toFloat()
+        val sinA = kotlin.math.sin(rotation).toFloat()
+        val corners = arrayOf(
+            floatArrayOf(imageBounds.left - 960f, imageBounds.top - 540f),
+            floatArrayOf(imageBounds.right - 960f, imageBounds.top - 540f),
+            floatArrayOf(imageBounds.right - 960f, imageBounds.bottom - 540f),
+            floatArrayOf(imageBounds.left - 960f, imageBounds.bottom - 540f)
+        )
+        var minX = Float.POSITIVE_INFINITY
+        var maxX = Float.NEGATIVE_INFINITY
+        var minY = Float.POSITIVE_INFINITY
+        var maxY = Float.NEGATIVE_INFINITY
+        corners.forEach { point ->
+            val rx = cosA * point[0] - sinA * point[1]
+            val ry = sinA * point[0] + cosA * point[1]
+            minX = min(minX, rx); maxX = max(maxX, rx)
+            minY = min(minY, ry); maxY = max(maxY, ry)
+        }
+        var scale = (referenceImageTransformScaleByFrame[index] ?: 1f).coerceIn(0.01f, 8f)
+        val maxFitScale = min(1920f / (maxX - minX).coerceAtLeast(1f),
+            1080f / (maxY - minY).coerceAtLeast(1f))
+        if (scale > maxFitScale) {
+            scale = maxFitScale.coerceAtLeast(0.01f)
+            referenceImageTransformScaleByFrame[index] = scale
+        }
+        val scaledLeft = 960f + minX * scale
+        val scaledRight = 960f + maxX * scale
+        val scaledTop = 540f + minY * scale
+        val scaledBottom = 540f + maxY * scale
+        val currentX = referenceImageTransformXByFrame[index] ?: 0f
+        val currentY = referenceImageTransformYByFrame[index] ?: 0f
+        val minTranslateX = -scaledLeft
+        val maxTranslateX = 1920f - scaledRight
+        val minTranslateY = -scaledTop
+        val maxTranslateY = 1080f - scaledBottom
+        referenceImageTransformXByFrame[index] = currentX.coerceIn(minTranslateX, maxTranslateX)
+        referenceImageTransformYByFrame[index] = currentY.coerceIn(minTranslateY, maxTranslateY)
+    }
+
     private fun drawReferenceImageLayer(canvas: Canvas, index: Int, showTransformHandles: Boolean = false) {
         if (!(referenceImageVisibleByFrame[index] ?: true)) return
         val opacity = (referenceImageOpacityByFrame[index] ?: 100).coerceIn(0, 100)
@@ -4955,6 +5004,9 @@ class DrawingView(context: android.content.Context) : View(context) {
             canvas.translate(960f + (referenceImageTransformXByFrame[index] ?: 0f), 540f + (referenceImageTransformYByFrame[index] ?: 0f))
             canvas.rotate(referenceImageTransformRotationByFrame[index] ?: 0f)
             canvas.scale(imageScale, imageScale)
+            // Match the bitmap's center-origin transform exactly; without this offset
+            // the selection frame is drawn around the board origin instead of the photo.
+            canvas.translate(-960f, -540f)
             val bounds = referenceTransformImageBounds
             if (bounds != null) {
                 val border = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -5573,11 +5625,12 @@ class DrawingView(context: android.content.Context) : View(context) {
 
     fun beginReferenceImageTransform(): Boolean {
         if (!hasReferenceImage()) return false
+        referenceTransformImageBounds = calculateReferenceImageBounds(referenceImageFor(frame, createIfMissing = false))
+        clampReferenceImageToBoard(frame)
         referenceTransformStartX = referenceImageTransformXByFrame[frame] ?: 0f
         referenceTransformStartY = referenceImageTransformYByFrame[frame] ?: 0f
         referenceTransformStartScale = referenceImageTransformScaleByFrame[frame] ?: 1f
         referenceTransformStartRotation = referenceImageTransformRotationByFrame[frame] ?: 0f
-        referenceTransformImageBounds = calculateReferenceImageBounds(referenceImageFor(frame, createIfMissing = false))
         referenceTransformActive = true; invalidate(); return true
     }
     fun confirmReferenceImageTransform() {
@@ -6731,6 +6784,7 @@ class DrawingView(context: android.content.Context) : View(context) {
                             referenceImageTransformRotationByFrame[frame] = (referenceImageTransformRotationByFrame[frame] ?: 0f)+da
                             referenceImageTransformXByFrame[frame] = (referenceImageTransformXByFrame[frame] ?: 0f)+cx-referenceTransformLastX
                             referenceImageTransformYByFrame[frame] = (referenceImageTransformYByFrame[frame] ?: 0f)+cy-referenceTransformLastY
+                            clampReferenceImageToBoard(frame)
                         }
                         referenceTransformLastX=cx; referenceTransformLastY=cy
                         referenceTransformLastSpan=span; referenceTransformLastAngle=angle
@@ -6739,6 +6793,7 @@ class DrawingView(context: android.content.Context) : View(context) {
                         val prev=viewToDrawingPoint(referenceTransformLastX,referenceTransformLastY,left,top,boardScale)
                         referenceImageTransformXByFrame[frame]=(referenceImageTransformXByFrame[frame] ?: 0f)+point.x-prev.x
                         referenceImageTransformYByFrame[frame]=(referenceImageTransformYByFrame[frame] ?: 0f)+point.y-prev.y
+                        clampReferenceImageToBoard(frame)
                         referenceTransformLastX=event.x; referenceTransformLastY=event.y
                     }
                     invalidate(); return true
