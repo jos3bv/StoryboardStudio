@@ -812,7 +812,29 @@ class MainActivity : Activity() {
             refreshActiveToolControls()
         }
         addToolCell(toolRow1, eraserToolButton!!)
-        addToolCell(toolRow1, tool("ic_text", "Texto") { addTextNote() })
+        addToolCell(toolRow1, tool("ic_clear", "Limpiar capa del lápiz", iconSizeDp = 32) {
+            drawing.clearForegroundLayer()
+            updateLayerVisibilityControls()
+            scheduleAutosave()
+        })
+
+        backgroundPencilToolButton = tool("ic_pencil", "Lápiz de fondo") {
+            drawing.setBackgroundPencil(true)
+            refreshActiveToolControls()
+            setStatus("Lápiz de fondo activo")
+        }
+        addToolCell(toolRow2, backgroundPencilToolButton!!)
+        backgroundEraserToolButton = tool("ic_eraser", "Goma de fondo") {
+            drawing.setBackgroundEraser(true)
+            refreshActiveToolControls()
+            setStatus("Goma de fondo activa")
+        }
+        addToolCell(toolRow2, backgroundEraserToolButton!!)
+        addToolCell(toolRow2, tool("ic_clear", "Limpiar capa del fondo", iconSizeDp = 32) {
+            drawing.clearBackgroundLayer()
+            updateLayerVisibilityControls()
+            scheduleAutosave()
+        })
 
         pressureToolButton = tool("ic_pressure", "Presión del lápiz", iconSizeDp = 32) {
             drawing.configureBrush(
@@ -824,36 +846,20 @@ class MainActivity : Activity() {
             setStatus(if (drawing.pressureEnabled()) "Presión activada" else "Presión desactivada")
             scheduleAutosave()
         }
-        addToolCell(toolRow2, pressureToolButton!!)
-        addToolCell(toolRow2, tool("ic_clear", "Limpiar lienzo", iconSizeDp = 32) {
-            drawing.clear()
-            updateReferenceImageControls()
-            scheduleAutosave()
-        })
+        addToolCell(toolRow3, pressureToolButton!!)
         lassoToolButton = tool("ic_lasso", "Selección tipo lazo", iconSizeDp = 32) {
             drawing.startLassoSelection()
             selectionActionsView?.visibility = View.VISIBLE
             updateModeToolAlpha(lassoActive = true)
         }
-        addToolCell(toolRow2, lassoToolButton!!)
-        backgroundPencilToolButton = tool("ic_pencil", "Lápiz de fondo") {
-            drawing.setBackgroundPencil(true)
-            refreshActiveToolControls()
-            setStatus("Lápiz de fondo activo")
-        }
-        addToolCell(toolRow3, backgroundPencilToolButton!!)
-        backgroundEraserToolButton = tool("ic_eraser", "Goma de fondo") {
-            drawing.setBackgroundEraser(true)
-            refreshActiveToolControls()
-            setStatus("Goma de fondo activa")
-        }
-        addToolCell(toolRow3, backgroundEraserToolButton!!)
+        addToolCell(toolRow3, lassoToolButton!!)
         eyedropperToolButton = tool("ic_eyedropper", "Cuentagotas") {
             drawing.activateEyedropper()
             updateActiveToolButton()
             setStatus("Toca el lienzo para capturar un color")
         }
         addToolCell(toolRow3, eyedropperToolButton!!)
+        addToolCell(toolRow3, tool("ic_import_srt", "Importar archivo SRT", iconSizeDp = 32) { chooseSrt() })
         toolButtons.forEach { button ->
             button.tag = false
             button.compoundDrawables.getOrNull(1)?.alpha = 128
@@ -868,7 +874,7 @@ class MainActivity : Activity() {
         sideContent.addView(toolsGrid, LinearLayout.LayoutParams(-1, dp(102)))
 
         val importLabel = TextView(this).apply {
-            text = "Importar"
+            text = "Imagen"
             setTextColor(Color.LTGRAY)
             textSize = 12f
             gravity = Gravity.CENTER
@@ -900,10 +906,8 @@ class MainActivity : Activity() {
             updateLayerVisibilityControls()
             scheduleAutosave()
         }
-        toolRow1.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-        toolRow1.addView(foregroundVisibilityButton, LinearLayout.LayoutParams(dp(34), dp(34)))
-        toolRow3.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-        toolRow3.addView(backgroundVisibilityButton, LinearLayout.LayoutParams(dp(34), dp(34)))
+        addToolCell(toolRow1, foregroundVisibilityButton!!)
+        addToolCell(toolRow2, backgroundVisibilityButton!!)
 
         val imports = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -937,9 +941,14 @@ class MainActivity : Activity() {
             })
             return b
         }
-        importButton("ic_import_image", "Importar imagen de referencia") { chooseImage() }
-        // Temporary icon: reuse the PDF export artwork until the final SRT icon is supplied.
-        importButton("ic_import_srt", "Importar archivo SRT") { chooseSrt() }
+        importButton("ic_import_image", "Cargar imagen de referencia") { chooseImage() }
+        importButton("ic_clear", "Limpiar imagen de referencia") {
+            if (drawing.hasReferenceImage()) {
+                drawing.clearReferenceImage()
+                updateReferenceImageControls()
+                scheduleAutosave()
+            }
+        }
         referenceImageVisibilityButton = importButton("ic_visibility_square", "Mostrar/Ocultar imagen de referencia", 32) {
             if (!drawing.hasReferenceImage()) {
                 Toast.makeText(this, "No hay una imagen de referencia cargada", Toast.LENGTH_SHORT).show()
@@ -5358,12 +5367,26 @@ class DrawingView(context: android.content.Context) : View(context) {
         pressureSensitivity = snapshot.optBoolean("pressureSensitivity", pressureSensitivity)
     }
 
-    fun clear() {
+    fun clearForegroundLayer() {
         bakeLegacyFrame(frame)
         deleteStoredFrame(frame)
         frames.remove(frame)
         importedImages.remove(frame)?.let { if (!it.isRecycled) it.recycle() }
+        invalidatePlaybackPreview(frame)
+        invalidate()
+        onChanged?.invoke()
+        onHistoryAction?.invoke()
+    }
+
+    fun clearBackgroundLayer() {
         deleteStoredBackgroundFrame(frame)
+        invalidatePlaybackPreview(frame)
+        invalidate()
+        onChanged?.invoke()
+        onHistoryAction?.invoke()
+    }
+
+    fun clearReferenceImage() {
         deleteStoredReferenceImage(frame)
         referenceImageVisibleByFrame.remove(frame)
         referenceImageOpacityByFrame.remove(frame)
@@ -5371,6 +5394,12 @@ class DrawingView(context: android.content.Context) : View(context) {
         invalidate()
         onChanged?.invoke()
         onHistoryAction?.invoke()
+    }
+
+    fun clear() {
+        clearForegroundLayer()
+        clearBackgroundLayer()
+        clearReferenceImage()
     }
 
     fun currentNote(): String = notes[frame]?.firstOrNull().orEmpty()
