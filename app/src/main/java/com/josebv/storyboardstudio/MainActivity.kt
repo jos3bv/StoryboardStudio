@@ -1,6 +1,6 @@
 package com.josebv.storyboardstudio
 
-// BV Storyboarder 0.9.92 - independent layer visibility and rolling autosave versions.
+// BV Storyboarder 0.9.103 - board-edge crop and immediate third-layer ink preview.
 
 import android.app.Activity
 import android.app.AlertDialog
