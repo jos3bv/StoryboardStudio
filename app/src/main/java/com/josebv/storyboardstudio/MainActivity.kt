@@ -6226,7 +6226,10 @@ class DrawingView(context: android.content.Context) : View(context) {
                 // used by the other layer erasers; do not show the mask as white ink.
                 val thirdLayer = canvas.saveLayer(boardBounds, null)
                 thirdBitmap?.let { canvas.drawBitmap(it, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG)) }
+                canvas.save()
+                canvas.clipRect(wetBounds)
                 canvas.drawBitmap(wetBitmap, 0f, 0f, inProgressErasePaint)
+                canvas.restore()
                 canvas.restoreToCount(thirdLayer)
             } else {
                 thirdBitmap?.let { canvas.drawBitmap(it, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG)) }
@@ -7733,6 +7736,7 @@ class DrawingView(context: android.content.Context) : View(context) {
         if (index != frame) {
             spillThirdFrameBitmap(index)
             spillReferenceImage(index)
+            spillCollageBase(index)
             spillThirdFrameBitmap(index)
             spillBackgroundFrameBitmap(index)
             spillFrameBitmap(index)
@@ -7771,6 +7775,7 @@ class DrawingView(context: android.content.Context) : View(context) {
         canvas.drawBitmap(frameBitmap, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
         if (index != frame) {
             spillReferenceImage(index)
+            spillCollageBase(index)
             spillBackgroundFrameBitmap(index)
             spillFrameBitmap(index)
             bitmapFor(frame)
