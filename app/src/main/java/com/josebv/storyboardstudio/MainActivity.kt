@@ -5037,8 +5037,8 @@ class DrawingView(context: android.content.Context) : View(context) {
             canvas.drawBitmap(base, 0f, 0f, paint); canvas.restore()
         }
         val image = referenceImageFor(index, false)
+        val imageScale = (referenceImageTransformScaleByFrame[index] ?: 1f).coerceIn(0.1f, 8f)
         if (image != null) {
-            val imageScale = (referenceImageTransformScaleByFrame[index] ?: 1f).coerceIn(0.1f, 8f)
             canvas.save()
             canvas.clipRect(0f, 0f, 1920f, 1080f)
             canvas.translate(960f + (referenceImageTransformXByFrame[index] ?: 0f), 540f + (referenceImageTransformYByFrame[index] ?: 0f))
