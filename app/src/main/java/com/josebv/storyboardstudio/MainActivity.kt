@@ -1,6 +1,6 @@
 package com.josebv.storyboardstudio
 
-// BV Storyboarder 0.9.104 - independent layer tool toggles and multilayer lasso.
+// BV Storyboarder 0.9.105 - third-layer preview and cumulative reference collage.
 
 import android.app.Activity
 import android.app.AlertDialog
@@ -974,6 +974,7 @@ class MainActivity : Activity() {
                     referenceTransformActions?.visibility = View.VISIBLE
                     referenceImageOpacitySlider?.isEnabled = false
                     referenceImageTransformButton?.isEnabled = false
+                    CanvasFullscreenControls.updateToggleIcon(this@MainActivity, this, true)
                 } else Toast.makeText(this@MainActivity, "Primero carga una imagen", Toast.LENGTH_SHORT).show()
             }
         }
@@ -1002,6 +1003,7 @@ class MainActivity : Activity() {
             setOnClickListener {
                 drawing.confirmReferenceImageTransform()
                 transformActions.visibility = View.GONE
+                referenceImageTransformButton?.let { CanvasFullscreenControls.updateToggleIcon(this@MainActivity, it, false) }
                 referenceImageTransformButton?.isEnabled = true
                 referenceImageOpacitySlider?.isEnabled = drawing.hasReferenceImage()
                 scheduleAutosave()
@@ -1011,7 +1013,9 @@ class MainActivity : Activity() {
             setOnClickListener {
                 drawing.cancelReferenceImageTransform()
                 transformActions.visibility = View.GONE
+                referenceImageTransformButton?.let { CanvasFullscreenControls.updateToggleIcon(this@MainActivity, it, false) }
                 referenceImageTransformButton?.isEnabled = true
+                updateReferenceImageControls()
                 referenceImageOpacitySlider?.isEnabled = drawing.hasReferenceImage()
             }
         }
@@ -2595,6 +2599,10 @@ class MainActivity : Activity() {
                             try {
                                 drawing.addReferenceImage(bitmap)
                                 updateReferenceImageControls()
+                                referenceTransformActions?.visibility = View.VISIBLE
+                                referenceImageOpacitySlider?.isEnabled = false
+                                referenceImageTransformButton?.isEnabled = false
+                                referenceImageTransformButton?.let { CanvasFullscreenControls.updateToggleIcon(this@MainActivity, it, true) }
                                 scheduleAutosave()
                                 Toast.makeText(this, "Imagen de referencia incorporada al plano", Toast.LENGTH_SHORT).show()
                             } catch (e: Exception) {
@@ -4322,6 +4330,9 @@ class DrawingView(context: android.content.Context) : View(context) {
     private val referenceFrameBitmaps = mutableMapOf<Int, Bitmap>()
     private val referenceFrameBitmapFiles = mutableMapOf<Int, File>()
     private val referenceFrameBitmapDirectory = File(context.filesDir, "storyboard_reference_cache").apply { mkdirs() }
+    private val referenceCollageBaseBitmaps = mutableMapOf<Int, Bitmap>()
+    private val referenceCollageBaseFiles = mutableMapOf<Int, File>()
+    private val referenceCollageBaseDirectory = File(context.filesDir, "storyboard_reference_collage_cache").apply { mkdirs() }
     private val referenceImageVisibleByFrame = mutableMapOf<Int, Boolean>()
     private val referenceImageOpacityByFrame = mutableMapOf<Int, Int>()
     private val referenceImageTransformXByFrame = mutableMapOf<Int, Float>()
@@ -4832,6 +4843,68 @@ class DrawingView(context: android.content.Context) : View(context) {
         return File(referenceFrameBitmapDirectory, "reference_" + index + "_" + java.util.UUID.randomUUID() + ".png")
             .also { referenceFrameBitmapFiles[index] = it }
     }
+    private fun collageBaseFile(index: Int): File {
+        referenceCollageBaseFiles[index]?.let { return it }
+        return File(referenceCollageBaseDirectory, "collage_" + index + "_" + java.util.UUID.randomUUID() + ".png")
+            .also { referenceCollageBaseFiles[index] = it }
+    }
+    private fun spillCollageBase(index: Int) {
+        val bitmap = referenceCollageBaseBitmaps[index] ?: return
+        if (bitmap.isRecycled) { referenceCollageBaseBitmaps.remove(index); return }
+        val target = collageBaseFile(index)
+        val temp = File(target.parentFile, target.name + ".tmp")
+        val saved = try {
+            FileOutputStream(temp).use { out ->
+                if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) throw java.io.IOException("No se pudo guardar el collage")
+                out.flush()
+            }
+            if (target.exists()) target.delete()
+            temp.renameTo(target) || temp.copyTo(target, overwrite = true).let { temp.delete(); true }
+        } catch (_: Exception) { temp.delete(); false }
+        if (saved) { referenceCollageBaseBitmaps.remove(index); bitmap.recycle() }
+        else throw IllegalStateException("No se pudo guardar el collage del plano " + (index + 1))
+    }
+    private fun collageBaseFor(index: Int, create: Boolean = false): Bitmap? {
+        referenceCollageBaseBitmaps[index]?.let { if (!it.isRecycled) return it }
+        referenceCollageBaseBitmaps.keys.toList().filter { it != index }.forEach { spillCollageBase(it) }
+        val file = referenceCollageBaseFiles[index]
+        val loaded = if (file != null && file.isFile) try { BitmapFactory.decodeFile(file.absolutePath) } catch (_: Exception) { null } else null
+        if (loaded != null) {
+            referenceCollageBaseFiles.remove(index)?.let { if (it.exists()) it.delete() }
+            val normalized = if (loaded.width == 1920 && loaded.height == 1080 && loaded.config == Bitmap.Config.ARGB_8888 && loaded.isMutable) loaded
+            else Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888).also { target ->
+                Canvas(target).drawBitmap(loaded, null, Rect(0, 0, 1920, 1080), Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+                if (!loaded.isRecycled) loaded.recycle()
+            }
+            referenceCollageBaseBitmaps[index] = normalized
+            return normalized
+        }
+        return if (create) Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888).also { referenceCollageBaseBitmaps[index] = it } else null
+    }
+    private fun deleteCollageBase(index: Int) {
+        referenceCollageBaseFiles.remove(index)?.let { if (it.exists()) it.delete() }
+        referenceCollageBaseBitmaps.remove(index)?.let { if (!it.isRecycled) it.recycle() }
+    }
+    private fun commitPendingReferenceImage(index: Int = frame) {
+        val pending = referenceImageFor(index, false) ?: return
+        val base = collageBaseFor(index, true)!!
+        val c = Canvas(base)
+        c.save()
+        c.translate(960f + (referenceImageTransformXByFrame[index] ?: 0f), 540f + (referenceImageTransformYByFrame[index] ?: 0f))
+        c.rotate(referenceImageTransformRotationByFrame[index] ?: 0f)
+        c.scale((referenceImageTransformScaleByFrame[index] ?: 1f).coerceIn(0.1f, 8f))
+        c.translate(-960f, -540f)
+        c.clipRect(0f, 0f, 1920f, 1080f)
+        c.drawBitmap(pending, 0f, 0f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+            alpha = (referenceImageOpacityByFrame[index] ?: 100).coerceIn(0, 100) * 255 / 100
+        })
+        c.restore()
+        deleteStoredReferenceImage(index)
+        referenceImageTransformXByFrame.remove(index); referenceImageTransformYByFrame.remove(index)
+        referenceImageTransformScaleByFrame.remove(index); referenceImageTransformRotationByFrame.remove(index)
+        referenceImageOpacityByFrame[index] = 100
+        if (index != frame) spillCollageBase(index)
+    }
 
     private fun spillReferenceImage(index: Int) {
         val bitmap = referenceFrameBitmaps[index] ?: return
@@ -4938,23 +5011,24 @@ class DrawingView(context: android.content.Context) : View(context) {
         if (!(referenceImageVisibleByFrame[index] ?: true)) return
         val opacity = (referenceImageOpacityByFrame[index] ?: 100).coerceIn(0, 100)
         if (opacity <= 0) return
-        val image = referenceImageFor(index, createIfMissing = false) ?: return
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
-            alpha = opacity * 255 / 100
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply { alpha = opacity * 255 / 100 }
+        collageBaseFor(index, false)?.let { base ->
+            canvas.save(); canvas.clipRect(0f, 0f, 1920f, 1080f)
+            canvas.drawBitmap(base, 0f, 0f, paint); canvas.restore()
         }
-        val imageScale = (referenceImageTransformScaleByFrame[index] ?: 1f).coerceIn(0.1f, 8f)
-        // Clip the rendered photo to the storyboard board, not its transform.
-        // This allows the photo to move beyond the edges while only the visible
-        // portion inside the 1920x1080 board is displayed.
-        canvas.save()
-        canvas.clipRect(0f, 0f, 1920f, 1080f)
-        canvas.translate(960f + (referenceImageTransformXByFrame[index] ?: 0f), 540f + (referenceImageTransformYByFrame[index] ?: 0f))
-        canvas.rotate(referenceImageTransformRotationByFrame[index] ?: 0f)
-        canvas.scale(imageScale, imageScale)
-        canvas.translate(-960f, -540f)
-        canvas.drawBitmap(image, 0f, 0f, paint)
-        canvas.restore()
-        if (showTransformHandles && index == frame && referenceTransformActive) {
+        val image = referenceImageFor(index, false)
+        if (image != null) {
+            val imageScale = (referenceImageTransformScaleByFrame[index] ?: 1f).coerceIn(0.1f, 8f)
+            canvas.save()
+            canvas.clipRect(0f, 0f, 1920f, 1080f)
+            canvas.translate(960f + (referenceImageTransformXByFrame[index] ?: 0f), 540f + (referenceImageTransformYByFrame[index] ?: 0f))
+            canvas.rotate(referenceImageTransformRotationByFrame[index] ?: 0f)
+            canvas.scale(imageScale, imageScale)
+            canvas.translate(-960f, -540f)
+            canvas.drawBitmap(image, 0f, 0f, paint)
+            canvas.restore()
+        }
+        if (showTransformHandles && index == frame && referenceTransformActive && image != null) {
             canvas.save()
             canvas.clipRect(0f, 0f, 1920f, 1080f)
             canvas.translate(960f + (referenceImageTransformXByFrame[index] ?: 0f), 540f + (referenceImageTransformYByFrame[index] ?: 0f))
@@ -5096,6 +5170,7 @@ class DrawingView(context: android.content.Context) : View(context) {
     private var selectionLastSpan = 0f
     private var selectionLastAngle = 0f
     private var referenceTransformActive = false
+    private var referenceTransformIsNewImage = false
     private var referenceTransformStartX = 0f
     private var referenceTransformStartY = 0f
     private var referenceTransformStartScale = 1f
@@ -5325,6 +5400,11 @@ class DrawingView(context: android.content.Context) : View(context) {
         referenceFrameBitmapFiles.values.forEach { if (it.exists()) it.delete() }
         referenceFrameBitmapFiles.clear()
         referenceFrameBitmapDirectory.listFiles()?.forEach { it.delete() }
+        referenceCollageBaseBitmaps.values.forEach { if (!it.isRecycled) it.recycle() }
+        referenceCollageBaseBitmaps.clear()
+        referenceCollageBaseFiles.values.forEach { if (it.exists()) it.delete() }
+        referenceCollageBaseFiles.clear()
+        referenceCollageBaseDirectory.listFiles()?.forEach { it.delete() }
         referenceImageVisibleByFrame.clear()
         referenceImageOpacityByFrame.clear()
         referenceImageTransformXByFrame.clear()
@@ -5551,9 +5631,11 @@ class DrawingView(context: android.content.Context) : View(context) {
 
     fun hasReferenceImage(index: Int = frame): Boolean {
         val resident = referenceFrameBitmaps[index]
-        if (resident != null && !resident.isRecycled) return true
         val stored = referenceFrameBitmapFiles[index]
-        return stored != null && stored.isFile && stored.length() > 0L
+        val baseResident = referenceCollageBaseBitmaps[index]
+        val baseStored = referenceCollageBaseFiles[index]
+        return (resident != null && !resident.isRecycled) || (stored != null && stored.isFile && stored.length() > 0L) ||
+            (baseResident != null && !baseResident.isRecycled) || (baseStored != null && baseStored.isFile && baseStored.length() > 0L)
     }
 
     fun isReferenceImageVisible(index: Int = frame): Boolean =
@@ -5563,31 +5645,38 @@ class DrawingView(context: android.content.Context) : View(context) {
         (referenceImageOpacityByFrame[index] ?: 100).coerceIn(0, 100)
 
     fun beginReferenceImageTransform(): Boolean {
-        if (!hasReferenceImage()) return false
-        referenceTransformImageBounds = calculateReferenceImageBounds(referenceImageFor(frame, createIfMissing = false))
+        if (!hasReferenceImage() || referenceImageFor(frame, false) == null) return false
+        if (referenceTransformActive) return true
+        referenceTransformImageBounds = calculateReferenceImageBounds(referenceImageFor(frame, false))
         referenceTransformStartX = referenceImageTransformXByFrame[frame] ?: 0f
         referenceTransformStartY = referenceImageTransformYByFrame[frame] ?: 0f
         referenceTransformStartScale = referenceImageTransformScaleByFrame[frame] ?: 1f
         referenceTransformStartRotation = referenceImageTransformRotationByFrame[frame] ?: 0f
+        referenceTransformIsNewImage = false
         referenceTransformActive = true; invalidate(); return true
     }
     fun confirmReferenceImageTransform() {
         if (!referenceTransformActive) return
-        referenceTransformActive = false
+        commitPendingReferenceImage(frame)
+        referenceTransformActive = false; referenceTransformIsNewImage = false
         referenceTransformImageBounds = null
-        invalidatePlaybackPreview(frame)
-        invalidate(); onChanged?.invoke(); onHistoryAction?.invoke()
+        invalidatePlaybackPreview(frame); invalidate(); onChanged?.invoke(); onHistoryAction?.invoke()
     }
     fun cancelReferenceImageTransform() {
         if (!referenceTransformActive) return
-        referenceImageTransformXByFrame[frame] = referenceTransformStartX
-        referenceImageTransformYByFrame[frame] = referenceTransformStartY
-        referenceImageTransformScaleByFrame[frame] = referenceTransformStartScale
-        referenceImageTransformRotationByFrame[frame] = referenceTransformStartRotation
-        referenceTransformActive = false
+        if (referenceTransformIsNewImage) {
+            deleteStoredReferenceImage(frame)
+            referenceImageTransformXByFrame.remove(frame); referenceImageTransformYByFrame.remove(frame)
+            referenceImageTransformScaleByFrame.remove(frame); referenceImageTransformRotationByFrame.remove(frame)
+        } else {
+            referenceImageTransformXByFrame[frame] = referenceTransformStartX
+            referenceImageTransformYByFrame[frame] = referenceTransformStartY
+            referenceImageTransformScaleByFrame[frame] = referenceTransformStartScale
+            referenceImageTransformRotationByFrame[frame] = referenceTransformStartRotation
+        }
+        referenceTransformActive = false; referenceTransformIsNewImage = false
         referenceTransformImageBounds = null
-        invalidatePlaybackPreview(frame)
-        invalidate()
+        invalidatePlaybackPreview(frame); invalidate()
     }
     fun isReferenceImageTransformActive() = referenceTransformActive
 
@@ -5636,19 +5725,19 @@ class DrawingView(context: android.content.Context) : View(context) {
             if (!bitmap.isRecycled) bitmap.recycle()
         }
 
+        if (referenceTransformActive) confirmReferenceImageTransform() else commitPendingReferenceImage(frame)
         deleteStoredReferenceImage(frame)
         referenceFrameBitmaps[frame] = replacement
         referenceImageVisibleByFrame[frame] = true
         referenceImageOpacityByFrame[frame] = 100
-        referenceImageTransformXByFrame.remove(frame)
-        referenceImageTransformYByFrame.remove(frame)
-        referenceImageTransformScaleByFrame.remove(frame)
-        referenceImageTransformRotationByFrame.remove(frame)
+        referenceImageTransformXByFrame[frame] = 0f; referenceImageTransformYByFrame[frame] = 0f
+        referenceImageTransformScaleByFrame[frame] = 1f; referenceImageTransformRotationByFrame[frame] = 0f
+        referenceTransformStartX = 0f; referenceTransformStartY = 0f
+        referenceTransformStartScale = 1f; referenceTransformStartRotation = 0f
+        referenceTransformImageBounds = calculateReferenceImageBounds(replacement)
+        referenceTransformIsNewImage = true; referenceTransformActive = true
         spillInactiveReferenceImages(frame)
-        invalidatePlaybackPreview(frame)
-        invalidate()
-        onChanged?.invoke()
-        onHistoryAction?.invoke()
+        invalidatePlaybackPreview(frame); invalidate(); onChanged?.invoke(); onHistoryAction?.invoke()
     }
     fun brushOpacity(): Int = (activeSettings().opacity * 100f / 255f).roundToInt().coerceIn(0, 100)
     fun pressureEnabled(): Boolean = pressureSensitivity
@@ -5719,6 +5808,8 @@ class DrawingView(context: android.content.Context) : View(context) {
 
     fun clearReferenceImage() {
         deleteStoredReferenceImage(frame)
+        deleteCollageBase(frame)
+        referenceTransformActive = false; referenceTransformIsNewImage = false; referenceTransformImageBounds = null
         referenceImageVisibleByFrame.remove(frame)
         referenceImageOpacityByFrame.remove(frame)
         referenceImageTransformXByFrame.remove(frame)
@@ -6084,7 +6175,7 @@ class DrawingView(context: android.content.Context) : View(context) {
         val showBackground = isBackgroundVisible(frame)
         val showForeground = isForegroundVisible(frame)
         if (showThird) {
-            if (inProgressThirdLayer && wetBitmap != null && wetBounds != null && inProgressErase) {
+            if (current != null && inProgressThirdLayer && wetBitmap != null && wetBounds != null && inProgressErase) {
                 // Preview erasing on layer 3 with the same destination-out compositing
                 // used by the other layer erasers; do not show the mask as white ink.
                 val thirdLayer = canvas.saveLayer(boardBounds, null)
@@ -6093,9 +6184,13 @@ class DrawingView(context: android.content.Context) : View(context) {
                 canvas.restoreToCount(thirdLayer)
             } else {
                 thirdBitmap?.let { canvas.drawBitmap(it, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG)) }
-                if (inProgressThirdLayer && wetBitmap != null && wetBounds != null) {
-                    inProgressDisplayPaint.alpha = 255
+                if (current != null && inProgressThirdLayer && wetBitmap != null && wetBounds != null) {
+                    canvas.save()
+                    canvas.clipRect(wetBounds)
+                    inProgressDisplayPaint.alpha = inProgressAlpha
                     canvas.drawBitmap(wetBitmap, 0f, 0f, inProgressDisplayPaint)
+                    inProgressDisplayPaint.alpha = 255
+                    canvas.restore()
                 }
             }
         }
@@ -6125,7 +6220,7 @@ class DrawingView(context: android.content.Context) : View(context) {
         }
 
         if (showForeground) {
-            if (current != null && inProgressErase && !inProgressBackground && wetBitmap != null && wetBounds != null) {
+            if (current != null && inProgressErase && !inProgressBackground && !inProgressThirdLayer && wetBitmap != null && wetBounds != null) {
                 val inkLayer = canvas.saveLayer(boardBounds, null)
                 canvas.drawBitmap(unifiedBitmap, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
                 canvas.save()
@@ -6135,7 +6230,7 @@ class DrawingView(context: android.content.Context) : View(context) {
                 canvas.restoreToCount(inkLayer)
             } else {
                 canvas.drawBitmap(unifiedBitmap, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
-                if (current != null && !inProgressBackground && wetBitmap != null && wetBounds != null) {
+                if (current != null && !inProgressBackground && !inProgressThirdLayer && wetBitmap != null && wetBounds != null) {
                     canvas.save()
                     canvas.clipRect(wetBounds)
                     inProgressDisplayPaint.alpha = inProgressAlpha
@@ -7314,6 +7409,11 @@ class DrawingView(context: android.content.Context) : View(context) {
         referenceFrameBitmapFiles.values.forEach { if (it.exists()) it.delete() }
         referenceFrameBitmapFiles.clear()
         referenceFrameBitmapDirectory.listFiles()?.forEach { it.delete() }
+        referenceCollageBaseBitmaps.values.forEach { if (!it.isRecycled) it.recycle() }
+        referenceCollageBaseBitmaps.clear()
+        referenceCollageBaseFiles.values.forEach { if (it.exists()) it.delete() }
+        referenceCollageBaseFiles.clear()
+        referenceCollageBaseDirectory.listFiles()?.forEach { it.delete() }
         referenceImageVisibleByFrame.clear()
         referenceImageOpacityByFrame.clear()
         referenceImageTransformXByFrame.clear()
