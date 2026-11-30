@@ -1004,8 +1004,9 @@ class MainActivity : Activity() {
                 drawing.confirmReferenceImageTransform()
                 transformActions.visibility = View.GONE
                 referenceImageTransformButton?.let { CanvasFullscreenControls.updateToggleIcon(this@MainActivity, it, false) }
-                referenceImageTransformButton?.isEnabled = true
+                referenceImageTransformButton?.isEnabled = drawing.hasPendingReferenceImage()
                 referenceImageOpacitySlider?.isEnabled = drawing.hasReferenceImage()
+                updateReferenceImageControls()
                 scheduleAutosave()
             }
         }
@@ -1689,6 +1690,7 @@ class MainActivity : Activity() {
             if (slider.progress != opacity) slider.progress = opacity
         }
         referenceImageOpacityLabel?.text = "$opacity%"
+        referenceImageTransformButton?.isEnabled = drawing.hasPendingReferenceImage() && !drawing.isReferenceImageTransformActive()
         updateLayerVisibilityControls()
     }
 
@@ -5647,13 +5649,17 @@ class DrawingView(context: android.content.Context) : View(context) {
         return next
     }
 
-    fun hasReferenceImage(index: Int = frame): Boolean {
+    fun hasPendingReferenceImage(index: Int = frame): Boolean {
         val resident = referenceFrameBitmaps[index]
         val stored = referenceFrameBitmapFiles[index]
+        return (resident != null && !resident.isRecycled) || (stored != null && stored.isFile && stored.length() > 0L)
+    }
+    fun hasReferenceImage(index: Int = frame): Boolean {
         val baseResident = referenceCollageBaseBitmaps[index]
         val baseStored = referenceCollageBaseFiles[index]
-        return (resident != null && !resident.isRecycled) || (stored != null && stored.isFile && stored.length() > 0L) ||
-            (baseResident != null && !baseResident.isRecycled) || (baseStored != null && baseStored.isFile && baseStored.length() > 0L)
+        return hasPendingReferenceImage(index) ||
+            (baseResident != null && !baseResident.isRecycled) ||
+            (baseStored != null && baseStored.isFile && baseStored.length() > 0L)
     }
 
     fun isReferenceImageVisible(index: Int = frame): Boolean =
