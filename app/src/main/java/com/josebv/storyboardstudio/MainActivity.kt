@@ -7318,6 +7318,8 @@ class DrawingView(context: android.content.Context) : View(context) {
             if (hasReference || hasCollageBase) {
                 frameObject.put("referenceImageVisible", referenceImageVisibleByFrame[index] ?: true)
                 frameObject.put("referenceImageOpacity", (referenceImageOpacityByFrame[index] ?: 100).coerceIn(0, 100))
+            }
+            if (hasReference) {
                 frameObject.put("referenceTransformX", referenceImageTransformXByFrame[index] ?: 0f)
                 frameObject.put("referenceTransformY", referenceImageTransformYByFrame[index] ?: 0f)
                 frameObject.put("referenceTransformScale", referenceImageTransformScaleByFrame[index] ?: 1f)
