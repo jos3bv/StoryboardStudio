@@ -7209,7 +7209,7 @@ class DrawingView(context: android.content.Context) : View(context) {
         val frameArray = JSONArray()
         val indices = (frameBitmaps.keys + frameBitmapFiles.keys + frames.keys + notes.keys + importedImages.keys +
             backgroundFrameBitmaps.keys + backgroundFrameBitmapFiles.keys + thirdFrameBitmaps.keys + thirdFrameBitmapFiles.keys + thirdVisibleByFrame.keys + referenceFrameBitmaps.keys +
-            referenceFrameBitmapFiles.keys + referenceImageVisibleByFrame.keys + referenceImageOpacityByFrame.keys +
+            referenceFrameBitmapFiles.keys + referenceCollageBaseBitmaps.keys + referenceCollageBaseFiles.keys + referenceImageVisibleByFrame.keys + referenceImageOpacityByFrame.keys +
             foregroundVisibleByFrame.keys + backgroundVisibleByFrame.keys + framePaperColors.keys).toSet().sorted()
         indices.forEach { index ->
             val frameObject = JSONObject()
@@ -7278,7 +7278,19 @@ class DrawingView(context: android.content.Context) : View(context) {
             val referenceStored = referenceFrameBitmapFiles[index]
             val hasReference = referenceResident != null ||
                 (referenceStored != null && referenceStored.isFile && referenceStored.length() > 0L)
-            if (hasReference) {
+            val collageBase = collageBaseFor(index, false)
+            val collageBaseStored = referenceCollageBaseFiles[index]
+            val hasCollageBase = collageBase != null || (collageBaseStored != null && collageBaseStored.isFile && collageBaseStored.length() > 0L)
+            if (hasCollageBase) {
+                if (includeBitmapData) {
+                    val baseBytes = if (collageBase != null) java.io.ByteArrayOutputStream().use { out ->
+                        if (!collageBase.compress(Bitmap.CompressFormat.PNG, 100, out)) throw java.io.IOException("No se pudo guardar el collage")
+                        out.toByteArray()
+                    } else collageBaseStored!!.readBytes()
+                    frameObject.put("referenceCollageBase", Base64.encodeToString(baseBytes, Base64.NO_WRAP))
+                } else frameObject.put("referenceCollageBaseEntry", "reference_collage/frame_" + index + ".png")
+            }
+            if (hasReference || hasCollageBase) {
                 frameObject.put("referenceImageVisible", referenceImageVisibleByFrame[index] ?: true)
                 frameObject.put("referenceImageOpacity", (referenceImageOpacityByFrame[index] ?: 100).coerceIn(0, 100))
                 frameObject.put("referenceTransformX", referenceImageTransformXByFrame[index] ?: 0f)
@@ -7311,6 +7323,7 @@ class DrawingView(context: android.content.Context) : View(context) {
                 spillFrameBitmap(index)
                 spillBackgroundFrameBitmap(index)
                 spillReferenceImage(index)
+                spillCollageBase(index)
             }
         }
         root.put("frames", frameArray)
@@ -7321,7 +7334,7 @@ class DrawingView(context: android.content.Context) : View(context) {
     fun writeFramePngEntries(zip: ZipOutputStream) {
         val indices = (frameBitmaps.keys + frameBitmapFiles.keys + frames.keys + notes.keys + importedImages.keys +
             backgroundFrameBitmaps.keys + backgroundFrameBitmapFiles.keys + thirdFrameBitmaps.keys + thirdFrameBitmapFiles.keys + thirdVisibleByFrame.keys + referenceFrameBitmaps.keys +
-            referenceFrameBitmapFiles.keys + referenceImageVisibleByFrame.keys + referenceImageOpacityByFrame.keys +
+            referenceFrameBitmapFiles.keys + referenceCollageBaseBitmaps.keys + referenceCollageBaseFiles.keys + referenceImageVisibleByFrame.keys + referenceImageOpacityByFrame.keys +
             foregroundVisibleByFrame.keys + backgroundVisibleByFrame.keys + framePaperColors.keys).toSet().sorted()
         indices.forEach { index ->
             bakeLegacyFrame(index)
@@ -7375,6 +7388,16 @@ class DrawingView(context: android.content.Context) : View(context) {
             val referenceStored = referenceFrameBitmapFiles[index]
             val hasReference = referenceResident != null ||
                 (referenceStored != null && referenceStored.isFile && referenceStored.length() > 0L)
+            val collageBase = collageBaseFor(index, false)
+            val collageBaseStored = referenceCollageBaseFiles[index]
+            val hasCollageBase = collageBase != null || (collageBaseStored != null && collageBaseStored.isFile && collageBaseStored.length() > 0L)
+            if (hasCollageBase) {
+                zip.putNextEntry(ZipEntry("frames/reference_collage/frame_" + index + ".png"))
+                if (collageBase != null) collageBase.compress(Bitmap.CompressFormat.PNG, 100, zip)
+                else collageBaseStored!!.inputStream().buffered().use { it.copyTo(zip, 64 * 1024) }
+                zip.closeEntry()
+                if (index != frame) spillCollageBase(index)
+            }
             if (hasReference) {
                 zip.putNextEntry(ZipEntry("frames/reference/frame_" + index + ".png"))
                 when {
@@ -7598,6 +7621,19 @@ class DrawingView(context: android.content.Context) : View(context) {
                 val bytes = Base64.decode(thirdData, Base64.DEFAULT)
                 if (index == frame) thirdFrameBitmaps[index] = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.copy(Bitmap.Config.ARGB_8888, true) ?: throw IllegalStateException("PNG de la tercera capa inválido")
                 else FileOutputStream(thirdFrameFile(index)).use { it.write(bytes) }
+            }
+            val collageBaseEntry = frameObject.optString("referenceCollageBaseEntry", "")
+            if (collageBaseEntry.isNotBlank() && assetDirectory != null) {
+                val source = File(File(assetDirectory, "reference_collage"), File(collageBaseEntry).name)
+                if (!source.isFile || source.length() <= 0L) throw IllegalStateException("Falta el collage de imágenes del plano " + (index + 1))
+                referenceCollageBaseFiles[index] = source
+            }
+            val collageBaseData = frameObject.optString("referenceCollageBase", "")
+            if (collageBaseData.isNotBlank() && !referenceCollageBaseFiles.containsKey(index)) {
+                val bytes = Base64.decode(collageBaseData, Base64.DEFAULT)
+                if (index == frame) referenceCollageBaseBitmaps[index] = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.copy(Bitmap.Config.ARGB_8888, true)
+                    ?: throw IllegalStateException("PNG del collage inválido")
+                else FileOutputStream(collageBaseFile(index)).use { it.write(bytes) }
             }
             val referenceEntry = frameObject.optString("referenceImageEntry", "")
             if (referenceEntry.isNotBlank() && assetDirectory != null) {
