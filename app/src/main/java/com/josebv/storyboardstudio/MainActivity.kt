@@ -1,6 +1,6 @@
 package com.josebv.storyboardstudio
 
-// BV Storyboarder 0.9.103 - board-edge crop and immediate third-layer ink preview.
+// BV Storyboarder 0.9.104 - independent layer tool toggles and multilayer lasso.
 
 import android.app.Activity
 import android.app.AlertDialog
@@ -5082,7 +5082,8 @@ class DrawingView(context: android.content.Context) : View(context) {
     private val lassoPoints = mutableListOf<PointF>()
     private val selectedStrokes = mutableListOf<Stroke>()
     private var selectedPixels: Bitmap? = null
-    private var selectionOriginalBitmap: Bitmap? = null
+    private var selectedBackgroundPixels: Bitmap? = null
+    private var selectedThirdPixels: Bitmap? = null
     private var selectionPixelBounds = RectF()
     private var selectionCenterX = 0f
     private var selectionCenterY = 0f
@@ -5416,50 +5417,31 @@ class DrawingView(context: android.content.Context) : View(context) {
         return true
     }
 
-    fun setEraser(value: Boolean) {
-        eraser = value
-        backgroundPencil = false
-        backgroundEraser = false
-        thirdPencil = false
-        thirdEraser = false
+    // Exactly one of the six layer tools is active at a time. Each layer keeps
+    // its own pencil/eraser pair; the S Pen side button switches only that pair.
+    private fun selectLayerTool(toolId: Int) {
+        eraser = toolId == 1
+        backgroundPencil = toolId == 2
+        backgroundEraser = toolId == 3
+        thirdPencil = toolId == 4
+        thirdEraser = toolId == 5
         eyedropperActive = false
         invalidate()
     }
+    fun setEraser(value: Boolean) {
+        selectLayerTool(if (value) 1 else 0)
+    }
     fun setThirdPencil(value: Boolean) {
-        if (value) { thirdPencil = true; thirdEraser = false; backgroundPencil = false; backgroundEraser = false; eraser = false; eyedropperActive = false } else thirdPencil = false
-        invalidate()
+        if (value) selectLayerTool(4) else if (thirdPencil) { thirdPencil = false; invalidate() }
     }
     fun setThirdEraser(value: Boolean) {
-        if (value) { thirdEraser = true; thirdPencil = false; backgroundPencil = false; backgroundEraser = false; eraser = false; eyedropperActive = false } else thirdEraser = false
-        invalidate()
+        if (value) selectLayerTool(5) else if (thirdEraser) { thirdEraser = false; invalidate() }
     }
     fun setBackgroundPencil(value: Boolean) {
-        if (value) {
-            backgroundPencil = true
-            backgroundEraser = false
-            thirdPencil = false
-            thirdEraser = false
-            eraser = false
-            eyedropperActive = false
-        } else {
-            backgroundPencil = false
-        }
-        invalidate()
+        if (value) selectLayerTool(2) else if (backgroundPencil) { backgroundPencil = false; invalidate() }
     }
     fun setBackgroundEraser(value: Boolean) {
-        if (value) {
-            backgroundEraser = true
-            backgroundPencil = false
-            thirdPencil = false
-            thirdEraser = false
-            eraser = false
-            eyedropperActive = false
-        } else {
-            backgroundEraser = false
-            backgroundPencil = true
-            eraser = false
-        }
-        invalidate()
+        if (value) selectLayerTool(3) else if (backgroundEraser) { backgroundEraser = false; invalidate() }
     }
     fun activateEyedropper() {
         cancelSelection()
@@ -5469,22 +5451,25 @@ class DrawingView(context: android.content.Context) : View(context) {
     fun isEyedropperActive(): Boolean = eyedropperActive
 
     fun togglePencilEraser() {
-        if (backgroundPencil || backgroundEraser) setBackgroundEraser(!backgroundEraser)
-        else setEraser(!eraser)
+        when {
+            thirdPencil -> setThirdEraser(true)
+            thirdEraser -> setThirdPencil(true)
+            backgroundPencil -> setBackgroundEraser(true)
+            backgroundEraser -> setBackgroundPencil(true)
+            eraser -> setEraser(false)
+            else -> setEraser(true)
+        }
     }
     fun activeToolId(): Int = when {
+        thirdPencil -> 4
+        thirdEraser -> 5
         backgroundPencil -> 2
         backgroundEraser -> 3
         eraser -> 1
         else -> 0
     }
     fun setActiveTool(id: Int) {
-        when (id) {
-            1 -> setEraser(true)
-            2 -> setBackgroundPencil(true)
-            3 -> setBackgroundEraser(true)
-            else -> setEraser(false)
-        }
+        selectLayerTool(id.coerceIn(0, 5))
     }
     fun isBackgroundPencil(): Boolean = backgroundPencil
     fun isBackgroundEraser(): Boolean = backgroundEraser
@@ -6162,12 +6147,16 @@ class DrawingView(context: android.content.Context) : View(context) {
         }
         drawNote(canvas, frame)
         val layer = canvas.save()
-        if (selectedPixels != null) {
+        if (hasSelection() && (selectedPixels != null || selectedBackgroundPixels != null || selectedThirdPixels != null)) {
             canvas.save()
             canvas.translate(selectionTranslateX, selectionTranslateY)
             canvas.rotate(selectionRotation, selectionCenterX, selectionCenterY)
             canvas.scale(selectionScale, selectionScale, selectionCenterX, selectionCenterY)
-            canvas.drawBitmap(selectedPixels!!, selectionPixelBounds.left, selectionPixelBounds.top, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+            val selectionPaintBitmap = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+            // Preserve the original layer order while the selection floats.
+            selectedThirdPixels?.let { canvas.drawBitmap(it, selectionPixelBounds.left, selectionPixelBounds.top, selectionPaintBitmap) }
+            selectedBackgroundPixels?.let { canvas.drawBitmap(it, selectionPixelBounds.left, selectionPixelBounds.top, selectionPaintBitmap) }
+            selectedPixels?.let { canvas.drawBitmap(it, selectionPixelBounds.left, selectionPixelBounds.top, selectionPaintBitmap) }
             val selectionPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.rgb(35, 155, 235); style = Paint.Style.STROKE; strokeWidth = 3f
                 pathEffect = android.graphics.DashPathEffect(floatArrayOf(12f, 8f), 0f)
@@ -6213,7 +6202,8 @@ class DrawingView(context: android.content.Context) : View(context) {
         lassoPoints.clear()
         selectedStrokes.clear()
         selectedPixels?.recycle(); selectedPixels = null
-        selectionOriginalBitmap?.recycle(); selectionOriginalBitmap = null
+        selectedBackgroundPixels?.recycle(); selectedBackgroundPixels = null
+        selectedThirdPixels?.recycle(); selectedThirdPixels = null
         selectionOriginals.clear()
         selectionFrameBackup = null
         selectionParts.clear()
@@ -6224,36 +6214,39 @@ class DrawingView(context: android.content.Context) : View(context) {
                 invalidate()
     }
 
-    fun hasSelection(): Boolean = selectedPixels != null || selectedStrokes.isNotEmpty()
+    fun hasSelection(): Boolean = selectedPixels != null || selectedBackgroundPixels != null || selectedThirdPixels != null || selectedStrokes.isNotEmpty()
 
     fun confirmSelection(copySource: Boolean = false) {
-        val pixels = selectedPixels
-        if (pixels != null) {
-            val target = bitmapFor(frame)
-            val c = Canvas(target)
-            selectionOriginalBitmap?.let { original ->
-                if (copySource) {
-                    val sourcePaint = Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC) }
-                    c.drawBitmap(original, selectionPixelBounds.left, selectionPixelBounds.top, sourcePaint)
-                    sourcePaint.xfermode = null
-                }
-            }
+        if (selectedPixels != null || selectedBackgroundPixels != null || selectedThirdPixels != null) {
             val transformChanged = kotlin.math.abs(selectionTranslateX) > 0.01f ||
                 kotlin.math.abs(selectionTranslateY) > 0.01f ||
                 kotlin.math.abs(selectionRotation) > 0.01f ||
                 kotlin.math.abs(selectionScale - 1f) > 0.001f
-            if (!copySource || transformChanged) {
-                c.save()
-                c.translate(selectionTranslateX, selectionTranslateY)
-                c.rotate(selectionRotation, selectionCenterX, selectionCenterY)
-                c.scale(selectionScale, selectionScale, selectionCenterX, selectionCenterY)
-                c.drawBitmap(pixels, selectionPixelBounds.left, selectionPixelBounds.top,
-                    Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
-                c.restore()
+            fun applyLayerSelection(selection: Bitmap?, target: Bitmap?) {
+                if (selection == null || target == null) return
+                val targetCanvas = Canvas(target)
+                if (copySource) {
+                    val restorePaint = Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC) }
+                    targetCanvas.drawBitmap(selection, selectionPixelBounds.left, selectionPixelBounds.top, restorePaint)
+                    restorePaint.xfermode = null
+                }
+                if (!copySource || transformChanged) {
+                    targetCanvas.save()
+                    targetCanvas.translate(selectionTranslateX, selectionTranslateY)
+                    targetCanvas.rotate(selectionRotation, selectionCenterX, selectionCenterY)
+                    targetCanvas.scale(selectionScale, selectionScale, selectionCenterX, selectionCenterY)
+                    targetCanvas.drawBitmap(selection, selectionPixelBounds.left, selectionPixelBounds.top,
+                        Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+                    targetCanvas.restore()
+                }
+                if (!selection.isRecycled) selection.recycle()
             }
+            applyLayerSelection(selectedThirdPixels, if (selectedThirdPixels != null) thirdBitmapFor(frame, true) else null)
+            applyLayerSelection(selectedBackgroundPixels, if (selectedBackgroundPixels != null) backgroundBitmapFor(frame, true) else null)
+            applyLayerSelection(selectedPixels, if (selectedPixels != null) bitmapFor(frame) else null)
             selectedPixels = null
-            pixels.recycle()
-            selectionOriginalBitmap?.recycle(); selectionOriginalBitmap = null
+            selectedBackgroundPixels = null
+            selectedThirdPixels = null
             resetPixelSelectionTransform()
             invalidate(); onChanged?.invoke(); onHistoryAction?.invoke()
             return
@@ -6301,22 +6294,21 @@ class DrawingView(context: android.content.Context) : View(context) {
     }
 
     fun cancelSelection() {
-        selectedPixels?.let { pixels ->
-            val target = bitmapFor(frame)
-            val original = selectionOriginalBitmap
-            if (original != null) {
+        fun restoreLayerSelection(selection: Bitmap?, target: Bitmap?) {
+            if (selection == null) return
+            if (target != null) {
                 val restorePaint = Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC) }
-                Canvas(target).drawBitmap(original, selectionPixelBounds.left, selectionPixelBounds.top, restorePaint)
+                Canvas(target).drawBitmap(selection, selectionPixelBounds.left, selectionPixelBounds.top, restorePaint)
                 restorePaint.xfermode = null
-                original.recycle()
-                selectionOriginalBitmap = null
-            } else {
-                Canvas(target).drawBitmap(pixels, selectionPixelBounds.left, selectionPixelBounds.top, Paint(Paint.FILTER_BITMAP_FLAG))
             }
-            pixels.recycle()
-            selectedPixels = null
+            if (!selection.isRecycled) selection.recycle()
         }
-        selectionOriginalBitmap?.recycle(); selectionOriginalBitmap = null
+        restoreLayerSelection(selectedThirdPixels, if (selectedThirdPixels != null) thirdBitmapFor(frame, true) else null)
+        restoreLayerSelection(selectedBackgroundPixels, if (selectedBackgroundPixels != null) backgroundBitmapFor(frame, true) else null)
+        restoreLayerSelection(selectedPixels, if (selectedPixels != null) bitmapFor(frame) else null)
+        selectedPixels = null
+        selectedBackgroundPixels = null
+        selectedThirdPixels = null
         resetPixelSelectionTransform()
         selectionFrameBackup?.let { backup -> frames[frame] = cloneStrokes(backup) }
         selectedStrokes.clear()
@@ -6363,7 +6355,9 @@ class DrawingView(context: android.content.Context) : View(context) {
         onLassoStateChanged?.invoke(false)
         if (lassoPoints.size < 3) { lassoPoints.clear(); releaseInProgressSurface(); invalidate(); return }
         bakeLegacyFrame(frame)
-        val source = bitmapFor(frame)
+        val foregroundSource = bitmapFor(frame)
+        val backgroundSource = backgroundBitmapFor(frame, false)
+        val thirdSource = thirdBitmapFor(frame, false)
         val bounds = RectF(
             (lassoPoints.minOf { it.x } - 2f).coerceAtLeast(0f),
             (lassoPoints.minOf { it.y } - 2f).coerceAtLeast(0f),
@@ -6374,34 +6368,48 @@ class DrawingView(context: android.content.Context) : View(context) {
         val right = bounds.right.toInt(); val bottom = bounds.bottom.toInt()
         if (right <= left || bottom <= top) { lassoPoints.clear(); releaseInProgressSurface(); invalidate(); return }
         releaseInProgressSurface()
-        val selection = Bitmap.createBitmap(right-left, bottom-top, Bitmap.Config.ARGB_8888)
         val maskPath = Path().apply {
             moveTo(lassoPoints[0].x-left, lassoPoints[0].y-top)
             for (i in 1 until lassoPoints.size) lineTo(lassoPoints[i].x-left, lassoPoints[i].y-top)
             close()
         }
-        val selectionCanvas = Canvas(selection)
-        selectionCanvas.save()
-        selectionCanvas.clipPath(maskPath)
-        selectionCanvas.drawBitmap(source, -left.toFloat(), -top.toFloat(), Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
-        selectionCanvas.restore()
-        if (selection.width == 0 || selection.height == 0 || !selectionHasPixels(selection)) {
-            selection.recycle(); lassoPoints.clear(); releaseInProgressSurface(); invalidate(); return
+        fun extractLayer(source: Bitmap?): Bitmap? {
+            if (source == null) return null
+            val crop = Bitmap.createBitmap(right-left, bottom-top, Bitmap.Config.ARGB_8888)
+            val cropCanvas = Canvas(crop)
+            cropCanvas.save()
+            cropCanvas.clipPath(maskPath)
+            cropCanvas.drawBitmap(source, -left.toFloat(), -top.toFloat(),
+                Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+            cropCanvas.restore()
+            if (!selectionHasPixels(crop)) { crop.recycle(); return null }
+            return crop
         }
-        selectionOriginalBitmap?.recycle()
-        selectionOriginalBitmap = Bitmap.createBitmap(source, left, top, right - left, bottom - top)
-        val eraseCanvas = Canvas(source)
-        val clearPaint = Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR) }
-        eraseCanvas.save()
-        eraseCanvas.clipPath(Path().apply {
+        val foregroundSelection = extractLayer(foregroundSource)
+        val backgroundSelection = extractLayer(backgroundSource)
+        val thirdSelection = extractLayer(thirdSource)
+        if (foregroundSelection == null && backgroundSelection == null && thirdSelection == null) {
+            lassoPoints.clear(); releaseInProgressSurface(); invalidate(); return
+        }
+        val absoluteMaskPath = Path().apply {
             moveTo(lassoPoints[0].x, lassoPoints[0].y)
             for (i in 1 until lassoPoints.size) lineTo(lassoPoints[i].x, lassoPoints[i].y)
             close()
-        })
-        eraseCanvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
-        eraseCanvas.restore()
-        clearPaint.xfermode = null
-        selectedPixels = selection
+        }
+        fun clearSelectedArea(source: Bitmap?) {
+            if (source == null) return
+            val eraseCanvas = Canvas(source)
+            eraseCanvas.save()
+            eraseCanvas.clipPath(absoluteMaskPath)
+            eraseCanvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+            eraseCanvas.restore()
+        }
+        clearSelectedArea(foregroundSource)
+        clearSelectedArea(backgroundSource)
+        clearSelectedArea(thirdSource)
+        selectedPixels = foregroundSelection
+        selectedBackgroundPixels = backgroundSelection
+        selectedThirdPixels = thirdSelection
         releaseInProgressSurface()
         selectionPixelBounds = RectF(left.toFloat(), top.toFloat(), right.toFloat(), bottom.toFloat())
         selectionCenterX = selectionPixelBounds.centerX(); selectionCenterY = selectionPixelBounds.centerY()
