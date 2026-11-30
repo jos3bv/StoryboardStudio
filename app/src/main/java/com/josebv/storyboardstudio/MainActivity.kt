@@ -4896,6 +4896,13 @@ class DrawingView(context: android.content.Context) : View(context) {
         referenceCollageBaseFiles.remove(index)?.let { if (it.exists()) it.delete() }
         referenceCollageBaseBitmaps.remove(index)?.let { if (!it.isRecycled) it.recycle() }
     }
+    private fun shiftStoredCollageBaseFiles(mapIndex: (Int) -> Int?) {
+        val moved = mutableMapOf<Int, File>()
+        referenceCollageBaseFiles.forEach { (old, file) ->
+            mapIndex(old)?.let { moved[it] = file } ?: file.delete()
+        }
+        referenceCollageBaseFiles.clear(); referenceCollageBaseFiles.putAll(moved)
+    }
     private fun commitPendingReferenceImage(index: Int = frame) {
         val pending = referenceImageFor(index, false) ?: return
         val base = collageBaseFor(index, true)!!
@@ -5878,6 +5885,7 @@ class DrawingView(context: android.content.Context) : View(context) {
         }
         val sourceReferenceBitmap = referenceImageFor(source, createIfMissing = false)
             ?.copy(Bitmap.Config.ARGB_8888, true)
+        val sourceCollageBase = collageBaseFor(source, false)?.copy(Bitmap.Config.ARGB_8888, true)
         val sourceReferenceVisible = isReferenceImageVisible(source)
         val sourceReferenceOpacity = referenceImageOpacity(source)
         val sourceTransformX = referenceImageTransformXByFrame[source] ?: 0f
@@ -5895,6 +5903,7 @@ class DrawingView(context: android.content.Context) : View(context) {
         sourceBitmap?.let { frameBitmaps[target] = it }
         sourceBackgroundBitmap?.let { backgroundFrameBitmaps[target] = it }
         sourceBackgroundFile?.let { backgroundFrameBitmapFiles[target] = it }
+        sourceCollageBase?.let { referenceCollageBaseBitmaps[target] = it }
         sourceReferenceBitmap?.let {
             referenceFrameBitmaps[target] = it
             referenceImageVisibleByFrame[target] = sourceReferenceVisible
@@ -5936,6 +5945,10 @@ class DrawingView(context: android.content.Context) : View(context) {
         referenceFrameBitmaps.forEach { (k, v) -> shiftedReferenceBitmaps[if (k >= at) k + 1 else k] = v }
         referenceFrameBitmaps.clear(); referenceFrameBitmaps.putAll(shiftedReferenceBitmaps)
         shiftStoredReferenceImageFiles { old -> if (old >= at) old + 1 else old }
+        val shiftedCollageBases = mutableMapOf<Int, Bitmap>()
+        referenceCollageBaseBitmaps.forEach { (k, v) -> shiftedCollageBases[if (k >= at) k + 1 else k] = v }
+        referenceCollageBaseBitmaps.clear(); referenceCollageBaseBitmaps.putAll(shiftedCollageBases)
+        shiftStoredCollageBaseFiles { old -> if (old >= at) old + 1 else old }
         val shiftedReferenceVisibility = mutableMapOf<Int, Boolean>()
         referenceImageVisibleByFrame.forEach { (k, v) -> shiftedReferenceVisibility[if (k >= at) k + 1 else k] = v }
         referenceImageVisibleByFrame.clear(); referenceImageVisibleByFrame.putAll(shiftedReferenceVisibility)
@@ -5980,6 +5993,7 @@ class DrawingView(context: android.content.Context) : View(context) {
         deleteStoredFrame(index)
         deleteStoredBackgroundFrame(index)
         deleteStoredReferenceImage(index)
+        deleteCollageBase(index)
         referenceImageVisibleByFrame.remove(index)
         referenceImageOpacityByFrame.remove(index)
         referenceImageTransformXByFrame.remove(index)
@@ -5998,6 +6012,10 @@ class DrawingView(context: android.content.Context) : View(context) {
         referenceFrameBitmaps.forEach { (k, v) -> if (k != index) shiftedReferenceBitmaps[if (k > index) k - 1 else k] = v }
         referenceFrameBitmaps.clear(); referenceFrameBitmaps.putAll(shiftedReferenceBitmaps)
         shiftStoredReferenceImageFiles { old -> if (old == index) null else if (old > index) old - 1 else old }
+        val shiftedCollageBases = mutableMapOf<Int, Bitmap>()
+        referenceCollageBaseBitmaps.forEach { (k, v) -> if (k != index) shiftedCollageBases[if (k > index) k - 1 else k] = v }
+        referenceCollageBaseBitmaps.clear(); referenceCollageBaseBitmaps.putAll(shiftedCollageBases)
+        shiftStoredCollageBaseFiles { old -> if (old == index) null else if (old > index) old - 1 else old }
         val shiftedReferenceVisibility = mutableMapOf<Int, Boolean>()
         referenceImageVisibleByFrame.forEach { (k, v) -> if (k != index) shiftedReferenceVisibility[if (k > index) k - 1 else k] = v }
         referenceImageVisibleByFrame.clear(); referenceImageVisibleByFrame.putAll(shiftedReferenceVisibility)
@@ -6041,7 +6059,7 @@ class DrawingView(context: android.content.Context) : View(context) {
         if (from == to) return
         val allKeys = (frames.keys + frameBitmaps.keys + frameBitmapFiles.keys + backgroundFrameBitmaps.keys +
             backgroundFrameBitmapFiles.keys + thirdFrameBitmaps.keys + thirdFrameBitmapFiles.keys + thirdVisibleByFrame.keys + referenceFrameBitmaps.keys + referenceFrameBitmapFiles.keys +
-            referenceImageVisibleByFrame.keys + referenceImageOpacityByFrame.keys +
+            referenceCollageBaseBitmaps.keys + referenceCollageBaseFiles.keys + referenceImageVisibleByFrame.keys + referenceImageOpacityByFrame.keys +
             referenceImageTransformXByFrame.keys + referenceImageTransformYByFrame.keys +
             referenceImageTransformScaleByFrame.keys + referenceImageTransformRotationByFrame.keys + foregroundVisibleByFrame.keys +
             backgroundVisibleByFrame.keys + notes.keys +
@@ -6075,6 +6093,13 @@ class DrawingView(context: android.content.Context) : View(context) {
         }
         referenceFrameBitmaps.clear(); referenceFrameBitmaps.putAll(movedReferenceBitmaps)
         shiftStoredReferenceImageFiles { old -> when { old == from -> to; from < to && old in (from + 1)..to -> old - 1; from > to && old in to until from -> old + 1; else -> old } }
+        val movedCollageBases = mutableMapOf<Int, Bitmap>()
+        referenceCollageBaseBitmaps.forEach { (old, bmp) ->
+            val new = when { old == from -> to; from < to && old in (from + 1)..to -> old - 1; from > to && old in to until from -> old + 1; else -> old }
+            movedCollageBases[new] = bmp
+        }
+        referenceCollageBaseBitmaps.clear(); referenceCollageBaseBitmaps.putAll(movedCollageBases)
+        shiftStoredCollageBaseFiles { old -> when { old == from -> to; from < to && old in (from + 1)..to -> old - 1; from > to && old in to until from -> old + 1; else -> old } }
         val movedReferenceVisibility = mutableMapOf<Int, Boolean>()
         referenceImageVisibleByFrame.forEach { (old, value) ->
             val new = when { old == from -> to; from < to && old in (from + 1)..to -> old - 1; from > to && old in to until from -> old + 1; else -> old }
