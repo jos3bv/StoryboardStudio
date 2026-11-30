@@ -4912,7 +4912,7 @@ class DrawingView(context: android.content.Context) : View(context) {
         c.save()
         c.translate(960f + (referenceImageTransformXByFrame[index] ?: 0f), 540f + (referenceImageTransformYByFrame[index] ?: 0f))
         c.rotate(referenceImageTransformRotationByFrame[index] ?: 0f)
-        c.scale((referenceImageTransformScaleByFrame[index] ?: 1f).coerceIn(0.1f, 8f))
+        (referenceImageTransformScaleByFrame[index] ?: 1f).coerceIn(0.1f, 8f).let { scale -> c.scale(scale, scale) }
         c.translate(-960f, -540f)
         c.clipRect(0f, 0f, 1920f, 1080f)
         c.drawBitmap(pending, 0f, 0f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
