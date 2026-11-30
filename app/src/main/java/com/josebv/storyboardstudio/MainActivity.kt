@@ -4352,6 +4352,8 @@ class DrawingView(context: android.content.Context) : View(context) {
         val thirdFile: File?,
         val referenceScaled: Bitmap?,
         val referenceFile: File?,
+        val referenceBaseScaled: Bitmap?,
+        val referenceBaseFile: File?,
         val referenceVisible: Boolean,
         val referenceOpacity: Int,
         val referenceTransformX: Float,
@@ -4408,6 +4410,8 @@ class DrawingView(context: android.content.Context) : View(context) {
             thirdFile = if (thirdFrameBitmaps[index] == null) thirdFrameBitmapFiles[index] else null,
             referenceScaled = scaledPlaybackLayer(referenceMemory),
             referenceFile = if (referenceMemory == null) referenceFrameBitmapFiles[index] else null,
+            referenceBaseScaled = scaledPlaybackLayer(referenceCollageBaseBitmaps[index]?.takeIf { !it.isRecycled }),
+            referenceBaseFile = if (referenceCollageBaseBitmaps[index] == null) referenceCollageBaseFiles[index] else null,
             referenceVisible = referenceImageVisibleByFrame[index] ?: true,
             referenceOpacity = referenceImageOpacityByFrame[index] ?: 100,
             referenceTransformX = referenceImageTransformXByFrame[index] ?: 0f,
@@ -4437,12 +4441,16 @@ class DrawingView(context: android.content.Context) : View(context) {
         val canvas = Canvas(result)
         canvas.drawColor(source.paperColor)
         var decodedReference: Bitmap? = null
+        var decodedReferenceBase: Bitmap? = null
         var decodedBackground: Bitmap? = null
         var decodedThird: Bitmap? = null
         var decodedForeground: Bitmap? = null
         try {
             val reference = source.referenceScaled ?: decodePlaybackLayer(source.referenceFile).also {
                 decodedReference = it
+            }
+            val referenceBase = source.referenceBaseScaled ?: decodePlaybackLayer(source.referenceBaseFile).also {
+                decodedReferenceBase = it
             }
             val background = source.backgroundScaled ?: decodePlaybackLayer(source.backgroundFile).also { decodedBackground = it }
             val third = source.thirdScaled ?: decodePlaybackLayer(source.thirdFile).also { decodedThird = it }
@@ -4453,6 +4461,7 @@ class DrawingView(context: android.content.Context) : View(context) {
             val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
             if (source.referenceVisible && source.referenceOpacity > 0) {
                 paint.alpha = (source.referenceOpacity.coerceIn(0, 100) * 255 / 100)
+                referenceBase?.let { canvas.drawBitmap(it, null, destination, paint) }
                 reference?.let {
                     canvas.save()
                     canvas.translate(playbackPreviewWidth / 2f + source.referenceTransformX * 0.5f,
@@ -4481,7 +4490,9 @@ class DrawingView(context: android.content.Context) : View(context) {
             source.foregroundScaled?.takeIf { !it.isRecycled }?.recycle()
             source.backgroundScaled?.takeIf { !it.isRecycled }?.recycle()
             source.referenceScaled?.takeIf { !it.isRecycled }?.recycle()
+            source.referenceBaseScaled?.takeIf { !it.isRecycled }?.recycle()
             decodedReference?.takeIf { !it.isRecycled }?.recycle()
+            decodedReferenceBase?.takeIf { !it.isRecycled }?.recycle()
             decodedBackground?.takeIf { !it.isRecycled }?.recycle()
             decodedForeground?.takeIf { !it.isRecycled }?.recycle()
         }
