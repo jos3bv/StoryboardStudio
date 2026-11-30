@@ -1,4 +1,4 @@
-name: Build BV Storyboarder APK # release 0.9.104
+name: Build BV Storyboarder APK # release 0.9.105
 
 on:
   workflow_dispatch:
@@ -29,6 +29,7 @@ on:
       - feature/three-drawing-layers-transform-bounds-0.9.102
       - feature/reference-crop-live-third-layer-0.9.103
       - feature/lasso-multilayer-independent-tool-toggles-0.9.104
+      - feature/third-layer-live-preview-reference-collage-0.9.105
 
 permissions:
   contents: read
@@ -83,7 +84,7 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: BV-Storyboarder-0.9.104-debug
+          name: BV-Storyboarder-0.9.105-debug
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 30
