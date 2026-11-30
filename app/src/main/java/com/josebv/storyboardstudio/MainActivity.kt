@@ -5854,6 +5854,9 @@ class DrawingView(context: android.content.Context) : View(context) {
         deleteStoredBackgroundFrame(frame)
         deleteStoredReferenceImage(frame)
         deleteCollageBase(frame)
+        referenceTransformActive = false
+        referenceTransformIsNewImage = false
+        referenceTransformImageBounds = null
         referenceImageVisibleByFrame.remove(frame)
         referenceImageOpacityByFrame.remove(frame)
         referenceImageTransformXByFrame.remove(frame)
@@ -7455,6 +7458,9 @@ class DrawingView(context: android.content.Context) : View(context) {
         clearPlaybackPreviews()
         cancelSelection()
         frame = activeFrame.coerceAtLeast(0)
+        referenceTransformActive = false
+        referenceTransformIsNewImage = false
+        referenceTransformImageBounds = null
         frames.clear()
         frameBitmaps.values.forEach { if (!it.isRecycled) it.recycle() }
         frameBitmaps.clear()
