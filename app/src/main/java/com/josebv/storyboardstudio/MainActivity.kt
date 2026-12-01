@@ -1,6 +1,6 @@
 package com.josebv.storyboardstudio
 
-// BV Storyboarder 0.9.109 - unified toolbar and single-image transform workflow.
+// BV Storyboarder 0.9.110 - fix layer indexing across split, duplicate, delete and reorder.
 
 import android.graphics.RectF
 import com.caverock.androidsvg.SVG
@@ -5966,6 +5966,8 @@ class DrawingView(context: android.content.Context) : View(context) {
         bakeLegacyFrame(source)
         val sourceBitmap = bitmapFor(source).copy(Bitmap.Config.ARGB_8888, true)
         val sourceBackgroundBitmap = backgroundFrameBitmaps[source]?.takeIf { !it.isRecycled }?.copy(Bitmap.Config.ARGB_8888, true)
+        val sourceThirdBitmap = thirdBitmapFor(source, createIfMissing = false)?.copy(Bitmap.Config.ARGB_8888, true)
+        val sourceThirdVisible = thirdVisibleByFrame[source] ?: true
         val sourceBackgroundFile = backgroundFrameBitmapFiles[source]?.takeIf { it.isFile }?.let { sourceFile ->
             File(backgroundFrameBitmapDirectory, "background_duplicate_" + java.util.UUID.randomUUID() + ".png").also {
                 sourceFile.copyTo(it, overwrite = true)
@@ -5991,6 +5993,8 @@ class DrawingView(context: android.content.Context) : View(context) {
         sourceBitmap?.let { frameBitmaps[target] = it }
         sourceBackgroundBitmap?.let { backgroundFrameBitmaps[target] = it }
         sourceBackgroundFile?.let { backgroundFrameBitmapFiles[target] = it }
+        sourceThirdBitmap?.let { thirdFrameBitmaps[target] = it }
+        thirdVisibleByFrame[target] = sourceThirdVisible
         sourceCollageBase?.let { referenceCollageBaseBitmaps[target] = it }
         sourceReferenceBitmap?.let {
             referenceFrameBitmaps[target] = it
@@ -6029,6 +6033,13 @@ class DrawingView(context: android.content.Context) : View(context) {
         backgroundFrameBitmaps.forEach { (k, v) -> shiftedBackgroundBitmaps[if (k >= at) k + 1 else k] = v }
         backgroundFrameBitmaps.clear(); backgroundFrameBitmaps.putAll(shiftedBackgroundBitmaps)
         shiftStoredBackgroundFrameFiles { old -> if (old >= at) old + 1 else old }
+        val shiftedThirdBitmaps = mutableMapOf<Int, Bitmap>()
+        thirdFrameBitmaps.forEach { (k, v) -> shiftedThirdBitmaps[if (k >= at) k + 1 else k] = v }
+        thirdFrameBitmaps.clear(); thirdFrameBitmaps.putAll(shiftedThirdBitmaps)
+        shiftStoredThirdFrameFiles { old -> if (old >= at) old + 1 else old }
+        val shiftedThirdVisibility = mutableMapOf<Int, Boolean>()
+        thirdVisibleByFrame.forEach { (k, v) -> shiftedThirdVisibility[if (k >= at) k + 1 else k] = v }
+        thirdVisibleByFrame.clear(); thirdVisibleByFrame.putAll(shiftedThirdVisibility)
         val shiftedReferenceBitmaps = mutableMapOf<Int, Bitmap>()
         referenceFrameBitmaps.forEach { (k, v) -> shiftedReferenceBitmaps[if (k >= at) k + 1 else k] = v }
         referenceFrameBitmaps.clear(); referenceFrameBitmaps.putAll(shiftedReferenceBitmaps)
@@ -6080,6 +6091,7 @@ class DrawingView(context: android.content.Context) : View(context) {
         frames.putAll(newFrames)
         deleteStoredFrame(index)
         deleteStoredBackgroundFrame(index)
+        deleteStoredThirdFrame(index)
         deleteStoredReferenceImage(index)
         deleteCollageBase(index)
         referenceImageVisibleByFrame.remove(index)
@@ -6090,12 +6102,20 @@ class DrawingView(context: android.content.Context) : View(context) {
         referenceImageTransformRotationByFrame.remove(index)
         foregroundVisibleByFrame.remove(index)
         backgroundVisibleByFrame.remove(index)
+        thirdVisibleByFrame.remove(index)
         val shiftedBitmaps = mutableMapOf<Int, Bitmap>(); frameBitmaps.forEach { (k,v) -> shiftedBitmaps[if(k>index) k-1 else k]=v }; frameBitmaps.clear(); frameBitmaps.putAll(shiftedBitmaps)
         shiftStoredFrameFiles { old -> if (old == index) null else if (old > index) old - 1 else old }
         val shiftedBackgroundBitmaps = mutableMapOf<Int, Bitmap>()
         backgroundFrameBitmaps.forEach { (k, v) -> shiftedBackgroundBitmaps[if (k > index) k - 1 else k] = v }
         backgroundFrameBitmaps.clear(); backgroundFrameBitmaps.putAll(shiftedBackgroundBitmaps)
         shiftStoredBackgroundFrameFiles { old -> if (old == index) null else if (old > index) old - 1 else old }
+        val shiftedThirdBitmaps = mutableMapOf<Int, Bitmap>()
+        thirdFrameBitmaps.forEach { (k, v) -> if (k != index) shiftedThirdBitmaps[if (k > index) k - 1 else k] = v }
+        thirdFrameBitmaps.clear(); thirdFrameBitmaps.putAll(shiftedThirdBitmaps)
+        shiftStoredThirdFrameFiles { old -> if (old == index) null else if (old > index) old - 1 else old }
+        val shiftedThirdVisibility = mutableMapOf<Int, Boolean>()
+        thirdVisibleByFrame.forEach { (k, v) -> if (k != index) shiftedThirdVisibility[if (k > index) k - 1 else k] = v }
+        thirdVisibleByFrame.clear(); thirdVisibleByFrame.putAll(shiftedThirdVisibility)
         val shiftedReferenceBitmaps = mutableMapOf<Int, Bitmap>()
         referenceFrameBitmaps.forEach { (k, v) -> if (k != index) shiftedReferenceBitmaps[if (k > index) k - 1 else k] = v }
         referenceFrameBitmaps.clear(); referenceFrameBitmaps.putAll(shiftedReferenceBitmaps)
@@ -6174,6 +6194,19 @@ class DrawingView(context: android.content.Context) : View(context) {
         }
         backgroundFrameBitmaps.clear(); backgroundFrameBitmaps.putAll(movedBackgroundBitmaps)
         shiftStoredBackgroundFrameFiles { old -> when { old == from -> to; from < to && old in (from + 1)..to -> old - 1; from > to && old in to until from -> old + 1; else -> old } }
+        val movedThirdBitmaps = mutableMapOf<Int, Bitmap>()
+        thirdFrameBitmaps.forEach { (old, bmp) ->
+            val new = when { old == from -> to; from < to && old in (from + 1)..to -> old - 1; from > to && old in to until from -> old + 1; else -> old }
+            movedThirdBitmaps[new] = bmp
+        }
+        thirdFrameBitmaps.clear(); thirdFrameBitmaps.putAll(movedThirdBitmaps)
+        shiftStoredThirdFrameFiles { old -> when { old == from -> to; from < to && old in (from + 1)..to -> old - 1; from > to && old in to until from -> old + 1; else -> old } }
+        val movedThirdVisibility = mutableMapOf<Int, Boolean>()
+        thirdVisibleByFrame.forEach { (old, value) ->
+            val new = when { old == from -> to; from < to && old in (from + 1)..to -> old - 1; from > to && old in to until from -> old + 1; else -> old }
+            movedThirdVisibility[new] = value
+        }
+        thirdVisibleByFrame.clear(); thirdVisibleByFrame.putAll(movedThirdVisibility)
         val movedReferenceBitmaps = mutableMapOf<Int, Bitmap>()
         referenceFrameBitmaps.forEach { (old, bmp) ->
             val new = when { old == from -> to; from < to && old in (from + 1)..to -> old - 1; from > to && old in to until from -> old + 1; else -> old }
