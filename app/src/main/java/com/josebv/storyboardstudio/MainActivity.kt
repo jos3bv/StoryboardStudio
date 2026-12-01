@@ -5750,6 +5750,7 @@ class DrawingView(context: android.content.Context) : View(context) {
                 throw error
             }
             deleteStoredReferenceImage(frame)
+            deleteCollageBase(frame)
             referenceFrameBitmaps[frame] = transformed
             referenceImageOpacityByFrame[frame] = 100
             referenceImageTransformXByFrame[frame] = 0f
