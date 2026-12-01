@@ -112,7 +112,7 @@ class MainActivity : Activity() {
     private var versionAutosaveDirty = false
     private var versionAutosaveScheduled = false
     private var lastAutosaveChangeUptime = 0L
-    private val autosaveIdleDelayMs = 180_000L
+    private val autosaveIdleDelayMs = 5_000L
     private val autosaveVersionsDirectory by lazy { File(appStorageDirectory, "Autosave/Versions") }
     private var audioUri: Uri? = null
     private var audioDurationMs = 0
@@ -2890,7 +2890,7 @@ class MainActivity : Activity() {
         lastAutosaveChangeUptime = SystemClock.uptimeMillis()
 
         // Debounce both autosave paths from the latest edit. Drawing activity keeps
-        // postponing disk I/O; saving starts only after three full minutes without input.
+        // postponing disk I/O; saving starts only after five full seconds without input.
         handler.removeCallbacks(autosaveRunnable)
         handler.removeCallbacks(versionAutosaveRunnable)
         autosaveScheduled = true
