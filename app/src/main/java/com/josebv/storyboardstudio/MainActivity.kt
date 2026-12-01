@@ -99,13 +99,16 @@ class MainActivity : Activity() {
     private var sequencePlaying = false
     private var sequenceStartUptime = 0L
     private var sequenceStartPosition = 0
-    private val appStorageDirectory by lazy {
-        File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS), "BVStoryBoarder")
-    }
-    private val sessionFile by lazy { File(appStorageDirectory, "Autosave/session.sbd") }
-    private val sessionsDirectory by lazy { File(appStorageDirectory, "sessions") }
-    private val exportsDirectory by lazy { File(appStorageDirectory, "Exports/PNG") }
-    private val pdfDirectory by lazy { File(appStorageDirectory, "Exports/PDF") }
+    // Public Documents is preferred. If Android denies legacy storage access, switch
+    // to app-scoped Documents without preventing the editor from opening.
+    private var appStorageDirectoryOverride: File? = null
+    private val appStorageDirectory: File
+        get() = appStorageDirectoryOverride
+            ?: File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS), "BVStoryBoarder")
+    private val sessionFile: File get() = File(appStorageDirectory, "Autosave/session.sbd")
+    private val sessionsDirectory: File get() = File(appStorageDirectory, "sessions")
+    private val exportsDirectory: File get() = File(appStorageDirectory, "Exports/PNG")
+    private val pdfDirectory: File get() = File(appStorageDirectory, "Exports/PDF")
     private var restoringSession = false
     private var autosaveDirty = false
     private var autosaveScheduled = false
@@ -113,7 +116,7 @@ class MainActivity : Activity() {
     private var versionAutosaveScheduled = false
     private var lastAutosaveChangeUptime = 0L
     private val autosaveIdleDelayMs = 5_000L
-    private val autosaveVersionsDirectory by lazy { File(appStorageDirectory, "Autosave/Versions") }
+    private val autosaveVersionsDirectory: File get() = File(appStorageDirectory, "Autosave/Versions")
     private var audioUri: Uri? = null
     private var audioDurationMs = 0
     private var audioActionButton: View? = null
@@ -491,7 +494,13 @@ class MainActivity : Activity() {
             View.SYSTEM_UI_FLAG_FULLSCREEN or
             View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
             View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-        buildInterface()
+        try {
+            buildInterface()
+        } catch (error: Throwable) {
+            android.util.Log.e("StoryboardStudio", "Fatal error while creating the editor interface", error)
+            showStartupFailure(error)
+            return
+        }
         if (Build.VERSION.SDK_INT >= 23 && checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(android.Manifest.permission.WRITE_EXTERNAL_STORAGE), 910)
         } else {
@@ -500,16 +509,64 @@ class MainActivity : Activity() {
     }
 
     private fun initializeSessionStorage() {
-        prepareStorageFolders()
-        clearStaleHistoryFiles()
-        cacheDir.listFiles()?.filter {
-            it.isDirectory && (it.name.startsWith("session_unpack_") || it.name.startsWith("legacy_session_"))
-        }?.forEach { it.deleteRecursively() }
-        loadSession()
-        handler.removeCallbacks(autosaveRunnable)
-        handler.removeCallbacks(versionAutosaveRunnable)
-        versionAutosaveScheduled = false
-        versionAutosaveDirty = false
+        try {
+            prepareStorageFolders()
+        } catch (primaryError: Exception) {
+            android.util.Log.e("StoryboardStudio", "Public Documents storage unavailable; switching to app-scoped storage", primaryError)
+            appStorageDirectoryOverride = File(
+                getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS) ?: filesDir,
+                "BVStoryBoarder"
+            )
+            try {
+                prepareStorageFolders()
+                setStatus("Almacenamiento alternativo activado")
+            } catch (fallbackError: Exception) {
+                android.util.Log.e("StoryboardStudio", "App-scoped storage initialization failed", fallbackError)
+                setStatus("Error de almacenamiento: ${fallbackError.message}")
+                Toast.makeText(this, "No se pudo preparar el almacenamiento: ${fallbackError.message}", Toast.LENGTH_LONG).show()
+                return
+            }
+        }
+        try {
+            clearStaleHistoryFiles()
+            cacheDir.listFiles()?.filter {
+                it.isDirectory && (it.name.startsWith("session_unpack_") || it.name.startsWith("legacy_session_"))
+            }?.forEach { it.deleteRecursively() }
+            loadSession()
+            handler.removeCallbacks(autosaveRunnable)
+            handler.removeCallbacks(versionAutosaveRunnable)
+            versionAutosaveScheduled = false
+            versionAutosaveDirty = false
+        } catch (error: Exception) {
+            android.util.Log.e("StoryboardStudio", "Session startup recovery failed", error)
+            setStatus("Editor abierto, pero no se pudo recuperar el autoguardado: ${error.message}")
+            Toast.makeText(this, "No se pudo recuperar la sesión. El editor seguirá disponible.", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun showStartupFailure(error: Throwable) {
+        val details = error.stackTraceToString().take(6000)
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(24), dp(24), dp(24))
+            setBackgroundColor(Color.rgb(32, 32, 32))
+        }
+        root.addView(TextView(this).apply {
+            text = "No se pudo iniciar el editor"
+            textSize = 22f
+            setTextColor(Color.WHITE)
+        })
+        root.addView(TextView(this).apply {
+            text = "${error.javaClass.simpleName}: ${error.message ?: "sin detalle"}\n\n$details"
+            textSize = 12f
+            setTextColor(Color.LTGRAY)
+            setPadding(0, dp(16), 0, dp(16))
+        }, LinearLayout.LayoutParams(-1, 0, 1f))
+        root.addView(Button(this).apply {
+            text = "Reintentar"
+            setOnClickListener { recreate() }
+        })
+        setContentView(root)
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
@@ -518,8 +575,14 @@ class MainActivity : Activity() {
             if (grantResults.isNotEmpty() && grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED) {
                 initializeSessionStorage()
             } else {
-                setStatus("Se necesita permiso de almacenamiento para usar Documentos/BVStoryBoarder")
-                Toast.makeText(this, "Autoriza el almacenamiento para guardar sesiones en Documentos/BVStoryBoarder", Toast.LENGTH_LONG).show()
+                // Permission denial must not leave the editor uninitialized.
+                appStorageDirectoryOverride = File(
+                    getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS) ?: filesDir,
+                    "BVStoryBoarder"
+                )
+                initializeSessionStorage()
+                setStatus("Almacenamiento privado de la aplicación activo; no se concedió acceso a Documentos")
+                Toast.makeText(this, "La aplicación funcionará usando su carpeta privada porque no se concedió permiso de almacenamiento", Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -3248,7 +3311,7 @@ class MainActivity : Activity() {
             pdfDirectory
         ).forEach { directory ->
             if (!directory.exists() && !directory.mkdirs()) {
-                android.util.Log.w("StoryboardStudio", "Could not create folder: ${directory.absolutePath}")
+                throw java.io.IOException("No se pudo crear la carpeta: ${directory.absolutePath}")
             }
         }
     }
