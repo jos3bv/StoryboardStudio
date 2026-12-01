@@ -1,6 +1,6 @@
 package com.josebv.storyboardstudio
 
-// BV Storyboarder 0.9.106 - idle-aware autosave, toolbar SVG refresh and restored text tool.
+// BV Storyboarder 0.9.109 - unified toolbar and single-image transform workflow.
 
 import android.graphics.RectF
 import com.caverock.androidsvg.SVG
@@ -748,7 +748,7 @@ class MainActivity : Activity() {
 
         // Match the import-panel controls exactly: transparent button, pure icon image,
         // 34dp square touch target, with no added border, background, or decoration.
-        fun tool(iconName: String, description: String, iconSizeDp: Int = 32, action: () -> Unit): Button {
+        fun tool(iconName: String, description: String, iconSizeDp: Int = 28, action: () -> Unit): Button {
             val button = Button(this).apply {
                 text = ""
                 contentDescription = description
@@ -820,7 +820,7 @@ class MainActivity : Activity() {
         }
 
         fun addToolCell(row: LinearLayout, button: Button, widthDp: Int = 34) {
-            row.addView(button, LinearLayout.LayoutParams(dp(widthDp), dp(34)).apply {
+            row.addView(button, LinearLayout.LayoutParams(0, dp(34), 1f).apply {
                 setMargins(0, 0, dp(1), 0)
             })
         }
@@ -835,7 +835,7 @@ class MainActivity : Activity() {
             refreshActiveToolControls()
         }
         addToolCell(toolRow1, eraserToolButton!!)
-        addToolCell(toolRow1, tool("ic_clear", "Limpiar capa del lápiz", iconSizeDp = 32) {
+        addToolCell(toolRow1, tool("ic_clear", "Limpiar capa del lápiz") {
             drawing.clearForegroundLayer()
             updateLayerVisibilityControls()
             scheduleAutosave()
@@ -853,14 +853,13 @@ class MainActivity : Activity() {
             setStatus("Goma de fondo activa")
         }
         addToolCell(toolRow2, backgroundEraserToolButton!!)
-        addToolCell(toolRow2, tool("ic_clear", "Limpiar capa del fondo", iconSizeDp = 32) {
+        addToolCell(toolRow2, tool("ic_clear", "Limpiar capa del fondo") {
             drawing.clearBackgroundLayer()
             updateLayerVisibilityControls()
             scheduleAutosave()
         })
 
-        // Herramientas generales: todas usan la misma celda cuadrada de 34dp
-        // y el mismo tamaño de icono para mantener la alineación y evitar solapamientos.
+        // Herramientas generales: comparten una única fila y celdas del mismo ancho.
         pressureToolButton = tool("ic_pressure", "Presión del lápiz", iconSizeDp = 28) {
             drawing.configureBrush(
                 drawing.activeBrushSize(),
@@ -872,20 +871,20 @@ class MainActivity : Activity() {
             scheduleAutosave()
         }
         addToolCell(toolRow4, pressureToolButton!!)
-        lassoToolButton = tool("ic_lasso", "Selección tipo lazo", iconSizeDp = 28) {
+        lassoToolButton = tool("ic_lasso", "Selección tipo lazo") {
             drawing.startLassoSelection()
             selectionActionsView?.visibility = View.VISIBLE
             updateModeToolAlpha(lassoActive = true)
         }
         addToolCell(toolRow4, lassoToolButton!!)
-        eyedropperToolButton = tool("ic_eyedropper_custom", "Cuentagotas", iconSizeDp = 28) {
+        eyedropperToolButton = tool("ic_eyedropper_custom", "Cuentagotas") {
             drawing.activateEyedropper()
             updateActiveToolButton()
             setStatus("Toca el lienzo para capturar un color")
         }
         addToolCell(toolRow4, eyedropperToolButton!!)
-        addToolCell(toolRow5, tool("ic_text", "Texto del plano", iconSizeDp = 28) { addTextNote() })
-        addToolCell(toolRow5, tool("ic_import_srt", "Importar archivo SRT", iconSizeDp = 28) { chooseSrt() })
+        addToolCell(toolRow4, tool("ic_import_srt", "Importar archivo SRT") { chooseSrt() })
+        addToolCell(toolRow4, tool("ic_text", "Texto del plano") { addTextNote() })
         toolButtons.forEach { button ->
             button.tag = false
             button.compoundDrawables.getOrNull(1)?.alpha = 128
@@ -893,29 +892,17 @@ class MainActivity : Activity() {
         updateActiveToolButton()
         updateModeToolAlpha()
 
-        // A Dibujar: tres filas, una por capa.
+        // Un solo bloque de lápices y herramientas, sin encabezado ni separadores.
         toolsGrid.addView(toolRow1, LinearLayout.LayoutParams(-1, dp(34)))
         toolsGrid.addView(toolRow2, LinearLayout.LayoutParams(-1, dp(34)))
         thirdPencilToolButton = tool("ic_pencil_3", "Lápiz capa 3") { drawing.setThirdPencil(true); refreshActiveToolControls(); setStatus("Lápiz de la capa 3 activo") }
         addToolCell(toolRow3, thirdPencilToolButton!!)
         thirdEraserToolButton = tool("ic_eraser_3", "Goma capa 3") { drawing.setThirdEraser(true); refreshActiveToolControls(); setStatus("Goma de la capa 3 activa") }
         addToolCell(toolRow3, thirdEraserToolButton!!)
-        addToolCell(toolRow3, tool("ic_clear", "Limpiar capa 3", iconSizeDp = 32) { drawing.clearThirdLayer(); updateLayerVisibilityControls(); scheduleAutosave() })
+        addToolCell(toolRow3, tool("ic_clear", "Limpiar capa 3") { drawing.clearThirdLayer(); updateLayerVisibilityControls(); scheduleAutosave() })
         toolsGrid.addView(toolRow3, LinearLayout.LayoutParams(-1, dp(34)))
-        addToolLabel(sideContent, "A Dibujar")
-        sideContent.addView(toolsGrid, LinearLayout.LayoutParams(-1, dp(102)))
-
-        val secondaryToolsGrid = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setPadding(0, 0, 0, 0)
-            clipChildren = false
-            clipToPadding = false
-            addView(toolRow4, LinearLayout.LayoutParams(-1, dp(34)))
-            addView(toolRow5, LinearLayout.LayoutParams(-1, dp(34)))
-        }
-        addToolLabel(sideContent, "B Herramientas")
-        sideContent.addView(secondaryToolsGrid, LinearLayout.LayoutParams(-1, dp(68)))
+        toolsGrid.addView(toolRow4, LinearLayout.LayoutParams(-1, dp(34)))
+        sideContent.addView(toolsGrid, LinearLayout.LayoutParams(-1, dp(136)))
 
         val importLabel = TextView(this).apply {
             text = "Imagen"
@@ -934,7 +921,7 @@ class MainActivity : Activity() {
             elevation = 0f
             stateListAnimator = null
             tag = true
-            setButtonIcon(this, "ic_visibility_custom", 32)
+            setButtonIcon(this, "ic_visibility_custom", 28)
             setOnClickListener { action() }
         }
         foregroundVisibilityButton = layerEyeButton("Ocultar trazo de lápiz") {
@@ -952,7 +939,7 @@ class MainActivity : Activity() {
         thirdVisibilityButton = layerEyeButton("Ocultar tercera capa") { drawing.toggleThirdVisibility(); updateLayerVisibilityControls(); scheduleAutosave() }
         addToolCell(toolRow3, thirdVisibilityButton!!)
 
-        importLabel.text = "C Imagen"
+        importLabel.text = "Imagen"
         sideContent.addView(importLabel, LinearLayout.LayoutParams(-1, dp(25)).apply {
             setMargins(0, dp(10), 0, 0)
         })
@@ -996,7 +983,7 @@ class MainActivity : Activity() {
             setPadding(0,0,0,0); minWidth=0; minimumWidth=0; minHeight=0; minimumHeight=0
             background = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
             elevation=0f; stateListAnimator=null
-            setButtonIcon(this, "ic_adjust_image", 32)
+            setButtonIcon(this, "ic_adjust_image", 28)
             setOnClickListener {
                 if (drawing.beginReferenceImageTransform()) {
                     referenceTransformActions?.visibility = View.VISIBLE
@@ -1030,7 +1017,7 @@ class MainActivity : Activity() {
             setOnClickListener {
                 drawing.confirmReferenceImageTransform()
                 transformActions.visibility = View.GONE
-                referenceImageTransformButton?.let { setButtonIcon(it, "ic_adjust_image", 32) }
+                referenceImageTransformButton?.let { setButtonIcon(it, "ic_adjust_image", 28) }
                 referenceImageTransformButton?.isEnabled = drawing.hasPendingReferenceImage()
                 referenceImageOpacitySlider?.isEnabled = drawing.hasReferenceImage()
                 updateReferenceImageControls()
@@ -1041,7 +1028,7 @@ class MainActivity : Activity() {
             setOnClickListener {
                 drawing.cancelReferenceImageTransform()
                 transformActions.visibility = View.GONE
-                referenceImageTransformButton?.let { setButtonIcon(it, "ic_adjust_image", 32) }
+                referenceImageTransformButton?.let { setButtonIcon(it, "ic_adjust_image", 28) }
                 referenceImageTransformButton?.isEnabled = true
                 updateReferenceImageControls()
                 referenceImageOpacitySlider?.isEnabled = drawing.hasReferenceImage()
@@ -1096,7 +1083,7 @@ class MainActivity : Activity() {
         val exportSpacer = View(this)
         sideContent.addView(exportSpacer, LinearLayout.LayoutParams(1, 0, 0.35f))
         val exportLabel = TextView(this).apply {
-            text = "D Exportar"
+            text = "Exportar"
             setTextColor(Color.LTGRAY)
             textSize = 12f
             gravity = Gravity.CENTER
@@ -1125,11 +1112,11 @@ class MainActivity : Activity() {
                 stateListAnimator = null
                 setPadding(0, 0, 0, 0)
                 setOnClickListener { action() }
-                setButtonIcon(this, iconName, 40)
+                setButtonIcon(this, iconName, 28)
                 tag = false
                 compoundDrawables.getOrNull(1)?.alpha = 128
             }
-            exports.addView(b, LinearLayout.LayoutParams(dp(40), dp(40)).apply {
+            exports.addView(b, LinearLayout.LayoutParams(dp(34), dp(34)).apply {
                 setMargins(0, 0, dp(1), 0)
             })
         }
@@ -5740,8 +5727,38 @@ class DrawingView(context: android.content.Context) : View(context) {
     }
     fun confirmReferenceImageTransform() {
         if (!referenceTransformActive) return
-        commitPendingReferenceImage(frame)
-        referenceTransformActive = false; referenceTransformIsNewImage = false
+        val source = referenceImageFor(frame, false)
+        if (source != null) {
+            // Keep the imported image as one independent layer; do not merge it
+            // into a collage/background bitmap when applying the transform.
+            val scale = (referenceImageTransformScaleByFrame[frame] ?: 1f).coerceIn(0.1f, 8f)
+            val transformed = Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888)
+            try {
+                val canvas = Canvas(transformed)
+                canvas.save()
+                canvas.translate(960f + (referenceImageTransformXByFrame[frame] ?: 0f),
+                    540f + (referenceImageTransformYByFrame[frame] ?: 0f))
+                canvas.rotate(referenceImageTransformRotationByFrame[frame] ?: 0f)
+                canvas.scale(scale, scale)
+                canvas.translate(-960f, -540f)
+                canvas.drawBitmap(source, 0f, 0f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+                    alpha = (referenceImageOpacityByFrame[frame] ?: 100).coerceIn(0, 100) * 255 / 100
+                })
+                canvas.restore()
+            } catch (error: Exception) {
+                transformed.recycle()
+                throw error
+            }
+            deleteStoredReferenceImage(frame)
+            referenceFrameBitmaps[frame] = transformed
+            referenceImageOpacityByFrame[frame] = 100
+            referenceImageTransformXByFrame[frame] = 0f
+            referenceImageTransformYByFrame[frame] = 0f
+            referenceImageTransformScaleByFrame[frame] = 1f
+            referenceImageTransformRotationByFrame[frame] = 0f
+        }
+        referenceTransformActive = false
+        referenceTransformIsNewImage = false
         referenceTransformImageBounds = null
         invalidatePlaybackPreview(frame); invalidate(); onChanged?.invoke(); onHistoryAction?.invoke()
     }
@@ -5808,8 +5825,9 @@ class DrawingView(context: android.content.Context) : View(context) {
             if (!bitmap.isRecycled) bitmap.recycle()
         }
 
-        if (referenceTransformActive) confirmReferenceImageTransform() else commitPendingReferenceImage(frame)
+        if (referenceTransformActive) cancelReferenceImageTransform()
         deleteStoredReferenceImage(frame)
+        deleteCollageBase(frame)
         referenceFrameBitmaps[frame] = replacement
         referenceImageVisibleByFrame[frame] = true
         referenceImageOpacityByFrame[frame] = 100
