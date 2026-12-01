@@ -2,6 +2,8 @@ package com.josebv.storyboardstudio
 
 // BV Storyboarder 0.9.106 - idle-aware autosave, toolbar SVG refresh and restored text tool.
 
+import android.graphics.RectF
+import com.caverock.androidsvg.SVG
 import android.app.Activity
 import android.app.AlertDialog
 import android.app.Dialog
@@ -112,6 +114,7 @@ class MainActivity : Activity() {
     private var versionAutosaveDirty = false
     private var versionAutosaveScheduled = false
     private var lastAutosaveChangeUptime = 0L
+    private val autosaveIntervalMs = 180_000L
     private val autosaveIdleDelayMs = 5_000L
     private val autosaveVersionsDirectory by lazy { File(appStorageDirectory, "Autosave/Versions") }
     private var audioUri: Uri? = null
@@ -866,21 +869,21 @@ class MainActivity : Activity() {
             setStatus(if (drawing.pressureEnabled()) "Presión activada" else "Presión desactivada")
             scheduleAutosave()
         }
-        addToolCell(toolRow4, pressureToolButton!!)
+        addToolCell(toolRow4, pressureToolButton!!, 26)
         lassoToolButton = tool("ic_lasso", "Selección tipo lazo", iconSizeDp = 32) {
             drawing.startLassoSelection()
             selectionActionsView?.visibility = View.VISIBLE
             updateModeToolAlpha(lassoActive = true)
         }
-        addToolCell(toolRow4, lassoToolButton!!)
+        addToolCell(toolRow4, lassoToolButton!!, 26)
         eyedropperToolButton = tool("ic_eyedropper_custom", "Cuentagotas") {
             drawing.activateEyedropper()
             updateActiveToolButton()
             setStatus("Toca el lienzo para capturar un color")
         }
-        addToolCell(toolRow4, eyedropperToolButton!!)
-        addToolCell(toolRow4, tool("ic_text", "Texto del plano", iconSizeDp = 32) { addTextNote() })
-        addToolCell(toolRow5, tool("ic_import_srt", "Importar archivo SRT", iconSizeDp = 32) { chooseSrt() })
+        addToolCell(toolRow4, eyedropperToolButton!!, 26)
+        addToolCell(toolRow4, tool("ic_text", "Texto del plano", iconSizeDp = 28) { addTextNote() }, 26)
+        addToolCell(toolRow4, tool("ic_import_srt", "Importar archivo SRT", iconSizeDp = 28) { chooseSrt() }, 26)
         toolButtons.forEach { button ->
             button.tag = false
             button.compoundDrawables.getOrNull(1)?.alpha = 128
@@ -897,8 +900,9 @@ class MainActivity : Activity() {
         addToolCell(toolRow3, thirdEraserToolButton!!)
         addToolCell(toolRow3, tool("ic_clear", "Limpiar capa 3", iconSizeDp = 32) { drawing.clearThirdLayer(); updateLayerVisibilityControls(); scheduleAutosave() })
         toolsGrid.addView(toolRow3, LinearLayout.LayoutParams(-1, dp(34)))
+        toolsGrid.addView(toolRow4, LinearLayout.LayoutParams(-1, dp(34)))
         addToolLabel(sideContent, "A Dibujar")
-        sideContent.addView(toolsGrid, LinearLayout.LayoutParams(-1, dp(102)))
+        sideContent.addView(toolsGrid, LinearLayout.LayoutParams(-1, dp(136)))
 
         val importLabel = TextView(this).apply {
             text = "Imagen"
@@ -935,18 +939,7 @@ class MainActivity : Activity() {
         thirdVisibilityButton = layerEyeButton("Ocultar tercera capa") { drawing.toggleThirdVisibility(); updateLayerVisibilityControls(); scheduleAutosave() }
         addToolCell(toolRow3, thirdVisibilityButton!!)
 
-        addToolLabel(sideContent, "B Herramientas")
-        val secondaryToolsGrid = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setPadding(0, 0, 0, 0)
-            clipChildren = false
-            clipToPadding = false
-        }
-        secondaryToolsGrid.addView(toolRow4, LinearLayout.LayoutParams(-1, dp(34)))
-        secondaryToolsGrid.addView(toolRow5, LinearLayout.LayoutParams(-1, dp(34)))
-        sideContent.addView(secondaryToolsGrid, LinearLayout.LayoutParams(-1, dp(68)))
-        importLabel.text = "C Imagen"
+        importLabel.text = "B Imagen"
         sideContent.addView(importLabel, LinearLayout.LayoutParams(-1, dp(25)).apply {
             setMargins(0, dp(10), 0, 0)
         })
@@ -1090,7 +1083,7 @@ class MainActivity : Activity() {
         val exportSpacer = View(this)
         sideContent.addView(exportSpacer, LinearLayout.LayoutParams(1, 0, 0.35f))
         val exportLabel = TextView(this).apply {
-            text = "D Exportar"
+            text = "C Exportar"
             setTextColor(Color.LTGRAY)
             textSize = 12f
             gravity = Gravity.CENTER
@@ -1471,17 +1464,46 @@ class MainActivity : Activity() {
         showPanelsButton?.let { CanvasFullscreenControls.updateToggleIcon(this, it, enabled) }
     }
 
+    private val svgIconBitmapCache = mutableMapOf<String, Bitmap>()
+
+    private fun loadSvgIconBitmap(assetName: String, size: Int): Bitmap? {
+        val key = "$assetName@$size"
+        svgIconBitmapCache[key]?.let { return it }
+        return try {
+            val svg = SVG.getFromAsset(assets, "tool-icons/$assetName")
+            val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bitmap)
+            svg.renderToCanvas(canvas, RectF(0f, 0f, size.toFloat(), size.toFloat()))
+            svgIconBitmapCache[key] = bitmap
+            bitmap
+        } catch (error: Exception) {
+            android.util.Log.e("StoryboardStudio", "Could not render SVG icon $assetName", error)
+            null
+        }
+    }
+
     private fun setButtonIcon(button: Button, drawableName: String, sizeDp: Int = 30, transparent: Boolean = true) {
-        val resourceId = resources.getIdentifier(drawableName, "drawable", packageName)
-        if (resourceId == 0) return
         val size = dp(sizeDp)
-        val sourceDrawable = if (Build.VERSION.SDK_INT >= 21) {
+        val svgAsset = when (drawableName) {
+            "ic_pencil_2" -> "lapiz_2.svg"
+            "ic_eraser_2" -> "goma_2.svg"
+            "ic_pencil_3" -> "lapiz_3.svg"
+            "ic_eraser_3" -> "goma_3.svg"
+            "ic_eyedropper_custom" -> "cuenta_gotas.svg"
+            "ic_visibility_custom" -> "visibilidad.svg"
+            "ic_adjust_image" -> "ajustar.svg"
+            else -> null
+        }
+        val svgBitmap = svgAsset?.let { loadSvgIconBitmap(it, size) }
+        val resourceId = resources.getIdentifier(drawableName, "drawable", packageName)
+        if (svgBitmap == null && resourceId == 0) return
+        val sourceDrawable = if (svgBitmap == null && Build.VERSION.SDK_INT >= 21) {
             resources.getDrawable(resourceId, theme)
         } else {
             @Suppress("DEPRECATION")
             resources.getDrawable(resourceId)
         }
-        val bitmap = if (sourceDrawable is android.graphics.drawable.BitmapDrawable) {
+        val bitmap = svgBitmap ?: if (sourceDrawable is android.graphics.drawable.BitmapDrawable) {
             Bitmap.createScaledBitmap(sourceDrawable.bitmap, size, size, true)
         } else {
             Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888).also { target ->
@@ -2889,14 +2911,16 @@ class MainActivity : Activity() {
         versionAutosaveDirty = true
         lastAutosaveChangeUptime = SystemClock.uptimeMillis()
 
-        // Debounce both autosave paths from the latest edit. Drawing activity keeps
-        // postponing disk I/O; saving starts only after five full seconds without input.
-        handler.removeCallbacks(autosaveRunnable)
-        handler.removeCallbacks(versionAutosaveRunnable)
-        autosaveScheduled = true
-        versionAutosaveScheduled = true
-        handler.postDelayed(autosaveRunnable, autosaveIdleDelayMs)
-        handler.postDelayed(versionAutosaveRunnable, autosaveIdleDelayMs)
+        // The 180-second interval starts with the first unsaved change and is not
+        // reset by drawing. When due, saving waits for five continuous idle seconds.
+        if (!autosaveScheduled) {
+            autosaveScheduled = true
+            handler.postDelayed(autosaveRunnable, autosaveIntervalMs)
+        }
+        if (!versionAutosaveScheduled) {
+            versionAutosaveScheduled = true
+            handler.postDelayed(versionAutosaveRunnable, autosaveIntervalMs)
+        }
     }
 
     private val autosaveRunnable = object : Runnable {

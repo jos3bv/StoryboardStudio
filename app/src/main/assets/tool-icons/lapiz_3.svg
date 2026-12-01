@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg id="Capa_2" data-name="Capa 2" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 55 55">
+  <defs>
+    <style>
+      .cls-1 {
+        fill: #b4b4b4;
+      }
+
+      .cls-2 {
+        fill: #424242;
+      }
+    </style>
+  </defs>
+  <g id="BV_StoryboardStudio" data-name="BV&amp;apos;StoryboardStudio">
+    <g>
+      <g>
+        <g>
+          <rect class="cls-2" x=".5" y=".5" width="54" height="54"/>
+          <path class="cls-1" d="M55,55H0V0h55V55ZM1,54h53V1H1V54Z"/>
+        </g>
+        <polygon class="cls-1" points="38.16 31.27 31.27 38.16 39.85 39.85 38.16 31.27"/>
+        <rect class="cls-1" x="21.18" y="15.86" width="10.63" height="21.26" transform="translate(-10.97 26.49) rotate(-45)"/>
+      </g>
+      <path class="cls-1" d="M47.59,47.59h-2.5v-1h1.5v-.22h1V47.59ZM43.09,47.59h-2v-1h2V47.59ZM39.09,47.59h-2v-1h2V47.59ZM35.09,47.59h-2v-1h2V47.59ZM31.09,47.59h-2v-1h2V47.59ZM27.09,47.59h-2v-1h2V47.59ZM23.09,47.59h-2v-1h2V47.59ZM19.09,47.59h-2v-1h2V47.59ZM15.09,47.59h-2v-1h2V47.59ZM11.09,47.59h-2v-1h2V47.59ZM8.41,46.27h-1v-2h1V46.27ZM47.59,44.37h-1v-2h1V44.37ZM8.41,42.27h-1v-2h1V42.27ZM47.59,40.37h-1v-2h1V40.37ZM8.41,38.27h-1v-2h1V38.27ZM47.59,36.37h-1v-2h1V36.37ZM8.41,34.27h-1v-2h1V34.27ZM47.59,32.37h-1v-2h1V32.37ZM8.41,30.27h-1v-2h1V30.27ZM47.59,28.37h-1v-2h1V28.37ZM8.41,26.27h-1v-2h1V26.27ZM47.59,24.37h-1v-2h1V24.37ZM8.41,22.27h-1v-2h1V22.27ZM47.59,20.37h-1v-2h1V20.37ZM8.41,18.27h-1v-2h1V18.27ZM47.59,16.37h-1v-2h1V16.37ZM8.41,14.27h-1v-2h1V14.27ZM47.59,12.37h-1v-2h1V12.37ZM8.41,10.27h-1v-2h1V10.27ZM47.09,8.41h-1.54v-1h2.04v.96L47.09,8.41ZM43.55,8.41h-2v-1h2V8.41ZM39.55,8.41h-2v-1h2V8.41ZM35.55,8.41h-2v-1h2V8.41ZM31.55,8.41h-2v-1h2V8.41ZM27.55,8.41h-2v-1h2V8.41ZM23.55,8.41h-2v-1h2V8.41ZM19.55,8.41h-2v-1h2V8.41ZM15.55,8.41h-2v-1h2V8.41ZM11.55,8.41h-2v-1h2V8.41Z"/>
+    </g>
+  </g>
+</svg>
