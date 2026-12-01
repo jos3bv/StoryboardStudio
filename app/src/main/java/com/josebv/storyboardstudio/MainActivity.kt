@@ -1,6 +1,6 @@
 package com.josebv.storyboardstudio
 
-// BV Storyboarder 0.9.105 - third-layer preview and cumulative reference collage.
+// BV Storyboarder 0.9.106 - idle-aware autosave, toolbar SVG refresh and restored text tool.
 
 import android.app.Activity
 import android.app.AlertDialog
@@ -112,6 +112,7 @@ class MainActivity : Activity() {
     private var versionAutosaveDirty = false
     private var versionAutosaveScheduled = false
     private var lastAutosaveChangeUptime = 0L
+    private val autosaveIdleDelayMs = 180_000L
     private val autosaveVersionsDirectory by lazy { File(appStorageDirectory, "Autosave/Versions") }
     private var audioUri: Uri? = null
     private var audioDurationMs = 0
@@ -807,6 +808,13 @@ class MainActivity : Activity() {
             clipChildren = false
             clipToPadding = false
         }
+        val toolRow5 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, 0)
+            clipChildren = false
+            clipToPadding = false
+        }
 
         fun addToolCell(row: LinearLayout, button: Button, widthDp: Int = 34) {
             row.addView(button, LinearLayout.LayoutParams(dp(widthDp), dp(34)).apply {
@@ -830,13 +838,13 @@ class MainActivity : Activity() {
             scheduleAutosave()
         })
 
-        backgroundPencilToolButton = tool("ic_pencil", "Lápiz de fondo") {
+        backgroundPencilToolButton = tool("ic_pencil_2", "Lápiz de fondo") {
             drawing.setBackgroundPencil(true)
             refreshActiveToolControls()
             setStatus("Lápiz de fondo activo")
         }
         addToolCell(toolRow2, backgroundPencilToolButton!!)
-        backgroundEraserToolButton = tool("ic_eraser", "Goma de fondo") {
+        backgroundEraserToolButton = tool("ic_eraser_2", "Goma de fondo") {
             drawing.setBackgroundEraser(true)
             refreshActiveToolControls()
             setStatus("Goma de fondo activa")
@@ -865,13 +873,14 @@ class MainActivity : Activity() {
             updateModeToolAlpha(lassoActive = true)
         }
         addToolCell(toolRow4, lassoToolButton!!)
-        eyedropperToolButton = tool("ic_eyedropper", "Cuentagotas") {
+        eyedropperToolButton = tool("ic_eyedropper_custom", "Cuentagotas") {
             drawing.activateEyedropper()
             updateActiveToolButton()
             setStatus("Toca el lienzo para capturar un color")
         }
         addToolCell(toolRow4, eyedropperToolButton!!)
-        addToolCell(toolRow4, tool("ic_import_srt", "Importar archivo SRT", iconSizeDp = 32) { chooseSrt() })
+        addToolCell(toolRow4, tool("ic_text", "Texto del plano", iconSizeDp = 32) { addTextNote() })
+        addToolCell(toolRow5, tool("ic_import_srt", "Importar archivo SRT", iconSizeDp = 32) { chooseSrt() })
         toolButtons.forEach { button ->
             button.tag = false
             button.compoundDrawables.getOrNull(1)?.alpha = 128
@@ -882,14 +891,14 @@ class MainActivity : Activity() {
         // Tool buttons are flush: row height matches button height exactly, with no hidden vertical gap.
         toolsGrid.addView(toolRow1, LinearLayout.LayoutParams(-1, dp(34)))
         toolsGrid.addView(toolRow2, LinearLayout.LayoutParams(-1, dp(34)))
-        thirdPencilToolButton = tool("ic_pencil", "Lápiz capa 3") { drawing.setThirdPencil(true); refreshActiveToolControls(); setStatus("Lápiz de la capa 3 activo") }
+        thirdPencilToolButton = tool("ic_pencil_3", "Lápiz capa 3") { drawing.setThirdPencil(true); refreshActiveToolControls(); setStatus("Lápiz de la capa 3 activo") }
         addToolCell(toolRow3, thirdPencilToolButton!!)
-        thirdEraserToolButton = tool("ic_eraser", "Goma capa 3") { drawing.setThirdEraser(true); refreshActiveToolControls(); setStatus("Goma de la capa 3 activa") }
+        thirdEraserToolButton = tool("ic_eraser_3", "Goma capa 3") { drawing.setThirdEraser(true); refreshActiveToolControls(); setStatus("Goma de la capa 3 activa") }
         addToolCell(toolRow3, thirdEraserToolButton!!)
         addToolCell(toolRow3, tool("ic_clear", "Limpiar capa 3", iconSizeDp = 32) { drawing.clearThirdLayer(); updateLayerVisibilityControls(); scheduleAutosave() })
         toolsGrid.addView(toolRow3, LinearLayout.LayoutParams(-1, dp(34)))
-        toolsGrid.addView(toolRow4, LinearLayout.LayoutParams(-1, dp(34)))
-        sideContent.addView(toolsGrid, LinearLayout.LayoutParams(-1, dp(136)))
+        addToolLabel(sideContent, "A Dibujar")
+        sideContent.addView(toolsGrid, LinearLayout.LayoutParams(-1, dp(102)))
 
         val importLabel = TextView(this).apply {
             text = "Imagen"
@@ -897,9 +906,6 @@ class MainActivity : Activity() {
             textSize = 12f
             gravity = Gravity.CENTER
         }
-        sideContent.addView(importLabel, LinearLayout.LayoutParams(-1, dp(25)).apply {
-            setMargins(0, dp(10), 0, 0)
-        })
         fun layerEyeButton(description: String, action: () -> Unit): Button = Button(this).apply {
             text = ""
             contentDescription = description
@@ -911,7 +917,7 @@ class MainActivity : Activity() {
             elevation = 0f
             stateListAnimator = null
             tag = true
-            setButtonIcon(this, "ic_visibility_square", 32)
+            setButtonIcon(this, "ic_visibility_custom", 32)
             setOnClickListener { action() }
         }
         foregroundVisibilityButton = layerEyeButton("Ocultar trazo de lápiz") {
@@ -928,6 +934,22 @@ class MainActivity : Activity() {
         addToolCell(toolRow2, backgroundVisibilityButton!!)
         thirdVisibilityButton = layerEyeButton("Ocultar tercera capa") { drawing.toggleThirdVisibility(); updateLayerVisibilityControls(); scheduleAutosave() }
         addToolCell(toolRow3, thirdVisibilityButton!!)
+
+        addToolLabel(sideContent, "B Herramientas")
+        val secondaryToolsGrid = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, 0)
+            clipChildren = false
+            clipToPadding = false
+        }
+        secondaryToolsGrid.addView(toolRow4, LinearLayout.LayoutParams(-1, dp(34)))
+        secondaryToolsGrid.addView(toolRow5, LinearLayout.LayoutParams(-1, dp(34)))
+        sideContent.addView(secondaryToolsGrid, LinearLayout.LayoutParams(-1, dp(68)))
+        importLabel.text = "C Imagen"
+        sideContent.addView(importLabel, LinearLayout.LayoutParams(-1, dp(25)).apply {
+            setMargins(0, dp(10), 0, 0)
+        })
 
         val imports = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -968,13 +990,12 @@ class MainActivity : Activity() {
             setPadding(0,0,0,0); minWidth=0; minimumWidth=0; minHeight=0; minimumHeight=0
             background = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
             elevation=0f; stateListAnimator=null
-            CanvasFullscreenControls.updateToggleIcon(this@MainActivity, this, false)
+            setButtonIcon(this, "ic_adjust_image", 32)
             setOnClickListener {
                 if (drawing.beginReferenceImageTransform()) {
                     referenceTransformActions?.visibility = View.VISIBLE
                     referenceImageOpacitySlider?.isEnabled = false
                     referenceImageTransformButton?.isEnabled = false
-                    CanvasFullscreenControls.updateToggleIcon(this@MainActivity, this, true)
                 } else Toast.makeText(this@MainActivity, "Primero carga una imagen", Toast.LENGTH_SHORT).show()
             }
         }
@@ -986,7 +1007,7 @@ class MainActivity : Activity() {
                 scheduleAutosave()
             }
         }
-        referenceImageVisibilityButton = importButton("ic_visibility_square", "Mostrar/Ocultar imagen de referencia", 32) {
+        referenceImageVisibilityButton = importButton("ic_visibility_custom", "Mostrar/Ocultar imagen de referencia", 32) {
             if (!drawing.hasReferenceImage()) {
                 Toast.makeText(this, "No hay una imagen de referencia cargada", Toast.LENGTH_SHORT).show()
             } else {
@@ -1003,7 +1024,7 @@ class MainActivity : Activity() {
             setOnClickListener {
                 drawing.confirmReferenceImageTransform()
                 transformActions.visibility = View.GONE
-                referenceImageTransformButton?.let { CanvasFullscreenControls.updateToggleIcon(this@MainActivity, it, false) }
+                referenceImageTransformButton?.let { setButtonIcon(it, "ic_adjust_image", 32) }
                 referenceImageTransformButton?.isEnabled = drawing.hasPendingReferenceImage()
                 referenceImageOpacitySlider?.isEnabled = drawing.hasReferenceImage()
                 updateReferenceImageControls()
@@ -1014,7 +1035,7 @@ class MainActivity : Activity() {
             setOnClickListener {
                 drawing.cancelReferenceImageTransform()
                 transformActions.visibility = View.GONE
-                referenceImageTransformButton?.let { CanvasFullscreenControls.updateToggleIcon(this@MainActivity, it, false) }
+                referenceImageTransformButton?.let { setButtonIcon(it, "ic_adjust_image", 32) }
                 referenceImageTransformButton?.isEnabled = true
                 updateReferenceImageControls()
                 referenceImageOpacitySlider?.isEnabled = drawing.hasReferenceImage()
@@ -1069,7 +1090,7 @@ class MainActivity : Activity() {
         val exportSpacer = View(this)
         sideContent.addView(exportSpacer, LinearLayout.LayoutParams(1, 0, 0.35f))
         val exportLabel = TextView(this).apply {
-            text = "Exportar"
+            text = "D Exportar"
             setTextColor(Color.LTGRAY)
             textSize = 12f
             gravity = Gravity.CENTER
@@ -2866,15 +2887,16 @@ class MainActivity : Activity() {
         if (restoringSession) return
         autosaveDirty = true
         versionAutosaveDirty = true
-        if (!versionAutosaveScheduled) {
-            versionAutosaveScheduled = true
-            handler.postDelayed(versionAutosaveRunnable, 180_000L)
-        }
         lastAutosaveChangeUptime = SystemClock.uptimeMillis()
-        if (!autosaveScheduled) {
-            autosaveScheduled = true
-            handler.postDelayed(autosaveRunnable, 30_000)
-        }
+
+        // Debounce both autosave paths from the latest edit. Drawing activity keeps
+        // postponing disk I/O; saving starts only after three full minutes without input.
+        handler.removeCallbacks(autosaveRunnable)
+        handler.removeCallbacks(versionAutosaveRunnable)
+        autosaveScheduled = true
+        versionAutosaveScheduled = true
+        handler.postDelayed(autosaveRunnable, autosaveIdleDelayMs)
+        handler.postDelayed(versionAutosaveRunnable, autosaveIdleDelayMs)
     }
 
     private val autosaveRunnable = object : Runnable {
@@ -2888,10 +2910,9 @@ class MainActivity : Activity() {
                 return
             }
             val quietTime = SystemClock.uptimeMillis() - lastAutosaveChangeUptime
-            // Keep the 30-second cadence, but wait until the pen is lifted and input
-            // has been quiet briefly so saving cannot interrupt a continuous drawing.
-            if (drawing.isStrokeInProgress() || quietTime < 1_000L) {
-                handler.postDelayed(this, 500)
+            val remainingQuietTime = autosaveIdleDelayMs - quietTime
+            if (drawing.isStrokeInProgress() || remainingQuietTime > 0L) {
+                handler.postDelayed(this, if (drawing.isStrokeInProgress()) 500L else remainingQuietTime.coerceAtLeast(500L))
                 return
             }
             saveSession(showMessage = false)
@@ -2909,8 +2930,9 @@ class MainActivity : Activity() {
                 return
             }
             val quietTime = SystemClock.uptimeMillis() - lastAutosaveChangeUptime
-            if (drawing.isStrokeInProgress() || quietTime < 1_000L) {
-                handler.postDelayed(this, 500L)
+            val remainingQuietTime = autosaveIdleDelayMs - quietTime
+            if (drawing.isStrokeInProgress() || remainingQuietTime > 0L) {
+                handler.postDelayed(this, if (drawing.isStrokeInProgress()) 500L else remainingQuietTime.coerceAtLeast(500L))
                 return
             }
             try {
