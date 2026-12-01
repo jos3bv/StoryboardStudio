@@ -951,7 +951,7 @@ class MainActivity : Activity() {
             clipChildren = false
             clipToPadding = false
         }
-        fun importButton(iconName: String, description: String, iconSizeDp: Int = 32, action: () -> Unit): Button {
+        fun importButton(iconName: String, description: String, iconSizeDp: Int = 28, action: () -> Unit): Button {
             val b = Button(this).apply {
                 text = ""
                 contentDescription = description
@@ -1000,7 +1000,7 @@ class MainActivity : Activity() {
                 scheduleAutosave()
             }
         }
-        referenceImageVisibilityButton = importButton("ic_visibility_custom", "Mostrar/Ocultar imagen de referencia", 32) {
+        referenceImageVisibilityButton = importButton("ic_visibility_custom", "Mostrar/Ocultar imagen de referencia", 28) {
             if (!drawing.hasReferenceImage()) {
                 Toast.makeText(this, "No hay una imagen de referencia cargada", Toast.LENGTH_SHORT).show()
             } else {
