@@ -31,7 +31,7 @@ on:
       - feature/lasso-multilayer-independent-tool-toggles-0.9.104
       - feature/third-layer-live-preview-reference-collage-0.9.105
       - feature/autosave-idle-tools-text-0.9.106
-      - feature/idle-autosave-panel-svg-0.9.108
+      - feature/idle-autosave-panel-svg-0.9.107
 
 permissions:
   contents: read
