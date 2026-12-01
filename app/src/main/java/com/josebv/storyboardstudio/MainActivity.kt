@@ -5930,6 +5930,7 @@ class DrawingView(context: android.content.Context) : View(context) {
         frames.remove(frame)
         importedImages.remove(frame)?.let { if (!it.isRecycled) it.recycle() }
         deleteStoredBackgroundFrame(frame)
+        deleteStoredThirdFrame(frame)
         deleteStoredReferenceImage(frame)
         deleteCollageBase(frame)
         referenceTransformActive = false
