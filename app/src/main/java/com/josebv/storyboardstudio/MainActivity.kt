@@ -859,7 +859,9 @@ class MainActivity : Activity() {
             scheduleAutosave()
         })
 
-        pressureToolButton = tool("ic_pressure", "Presión del lápiz", iconSizeDp = 32) {
+        // Herramientas generales: todas usan la misma celda cuadrada de 34dp
+        // y el mismo tamaño de icono para mantener la alineación y evitar solapamientos.
+        pressureToolButton = tool("ic_pressure", "Presión del lápiz", iconSizeDp = 28) {
             drawing.configureBrush(
                 drawing.activeBrushSize(),
                 drawing.brushOpacity() * 255 / 100,
@@ -869,21 +871,21 @@ class MainActivity : Activity() {
             setStatus(if (drawing.pressureEnabled()) "Presión activada" else "Presión desactivada")
             scheduleAutosave()
         }
-        addToolCell(toolRow4, pressureToolButton!!, 26)
-        lassoToolButton = tool("ic_lasso", "Selección tipo lazo", iconSizeDp = 32) {
+        addToolCell(toolRow4, pressureToolButton!!)
+        lassoToolButton = tool("ic_lasso", "Selección tipo lazo", iconSizeDp = 28) {
             drawing.startLassoSelection()
             selectionActionsView?.visibility = View.VISIBLE
             updateModeToolAlpha(lassoActive = true)
         }
-        addToolCell(toolRow4, lassoToolButton!!, 26)
-        eyedropperToolButton = tool("ic_eyedropper_custom", "Cuentagotas") {
+        addToolCell(toolRow4, lassoToolButton!!)
+        eyedropperToolButton = tool("ic_eyedropper_custom", "Cuentagotas", iconSizeDp = 28) {
             drawing.activateEyedropper()
             updateActiveToolButton()
             setStatus("Toca el lienzo para capturar un color")
         }
-        addToolCell(toolRow4, eyedropperToolButton!!, 26)
-        addToolCell(toolRow4, tool("ic_text", "Texto del plano", iconSizeDp = 28) { addTextNote() }, 26)
-        addToolCell(toolRow4, tool("ic_import_srt", "Importar archivo SRT", iconSizeDp = 28) { chooseSrt() }, 26)
+        addToolCell(toolRow4, eyedropperToolButton!!)
+        addToolCell(toolRow5, tool("ic_text", "Texto del plano", iconSizeDp = 28) { addTextNote() })
+        addToolCell(toolRow5, tool("ic_import_srt", "Importar archivo SRT", iconSizeDp = 28) { chooseSrt() })
         toolButtons.forEach { button ->
             button.tag = false
             button.compoundDrawables.getOrNull(1)?.alpha = 128
@@ -891,7 +893,7 @@ class MainActivity : Activity() {
         updateActiveToolButton()
         updateModeToolAlpha()
 
-        // Tool buttons are flush: row height matches button height exactly, with no hidden vertical gap.
+        // A Dibujar: tres filas, una por capa.
         toolsGrid.addView(toolRow1, LinearLayout.LayoutParams(-1, dp(34)))
         toolsGrid.addView(toolRow2, LinearLayout.LayoutParams(-1, dp(34)))
         thirdPencilToolButton = tool("ic_pencil_3", "Lápiz capa 3") { drawing.setThirdPencil(true); refreshActiveToolControls(); setStatus("Lápiz de la capa 3 activo") }
@@ -900,9 +902,20 @@ class MainActivity : Activity() {
         addToolCell(toolRow3, thirdEraserToolButton!!)
         addToolCell(toolRow3, tool("ic_clear", "Limpiar capa 3", iconSizeDp = 32) { drawing.clearThirdLayer(); updateLayerVisibilityControls(); scheduleAutosave() })
         toolsGrid.addView(toolRow3, LinearLayout.LayoutParams(-1, dp(34)))
-        toolsGrid.addView(toolRow4, LinearLayout.LayoutParams(-1, dp(34)))
         addToolLabel(sideContent, "A Dibujar")
-        sideContent.addView(toolsGrid, LinearLayout.LayoutParams(-1, dp(136)))
+        sideContent.addView(toolsGrid, LinearLayout.LayoutParams(-1, dp(102)))
+
+        val secondaryToolsGrid = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, 0)
+            clipChildren = false
+            clipToPadding = false
+            addView(toolRow4, LinearLayout.LayoutParams(-1, dp(34)))
+            addView(toolRow5, LinearLayout.LayoutParams(-1, dp(34)))
+        }
+        addToolLabel(sideContent, "B Herramientas")
+        sideContent.addView(secondaryToolsGrid, LinearLayout.LayoutParams(-1, dp(68)))
 
         val importLabel = TextView(this).apply {
             text = "Imagen"
@@ -939,7 +952,7 @@ class MainActivity : Activity() {
         thirdVisibilityButton = layerEyeButton("Ocultar tercera capa") { drawing.toggleThirdVisibility(); updateLayerVisibilityControls(); scheduleAutosave() }
         addToolCell(toolRow3, thirdVisibilityButton!!)
 
-        importLabel.text = "B Imagen"
+        importLabel.text = "C Imagen"
         sideContent.addView(importLabel, LinearLayout.LayoutParams(-1, dp(25)).apply {
             setMargins(0, dp(10), 0, 0)
         })
@@ -1083,7 +1096,7 @@ class MainActivity : Activity() {
         val exportSpacer = View(this)
         sideContent.addView(exportSpacer, LinearLayout.LayoutParams(1, 0, 0.35f))
         val exportLabel = TextView(this).apply {
-            text = "C Exportar"
+            text = "D Exportar"
             setTextColor(Color.LTGRAY)
             textSize = 12f
             gravity = Gravity.CENTER
