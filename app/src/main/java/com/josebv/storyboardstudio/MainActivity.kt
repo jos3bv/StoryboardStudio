@@ -2598,10 +2598,10 @@ class MainActivity : Activity() {
             REQUEST_SESSION -> {
                 val staged = File(cacheDir, "selected_session_${SystemClock.uptimeMillis()}.sbd")
                 try {
-                    val grantFlags = data.flags and
-                        (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
-                    if (grantFlags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0) {
-                        try { contentResolver.takePersistableUriPermission(uri, grantFlags) } catch (_: Exception) { }
+                    val persistableFlags = data.flags and
+                        (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                    if (persistableFlags != 0) {
+                        try { contentResolver.takePersistableUriPermission(uri, persistableFlags) } catch (_: Exception) { }
                     }
                     contentResolver.openInputStream(uri)?.use { input -> FileOutputStream(staged).use { input.copyTo(it, 64 * 1024) } }
                         ?: throw IllegalStateException("No se pudo leer el archivo seleccionado")
@@ -4218,8 +4218,13 @@ private class HueSatValPickerView(
     private var value = initialValue
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val density = resources.displayMetrics.density
-    private var hueBar = RectF()
-    private var square = RectF()
+    private val hueBar = RectF()
+    private val square = RectF()
+    private var hueGradientWidth = -1f
+    private var hueGradient: Shader? = null
+    private val cachedSquareBounds = RectF()
+    private var squareWhiteGradient: Shader? = null
+    private var squareBlackGradient: Shader? = null
 
     fun setColor(color: Int) {
         val hsv = FloatArray(3)
@@ -4234,13 +4239,17 @@ private class HueSatValPickerView(
         super.onDraw(canvas)
         val inset = 0f
         val barHeight = 24f * density
-        hueBar = RectF(inset, inset, width - inset, inset + barHeight)
+        hueBar.set(inset, inset, width - inset, inset + barHeight)
         paint.style = Paint.Style.FILL
-        paint.shader = LinearGradient(
-            hueBar.left, 0f, hueBar.right, 0f,
-            intArrayOf(Color.RED, Color.YELLOW, Color.GREEN, Color.CYAN, Color.BLUE, Color.MAGENTA, Color.RED),
-            null, Shader.TileMode.CLAMP
-        )
+        if (hueGradient == null || hueGradientWidth != hueBar.width()) {
+            hueGradientWidth = hueBar.width()
+            hueGradient = LinearGradient(
+                0f, 0f, hueGradientWidth, 0f,
+                intArrayOf(Color.RED, Color.YELLOW, Color.GREEN, Color.CYAN, Color.BLUE, Color.MAGENTA, Color.RED),
+                null, Shader.TileMode.CLAMP
+            )
+        }
+        paint.shader = hueGradient
         canvas.drawRect(hueBar, paint)
         paint.shader = null
         val hueX = hueBar.left + (hue / 360f) * hueBar.width()
@@ -4259,16 +4268,21 @@ private class HueSatValPickerView(
         val squareWidth = width.toFloat().coerceAtLeast(1f)
         val squareHeight = min(squareWidth * 2.22f, availableHeight).coerceAtLeast(1f)
         val left = (width - squareWidth) / 2f
-        square = RectF(left, availableTop, left + squareWidth, availableTop + squareHeight)
+        square.set(left, availableTop, left + squareWidth, availableTop + squareHeight)
         paint.color = Color.HSVToColor(floatArrayOf(hue, 1f, 1f))
         canvas.drawRect(square, paint)
-        paint.shader = LinearGradient(square.left, square.top, square.right, square.top,
-            Color.WHITE, Color.TRANSPARENT, Shader.TileMode.CLAMP)
+        if (cachedSquareBounds != square) {
+            cachedSquareBounds.set(square)
+            squareWhiteGradient = LinearGradient(square.left, square.top, square.right, square.top,
+                Color.WHITE, Color.TRANSPARENT, Shader.TileMode.CLAMP)
+            squareBlackGradient = LinearGradient(square.left, square.top, square.left, square.bottom,
+                Color.TRANSPARENT, Color.BLACK, Shader.TileMode.CLAMP)
+        }
+        paint.shader = squareWhiteGradient
+        canvas.drawRect(square, paint)
+        paint.shader = squareBlackGradient
         canvas.drawRect(square, paint)
         paint.shader = null
-        paint.shader = LinearGradient(square.left, square.top, square.left, square.bottom,
-            Color.TRANSPARENT, Color.BLACK, Shader.TileMode.CLAMP)
-        canvas.drawRect(square, paint)
         paint.shader = null
 
         val sx = square.left + saturation * square.width()
@@ -5217,6 +5231,7 @@ class DrawingView(context: android.content.Context) : View(context) {
     }
     // Reused by DrawingView.onDraw to avoid per-frame object allocation.
     private val bitmapFilterPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val boardBounds = RectF(0f, 0f, 1920f, 1080f)
     private val boardPaperPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val selectionBitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val selectionOutlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -5491,6 +5506,7 @@ class DrawingView(context: android.content.Context) : View(context) {
         commitPaint.xfermode = null
     }
 
+    @android.annotation.SuppressLint("WrongConstant")
     private fun drawNote(canvas: Canvas, index: Int) {
         notes[index]?.firstOrNull()?.takeIf { it.isNotBlank() }?.let { note ->
             // Render the note as a framed caption entirely inside the 1920x1080 board.
@@ -6487,7 +6503,6 @@ class DrawingView(context: android.content.Context) : View(context) {
         canvas.save()
         canvas.translate(left, top)
         canvas.scale(boardScale / 120f, boardScale / 120f)
-        val boardBounds = RectF(0f, 0f, 1920f, 1080f)
         // Playback uses a reduced composite; editable bitmaps remain untouched until stop.
         val playbackImage = playbackPreviewBitmap
         if (playbackPreviewActive && playbackImage != null && !playbackImage.isRecycled) {
@@ -6632,7 +6647,7 @@ class DrawingView(context: android.content.Context) : View(context) {
         selectionTranslateY = 0f
         selectionRotation = 0f
         selectionScale = 1f
-                invalidate()
+        invalidate()
     }
 
     fun hasSelection(): Boolean = selectedPixels != null || selectedBackgroundPixels != null || selectedThirdPixels != null || selectedStrokes.isNotEmpty()
@@ -6743,7 +6758,7 @@ class DrawingView(context: android.content.Context) : View(context) {
         selectionTranslateY = 0f
         selectionRotation = 0f
         selectionScale = 1f
-                invalidate()
+        invalidate()
     }
 
     private fun resetPixelSelectionTransform() {
