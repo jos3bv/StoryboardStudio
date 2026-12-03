@@ -1,6 +1,6 @@
 package com.josebv.storyboardstudio
 
-// BV Storyboarder 0.9.110 - fix layer indexing across split, duplicate, delete and reorder.
+// BV Storyboarder 0.9.116 - pixel selection icons use the matching SVG references.
 
 import android.graphics.RectF
 import com.caverock.androidsvg.SVG
@@ -1479,8 +1479,7 @@ class MainActivity : Activity() {
             else -> "Selección desactivada de la capa " + (layer + 1)
         }
         button.tag = mode != 0
-        if (mode == 2) CanvasFullscreenControls.updateToggleIcon(this, button, true)
-        else setButtonIcon(button, icon, 28)
+        setButtonIcon(button, icon, 28)
         button.compoundDrawables.getOrNull(1)?.alpha = if (mode == 0) 128 else 255
     }
 
@@ -1529,6 +1528,8 @@ class MainActivity : Activity() {
             "ic_eyedropper_custom" -> "cuenta_gotas.svg"
             "ic_visibility_custom" -> "visibilidad.svg"
             "ic_adjust_image" -> "ajustar.svg"
+            "ic_fit_canvas" -> "ajustar_lienzo.svg"
+            "ic_fullscreen" -> "pantalla_completa.svg"
             else -> null
         }
         val svgBitmap = svgAsset?.let { loadSvgIconBitmap(it, size) }
