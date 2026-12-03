@@ -5486,6 +5486,8 @@ class DrawingView(context: android.content.Context) : View(context) {
     }
 
     private fun strokes() = frames.getOrPut(frame) { mutableListOf() }
+
+    fun setFrame(index: Int) {
         if (index != frame) clearPixelSelectionMasks()
         if (index == frame) { bitmapFor(index); invalidate(); return }
         cancelSelection()
