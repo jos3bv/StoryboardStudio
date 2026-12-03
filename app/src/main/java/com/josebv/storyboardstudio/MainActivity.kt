@@ -5263,6 +5263,10 @@ class DrawingView(context: android.content.Context) : View(context) {
     private var fingerSwipeStartTime = 0L
     private var previousHorizontalSwipeDirection = 0
     private var previousHorizontalSwipeTime = 0L
+    private var previousHorizontalSwipePanX = 0f
+    private var previousHorizontalSwipePanY = 0f
+    private var currentFingerSwipePanX = 0f
+    private var currentFingerSwipePanY = 0f
     private var previousSpan = 0f
     private var previousAngle = 0f
     private var previousMidX = 0f
@@ -7151,6 +7155,8 @@ class DrawingView(context: android.content.Context) : View(context) {
                     fingerSwipeStartX = event.x
                     fingerSwipeStartY = event.y
                     fingerSwipeStartTime = SystemClock.uptimeMillis()
+                    currentFingerSwipePanX = 0f
+                    currentFingerSwipePanY = 0f
                     previousSpan = 0f
                     return true
                 }
@@ -7166,8 +7172,12 @@ class DrawingView(context: android.content.Context) : View(context) {
                     if (event.pointerCount >= 2) {
                         updateTwoFingerTransform(event)
                     } else {
-                        viewportPanX += event.x - lastFingerX
-                        viewportPanY += event.y - lastFingerY
+                        val panDeltaX = event.x - lastFingerX
+                        val panDeltaY = event.y - lastFingerY
+                        viewportPanX += panDeltaX
+                        viewportPanY += panDeltaY
+                        currentFingerSwipePanX += panDeltaX
+                        currentFingerSwipePanY += panDeltaY
                         lastFingerX = event.x
                         lastFingerY = event.y
                         invalidate()
@@ -7198,16 +7208,26 @@ class DrawingView(context: android.content.Context) : View(context) {
                         val now = SystemClock.uptimeMillis()
                         if (direction == previousHorizontalSwipeDirection &&
                             now - previousHorizontalSwipeTime in 1L..700L) {
+                            // A recognized double-swipe is a history command, not a canvas pan.
+                            viewportPanX -= previousHorizontalSwipePanX + currentFingerSwipePanX
+                            viewportPanY -= previousHorizontalSwipePanY + currentFingerSwipePanY
+                            invalidate()
                             if (direction < 0) onUndoGesture?.invoke() else onRedoGesture?.invoke()
                             previousHorizontalSwipeDirection = 0
                             previousHorizontalSwipeTime = 0L
+                            previousHorizontalSwipePanX = 0f
+                            previousHorizontalSwipePanY = 0f
                         } else {
                             previousHorizontalSwipeDirection = direction
                             previousHorizontalSwipeTime = now
+                            previousHorizontalSwipePanX = currentFingerSwipePanX
+                            previousHorizontalSwipePanY = currentFingerSwipePanY
                         }
                     } else {
                         previousHorizontalSwipeDirection = 0
                         previousHorizontalSwipeTime = 0L
+                        previousHorizontalSwipePanX = 0f
+                        previousHorizontalSwipePanY = 0f
                     }
                     parent?.requestDisallowInterceptTouchEvent(false)
                     return true
@@ -7216,6 +7236,8 @@ class DrawingView(context: android.content.Context) : View(context) {
                     previousSpan = 0f
                     previousHorizontalSwipeDirection = 0
                     previousHorizontalSwipeTime = 0L
+                    previousHorizontalSwipePanX = 0f
+                    previousHorizontalSwipePanY = 0f
                     parent?.requestDisallowInterceptTouchEvent(false)
                     return true
                 }
