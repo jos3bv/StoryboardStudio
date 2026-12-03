@@ -1458,6 +1458,26 @@ class MainActivity : Activity() {
         updateTimeline()
     }
 
+    private fun cycleLayerPixelSelection(layer: Int, button: Button?) {
+        val mode = drawing.cyclePixelSelection(layer)
+        updatePixelSelectionButton(layer, button, mode)
+        val state = when (mode) { 1 -> "selección de píxeles"; 2 -> "selección inversa"; else -> "selección desactivada" }
+        setStatus("Capa " + (layer + 1) + ": " + state)
+    }
+
+    private fun updatePixelSelectionButton(layer: Int, button: Button?, mode: Int = drawing.pixelSelectionMode(layer)) {
+        button ?: return
+        val icon = when (mode) { 1 -> "ic_fit_canvas"; 2 -> "ic_fullscreen"; else -> "ic_adjust_image" }
+        button.contentDescription = when (mode) {
+            1 -> "Selección activa: píxeles pintados de la capa " + (layer + 1)
+            2 -> "Selección inversa activa: píxeles transparentes de la capa " + (layer + 1)
+            else -> "Selección desactivada de la capa " + (layer + 1)
+        }
+        button.tag = mode != 0
+        setButtonIcon(button, icon, 28)
+        button.compoundDrawables.getOrNull(1)?.alpha = if (mode == 0) 128 else 255
+    }
+
     private fun setFullscreenMode(enabled: Boolean) {
         fullscreenMode = enabled
         fullscreenHeader?.visibility = if (enabled) View.GONE else View.VISIBLE
