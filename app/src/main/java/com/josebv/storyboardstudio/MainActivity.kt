@@ -5341,7 +5341,12 @@ class DrawingView(context: android.content.Context) : View(context) {
         expandInProgressBounds(point, inProgressLastWidth)
     }
 
-    private fun expandInProgressBounds(point: PointF, width: Float) {
+    private fun applyInProgressSelectionMask() {
+        val mask = inProgressSelectionMask ?: return
+        val bitmap = inProgressBitmap ?: return
+        if (!mask.isRecycled && !bitmap.isRecycled) Canvas(bitmap).drawBitmap(mask, 0f, 0f, selectionMaskPaint)
+    }
+
         val pad = width * 0.5f + 3f
         val bounds = inProgressBounds ?: RectF(point.x, point.y, point.x, point.y).also { inProgressBounds = it }
         bounds.union(point.x - pad, point.y - pad, point.x + pad, point.y + pad)
@@ -5366,6 +5371,7 @@ class DrawingView(context: android.content.Context) : View(context) {
         inProgressLastWidth = nextWidth
         expandInProgressBounds(previous, inProgressPaint.strokeWidth)
         expandInProgressBounds(point, nextWidth)
+        applyInProgressSelectionMask()
     }
 
     private fun clearInProgressDirtyRegion() {
@@ -5448,7 +5454,7 @@ class DrawingView(context: android.content.Context) : View(context) {
     }
 
     private fun strokes() = frames.getOrPut(frame) { mutableListOf() }
-    fun setFrame(index: Int) {
+        if (index != frame) clearPixelSelectionMasks()
         if (index == frame) { bitmapFor(index); invalidate(); return }
         cancelSelection()
         spillFrameBitmap(frame)
@@ -5514,6 +5520,7 @@ class DrawingView(context: android.content.Context) : View(context) {
         eyedropperTouchInProgress = false
         inProgressBackground = false
         inProgressThirdLayer = false
+        inProgressSelectionMask = null
         activeStylusPointerId = MotionEvent.INVALID_POINTER_ID
         notes.clear()
         noteColors.clear()
@@ -6988,8 +6995,11 @@ class DrawingView(context: android.content.Context) : View(context) {
             activeSettings.size * (0.18f + pressure * pressure * 1.12f)
         } else activeSettings.size
         val stroke = Stroke(mutableListOf(point), mutableListOf(initialWidth), strokeColor, eraseStroke)
+        val activeLayer = if (inProgressThirdLayer) 2 else if (inProgressBackground) 1 else 0
+        inProgressSelectionMask = pixelSelectionMasks[activeLayer]
         current = stroke
         beginInProgressStroke(point, initialWidth, stroke)
+        applyInProgressSelectionMask()
         invalidate()
         return true
     }
