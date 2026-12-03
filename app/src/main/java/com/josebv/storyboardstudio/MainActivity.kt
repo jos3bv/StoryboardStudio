@@ -1474,7 +1474,8 @@ class MainActivity : Activity() {
             else -> "Selección desactivada de la capa " + (layer + 1)
         }
         button.tag = mode != 0
-        setButtonIcon(button, icon, 28)
+        if (mode == 2) CanvasFullscreenControls.updateToggleIcon(this, button, true)
+        else setButtonIcon(button, icon, 28)
         button.compoundDrawables.getOrNull(1)?.alpha = if (mode == 0) 128 else 255
     }
 
@@ -1967,6 +1968,9 @@ class MainActivity : Activity() {
         if (::drawing.isInitialized) {
             updatePaperColorIndicator()
             updateReferenceImageControls()
+            updatePixelSelectionButton(0, foregroundPixelSelectionButton)
+            updatePixelSelectionButton(1, backgroundPixelSelectionButton)
+            updatePixelSelectionButton(2, thirdPixelSelectionButton)
         }
         val duration = frameDurations.getOrElse(currentFrame) { 3000 }
         if (::projectTitleLabel.isInitialized) projectTitleLabel.text = projectName
@@ -7258,6 +7262,9 @@ class DrawingView(context: android.content.Context) : View(context) {
                 }
                 MotionEvent.ACTION_POINTER_DOWN -> {
                     if (event.pointerCount == 2) {
+                        fingerTapStartTime = 0L
+                        previousTapSide = 0
+                        previousTapTime = 0L
                         twoFingerTapStartTime = SystemClock.uptimeMillis()
                         twoFingerTapStartX = (event.getX(0) + event.getX(1)) * 0.5f
                         twoFingerTapStartY = (event.getY(0) + event.getY(1)) * 0.5f
