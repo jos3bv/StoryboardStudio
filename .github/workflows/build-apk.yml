@@ -83,8 +83,19 @@ jobs:
           java -version
           gradle --version
 
+      - name: Configure stable development signing key
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.android"
+          base64 --decode .github/keys/bv-storyboarder-debug.keystore.b64 > "$HOME/.android/debug.keystore"
+          chmod 600 "$HOME/.android/debug.keystore"
+
       - name: Build debug APK
         run: gradle --no-daemon --stacktrace :app:assembleDebug
+
+      - name: Run Android lint
+        run: gradle --no-daemon --stacktrace :app:lintDebug
 
       - name: Rename APK to match version
         shell: bash
