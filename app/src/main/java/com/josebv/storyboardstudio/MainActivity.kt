@@ -841,6 +841,8 @@ class MainActivity : Activity() {
         }
         addToolCell(toolRow1, eraserToolButton!!)
         addToolCell(toolRow1, tool("ic_clear", "Limpiar capa del lápiz") {
+            drawing.clearPixelSelection(0)
+            updatePixelSelectionButton(0, foregroundPixelSelectionButton)
             drawing.clearForegroundLayer()
             updateLayerVisibilityControls()
             scheduleAutosave()
@@ -861,6 +863,8 @@ class MainActivity : Activity() {
         }
         addToolCell(toolRow2, backgroundEraserToolButton!!)
         addToolCell(toolRow2, tool("ic_clear", "Limpiar capa del fondo") {
+            drawing.clearPixelSelection(1)
+            updatePixelSelectionButton(1, backgroundPixelSelectionButton)
             drawing.clearBackgroundLayer()
             updateLayerVisibilityControls()
             scheduleAutosave()
@@ -908,7 +912,7 @@ class MainActivity : Activity() {
         addToolCell(toolRow3, thirdPencilToolButton!!)
         thirdEraserToolButton = tool("ic_eraser_3", "Goma capa 3") { drawing.setThirdEraser(true); refreshActiveToolControls(); setStatus("Goma de la capa 3 activa") }
         addToolCell(toolRow3, thirdEraserToolButton!!)
-        addToolCell(toolRow3, tool("ic_clear", "Limpiar capa 3") { drawing.clearThirdLayer(); updateLayerVisibilityControls(); scheduleAutosave() })
+        addToolCell(toolRow3, tool("ic_clear", "Limpiar capa 3") { drawing.clearPixelSelection(2); updatePixelSelectionButton(2, thirdPixelSelectionButton); drawing.clearThirdLayer(); updateLayerVisibilityControls(); scheduleAutosave() })
         thirdPixelSelectionButton = tool("ic_adjust_image", "Seleccionar capa 3") { cycleLayerPixelSelection(2, thirdPixelSelectionButton) }
         addToolCell(toolRow3, thirdPixelSelectionButton!!)
         toolsGrid.addView(toolRow3, LinearLayout.LayoutParams(-1, dp(34)))
@@ -5655,6 +5659,15 @@ class DrawingView(context: android.content.Context) : View(context) {
         2 -> thirdBitmapFor(frame, false)
         1 -> backgroundBitmapFor(frame, false)
         else -> bitmapFor(frame)
+    }
+
+    fun clearPixelSelection(layer: Int) {
+        val base = pixelSelectionBaseMasks.remove(layer)
+        val active = pixelSelectionMasks.remove(layer)
+        if (active != null && active !== base && !active.isRecycled) active.recycle()
+        if (base != null && !base.isRecycled) base.recycle()
+        pixelSelectionModes.remove(layer)
+        invalidate()
     }
 
     fun cyclePixelSelection(layer: Int): Int {
