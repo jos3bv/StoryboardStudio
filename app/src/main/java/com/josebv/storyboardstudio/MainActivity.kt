@@ -1451,11 +1451,16 @@ class MainActivity : Activity() {
 
     private fun updatePixelSelectionButton(layer: Int, button: Button?, mode: Int = drawing.pixelSelectionMode(layer)) {
         button ?: return
-        // Keep the supplied lasso SVG in every state; opacity signals active/inactive.
-        val icon = "ic_pixel_selection"
+        // Each alpha-selection state has its own supplied SVG:
+        // off = image transform, normal = fit canvas, inverse = fullscreen.
+        val icon = when (mode) {
+            1 -> "ic_pixel_selection_fit"
+            2 -> "ic_pixel_selection_fullscreen"
+            else -> "ic_pixel_selection_transform"
+        }
         button.contentDescription = when (mode) {
-            1 -> "Selección activa: píxeles pintados de la capa " + (layer + 1)
-            2 -> "Selección inversa activa: píxeles transparentes de la capa " + (layer + 1)
+            1 -> "Selección de píxeles pintados: limitar trazos al interior de la capa " + (layer + 1)
+            2 -> "Selección inversa: limitar trazos al exterior de la capa " + (layer + 1)
             else -> "Selección desactivada de la capa " + (layer + 1)
         }
         button.tag = mode != 0
@@ -1510,6 +1515,9 @@ class MainActivity : Activity() {
             "ic_visibility_custom" -> "visibilidad.svg"
             "ic_adjust_image" -> "ajustar.svg"
             "ic_pixel_selection" -> "icons_svg/herramienta_lazo.svg"
+            "ic_pixel_selection_transform" -> "ajustar.svg"
+            "ic_pixel_selection_fit" -> "icons_svg/encuadrar lienzo.svg"
+            "ic_pixel_selection_fullscreen" -> "pantalla_completa.svg"
             "ic_fit_canvas" -> "icons_svg/encuadrar lienzo.svg"
             "ic_fullscreen" -> "pantalla_completa.svg"
             else -> null
@@ -5735,6 +5743,9 @@ class DrawingView(context: android.content.Context) : View(context) {
 
     fun cyclePixelSelection(layer: Int): Int {
         require(layer in 0..2)
+        // Materialize legacy/vector strokes before reading alpha. Otherwise the
+        // foreground bitmap can still be empty even though the layer visibly has ink.
+        bakeLegacyFrame(frame)
         val nextMode = ((pixelSelectionModes[layer] ?: 0) + 1) % 3
         when (nextMode) {
             1 -> {
