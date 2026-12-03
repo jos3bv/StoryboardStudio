@@ -754,7 +754,7 @@ class MainActivity : Activity() {
 
         // Match the import-panel controls exactly: transparent button, pure icon image,
         // 34dp square touch target, with no added border, background, or decoration.
-        fun tool(iconName: String, description: String, iconSizeDp: Int = 28, action: () -> Unit): Button {
+        fun tool(iconName: String, description: String, iconSizeDp: Int = 24, action: () -> Unit): Button {
             val button = Button(this).apply {
                 text = ""
                 contentDescription = description
@@ -789,46 +789,25 @@ class MainActivity : Activity() {
             return button
         }
 
-        val toolRow1 = LinearLayout(this).apply {
+        // Todas las filas de herramientas usan exactamente cinco celdas iguales.
+        fun createToolRow() = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
+            weightSum = 5f
             setPadding(0, 0, 0, 0)
             clipChildren = false
             clipToPadding = false
         }
-        val toolRow2 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            setPadding(0, 0, 0, 0)
-            clipChildren = false
-            clipToPadding = false
-        }
-        val toolRow3 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            setPadding(0, 0, 0, 0)
-            clipChildren = false
-            clipToPadding = false
-        }
-        val toolRow4 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            setPadding(0, 0, 0, 0)
-            clipChildren = false
-            clipToPadding = false
-        }
-        val toolRow5 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            setPadding(0, 0, 0, 0)
-            clipChildren = false
-            clipToPadding = false
-        }
+        val toolRow1 = createToolRow()
+        val toolRow2 = createToolRow()
+        val toolRow3 = createToolRow()
+        val toolRow4 = createToolRow()
 
-        fun addToolCell(row: LinearLayout, button: Button, widthDp: Int = 34) {
-            row.addView(button, LinearLayout.LayoutParams(0, dp(34), 1f).apply {
-                setMargins(0, 0, dp(1), 0)
-            })
+        fun addToolCell(row: LinearLayout, button: Button) {
+            button.minimumWidth = 0
+            button.minimumHeight = 0
+            button.gravity = Gravity.CENTER
+            row.addView(button, LinearLayout.LayoutParams(0, dp(34), 1f))
         }
 
         pencilToolButton = tool("ic_pencil", "Lápiz") {
@@ -874,7 +853,7 @@ class MainActivity : Activity() {
         addToolCell(toolRow2, backgroundPixelSelectionButton!!)
 
         // Herramientas generales: comparten una única fila y celdas del mismo ancho.
-        pressureToolButton = tool("ic_pressure", "Presión del lápiz", iconSizeDp = 28) {
+        pressureToolButton = tool("ic_pressure", "Presión del lápiz", iconSizeDp = 24) {
             drawing.configureBrush(
                 drawing.activeBrushSize(),
                 drawing.brushOpacity() * 255 / 100,
@@ -932,12 +911,13 @@ class MainActivity : Activity() {
             isAllCaps = false
             minWidth = 0; minimumWidth = 0; minHeight = 0; minimumHeight = 0
             setPadding(0, 0, 0, 0)
+            gravity = Gravity.CENTER
             setTextColor(Color.LTGRAY)
             background = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
             elevation = 0f
             stateListAnimator = null
             tag = true
-            setButtonIcon(this, "ic_visibility_custom", 28)
+            setButtonIcon(this, "ic_visibility_custom", 24)
             setOnClickListener { action() }
         }
         foregroundVisibilityButton = layerEyeButton("Ocultar trazo de lápiz") {
@@ -1479,7 +1459,7 @@ class MainActivity : Activity() {
             else -> "Selección desactivada de la capa " + (layer + 1)
         }
         button.tag = mode != 0
-        setButtonIcon(button, icon, 28)
+        setButtonIcon(button, icon, 24)
         button.compoundDrawables.getOrNull(1)?.alpha = if (mode == 0) 128 else 255
     }
 
