@@ -5201,6 +5201,11 @@ class DrawingView(context: android.content.Context) : View(context) {
     private var inProgressErase = false
     private var inProgressBackground = false
     private var inProgressThirdLayer = false
+    private var inProgressSelectionMask: Bitmap? = null
+    private val pixelSelectionModes = mutableMapOf<Int, Int>()
+    private val pixelSelectionBaseMasks = mutableMapOf<Int, Bitmap>()
+    private val pixelSelectionMasks = mutableMapOf<Int, Bitmap>()
+    private val selectionMaskPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN) }
     private var inProgressColor = Color.BLACK
     private var inProgressAlpha = 255
     // Pointer indices can change between MotionEvents. Keep the active S Pen by stable pointer ID.
@@ -5591,6 +5596,57 @@ class DrawingView(context: android.content.Context) : View(context) {
     fun setEraser(value: Boolean) {
         selectLayerTool(if (value) 1 else 0)
     }
+    fun pixelSelectionMode(layer: Int): Int = pixelSelectionModes[layer] ?: 0
+
+    private fun clearPixelSelectionMasks() {
+        pixelSelectionBaseMasks.values.forEach { if (!it.isRecycled) it.recycle() }
+        pixelSelectionMasks.values.filter { mask -> pixelSelectionBaseMasks.values.none { it === mask } }
+            .forEach { if (!it.isRecycled) it.recycle() }
+        pixelSelectionBaseMasks.clear()
+        pixelSelectionMasks.clear()
+        pixelSelectionModes.clear()
+        inProgressSelectionMask = null
+    }
+
+    private fun selectionSourceForLayer(layer: Int): Bitmap? = when (layer) {
+        2 -> thirdBitmapFor(frame, false)
+        1 -> backgroundBitmapFor(frame, false)
+        else -> bitmapFor(frame)
+    }
+
+    fun cyclePixelSelection(layer: Int): Int {
+        require(layer in 0..2)
+        val nextMode = ((pixelSelectionModes[layer] ?: 0) + 1) % 3
+        when (nextMode) {
+            1 -> {
+                val source = selectionSourceForLayer(layer)
+                val base = source?.extractAlpha() ?: Bitmap.createBitmap(1920, 1080, Bitmap.Config.ALPHA_8)
+                pixelSelectionBaseMasks[layer] = base
+                pixelSelectionMasks[layer] = base
+            }
+            2 -> {
+                val base = pixelSelectionBaseMasks[layer] ?: Bitmap.createBitmap(1920, 1080, Bitmap.Config.ALPHA_8)
+                    .also { pixelSelectionBaseMasks[layer] = it }
+                val inverse = Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888)
+                val inverseCanvas = Canvas(inverse)
+                inverseCanvas.drawColor(Color.WHITE)
+                val erasePaint = Paint(Paint.FILTER_BITMAP_FLAG).apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT) }
+                inverseCanvas.drawBitmap(base, 0f, 0f, erasePaint)
+                erasePaint.xfermode = null
+                pixelSelectionMasks[layer]?.takeIf { it !== base }?.let { if (!it.isRecycled) it.recycle() }
+                pixelSelectionMasks[layer] = inverse
+            }
+            else -> {
+                pixelSelectionMasks[layer]?.takeIf { it !== pixelSelectionBaseMasks[layer] }?.let { if (!it.isRecycled) it.recycle() }
+                pixelSelectionBaseMasks.remove(layer)?.let { if (!it.isRecycled) it.recycle() }
+                pixelSelectionMasks.remove(layer)
+            }
+        }
+        pixelSelectionModes[layer] = nextMode
+        invalidate()
+        return nextMode
+    }
+
     fun setThirdPencil(value: Boolean) {
         if (value) selectLayerTool(4) else if (thirdPencil) { thirdPencil = false; invalidate() }
     }
