@@ -99,7 +99,17 @@ jobs:
         run: gradle --no-daemon --stacktrace :app:assembleDebug
 
       - name: Run Android lint
-        run: gradle --no-daemon --stacktrace :app:lintDebug
+        shell: bash
+        run: |
+          set +e
+          gradle --no-daemon --stacktrace :app:lintDebug
+          result=$?
+          REPORT="app/build/intermediates/lint_intermediate_text_report/debug/lintReportDebug/lint-results-debug.txt"
+          if [ -f "$REPORT" ]; then
+            echo "----- Full Android lint report -----"
+            cat "$REPORT"
+          fi
+          exit "$result"
 
       - name: Rename APK to match version
         shell: bash
