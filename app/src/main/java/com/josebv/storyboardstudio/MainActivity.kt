@@ -827,7 +827,7 @@ class MainActivity : Activity() {
             updateLayerVisibilityControls()
             scheduleAutosave()
         })
-        foregroundPixelSelectionButton = tool("ic_adjust_image", "Seleccionar capa principal") { cycleLayerPixelSelection(0, foregroundPixelSelectionButton) }
+        foregroundPixelSelectionButton = tool("ic_pixel_selection", "Seleccionar capa principal") { cycleLayerPixelSelection(0, foregroundPixelSelectionButton) }
         addToolCell(toolRow1, foregroundPixelSelectionButton!!)
 
         backgroundPencilToolButton = tool("ic_pencil_2", "Lápiz de fondo") {
@@ -849,7 +849,7 @@ class MainActivity : Activity() {
             updateLayerVisibilityControls()
             scheduleAutosave()
         })
-        backgroundPixelSelectionButton = tool("ic_adjust_image", "Seleccionar capa de fondo") { cycleLayerPixelSelection(1, backgroundPixelSelectionButton) }
+        backgroundPixelSelectionButton = tool("ic_pixel_selection", "Seleccionar capa de fondo") { cycleLayerPixelSelection(1, backgroundPixelSelectionButton) }
         addToolCell(toolRow2, backgroundPixelSelectionButton!!)
 
         // Herramientas generales: comparten una única fila y celdas del mismo ancho.
@@ -893,7 +893,7 @@ class MainActivity : Activity() {
         thirdEraserToolButton = tool("ic_eraser_3", "Goma capa 3") { drawing.setThirdEraser(true); refreshActiveToolControls(); setStatus("Goma de la capa 3 activa") }
         addToolCell(toolRow3, thirdEraserToolButton!!)
         addToolCell(toolRow3, tool("ic_clear", "Limpiar capa 3") { drawing.clearPixelSelection(2); updatePixelSelectionButton(2, thirdPixelSelectionButton); drawing.clearThirdLayer(); updateLayerVisibilityControls(); scheduleAutosave() })
-        thirdPixelSelectionButton = tool("ic_adjust_image", "Seleccionar capa 3") { cycleLayerPixelSelection(2, thirdPixelSelectionButton) }
+        thirdPixelSelectionButton = tool("ic_pixel_selection", "Seleccionar capa 3") { cycleLayerPixelSelection(2, thirdPixelSelectionButton) }
         addToolCell(toolRow3, thirdPixelSelectionButton!!)
         toolsGrid.addView(toolRow3, LinearLayout.LayoutParams(-1, dp(34)))
         toolsGrid.addView(toolRow4, LinearLayout.LayoutParams(-1, dp(34)))
@@ -1452,7 +1452,8 @@ class MainActivity : Activity() {
 
     private fun updatePixelSelectionButton(layer: Int, button: Button?, mode: Int = drawing.pixelSelectionMode(layer)) {
         button ?: return
-        val icon = when (mode) { 1 -> "ic_fit_canvas"; 2 -> "ic_fullscreen"; else -> "ic_adjust_image" }
+        // Keep the supplied lasso SVG in every state; opacity signals active/inactive.
+        val icon = "ic_pixel_selection"
         button.contentDescription = when (mode) {
             1 -> "Selección activa: píxeles pintados de la capa " + (layer + 1)
             2 -> "Selección inversa activa: píxeles transparentes de la capa " + (layer + 1)
@@ -1486,7 +1487,8 @@ class MainActivity : Activity() {
         val key = "$assetName@$size"
         svgIconBitmapCache[key]?.let { return it }
         return try {
-            val svg = SVG.getFromAsset(assets, "tool-icons/$assetName")
+            val assetPath = if (assetName.startsWith("icons_svg/")) assetName else "tool-icons/$assetName"
+            val svg = SVG.getFromAsset(assets, assetPath)
             val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(bitmap)
             svg.renderToCanvas(canvas, RectF(0f, 0f, size.toFloat(), size.toFloat()))
@@ -1508,7 +1510,8 @@ class MainActivity : Activity() {
             "ic_eyedropper_custom" -> "cuenta_gotas.svg"
             "ic_visibility_custom" -> "visibilidad.svg"
             "ic_adjust_image" -> "ajustar.svg"
-            "ic_fit_canvas" -> "ajustar_lienzo.svg"
+            "ic_pixel_selection" -> "icons_svg/herramienta_lazo.svg"
+            "ic_fit_canvas" -> "icons_svg/encuadrar lienzo.svg"
             "ic_fullscreen" -> "pantalla_completa.svg"
             else -> null
         }
@@ -5197,6 +5200,15 @@ class DrawingView(context: android.content.Context) : View(context) {
     // only composites this bitmap instead of rebuilding the entire stroke every frame.
     private var inProgressBitmap: Bitmap? = null
     private var inProgressCanvas: Canvas? = null
+    // Separate masked preview prevents repeated DST_IN operations from reducing
+    // antialiased edge alpha as each S Pen sample arrives.
+    private var inProgressMaskedBitmap: Bitmap? = null
+    private val inProgressMaskedClearPaint = Paint().apply {
+        xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
+    }
+    private val inProgressMaskedCopyPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
+        xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC)
+    }
     private val inProgressPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
@@ -5330,8 +5342,10 @@ class DrawingView(context: android.content.Context) : View(context) {
 
     private fun releaseInProgressSurface() {
         inProgressBitmap?.let { if (!it.isRecycled) it.recycle() }
+        inProgressMaskedBitmap?.let { if (!it.isRecycled) it.recycle() }
         inProgressBitmap = null
         inProgressCanvas = null
+        inProgressMaskedBitmap = null
         inProgressBounds = null
         inProgressLastPoint = null
     }
@@ -5359,10 +5373,33 @@ class DrawingView(context: android.content.Context) : View(context) {
         expandInProgressBounds(point, inProgressLastWidth)
     }
 
+    private fun inProgressDisplayBitmap(): Bitmap? =
+        if (inProgressSelectionMask != null) inProgressMaskedBitmap else inProgressBitmap
+
     private fun applyInProgressSelectionMask() {
         val mask = inProgressSelectionMask ?: return
-        val bitmap = inProgressBitmap ?: return
-        if (!mask.isRecycled && !bitmap.isRecycled) Canvas(bitmap).drawBitmap(mask, 0f, 0f, selectionMaskPaint)
+        val source = inProgressBitmap ?: return
+        if (mask.isRecycled || source.isRecycled) return
+        val bounds = inProgressBounds ?: return
+        var masked = inProgressMaskedBitmap
+        if (masked == null || masked.isRecycled) {
+            masked = Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888)
+            inProgressMaskedBitmap = masked
+        }
+        val left = kotlin.math.floor(bounds.left).toInt().coerceIn(0, source.width)
+        val top = kotlin.math.floor(bounds.top).toInt().coerceIn(0, source.height)
+        val right = kotlin.math.ceil(bounds.right).toInt().coerceIn(0, source.width)
+        val bottom = kotlin.math.ceil(bounds.bottom).toInt().coerceIn(0, source.height)
+        if (right <= left || bottom <= top) return
+        val dirty = Rect(left, top, right, bottom)
+        val maskedCanvas = Canvas(masked)
+        maskedCanvas.drawRect(RectF(dirty), inProgressMaskedClearPaint)
+        maskedCanvas.save()
+        maskedCanvas.clipRect(dirty)
+        // Rebuild from the unmasked stroke, then apply the layer alpha mask once.
+        maskedCanvas.drawBitmap(source, 0f, 0f, inProgressMaskedCopyPaint)
+        maskedCanvas.drawBitmap(mask, 0f, 0f, selectionMaskPaint)
+        maskedCanvas.restore()
     }
 
     private fun expandInProgressBounds(point: PointF, width: Float) {
@@ -5397,6 +5434,9 @@ class DrawingView(context: android.content.Context) : View(context) {
         val bounds = inProgressBounds
         if (bounds != null) {
             inProgressCanvas?.drawRect(bounds, clearDirtyPaint)
+            inProgressMaskedBitmap?.takeIf { !it.isRecycled }?.let {
+                Canvas(it).drawRect(bounds, clearDirtyPaint)
+            }
         }
         inProgressBounds = null
         inProgressLastPoint = null
@@ -5408,7 +5448,7 @@ class DrawingView(context: android.content.Context) : View(context) {
      * the pen is lifted. It also makes eraser preview and final erasure identical.
      */
     private fun commitInProgressBitmap(target: Bitmap) {
-        val source = inProgressBitmap ?: return
+        val source = inProgressDisplayBitmap() ?: return
         val bounds = inProgressBounds ?: return
         val left = kotlin.math.floor(bounds.left).toInt().coerceIn(0, target.width)
         val top = kotlin.math.floor(bounds.top).toInt().coerceIn(0, target.height)
@@ -5658,7 +5698,9 @@ class DrawingView(context: android.content.Context) : View(context) {
         when (nextMode) {
             1 -> {
                 val source = selectionSourceForLayer(layer)
-                val base = source?.extractAlpha() ?: Bitmap.createBitmap(1920, 1080, Bitmap.Config.ALPHA_8)
+                // Use a dedicated ARGB alpha-bearing mask for consistent PorterDuff compositing.
+                val base = source?.copy(Bitmap.Config.ARGB_8888, false)
+                    ?: Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888)
                 pixelSelectionBaseMasks[layer] = base
                 pixelSelectionMasks[layer] = base
             }
@@ -6440,7 +6482,7 @@ class DrawingView(context: android.content.Context) : View(context) {
         val thirdBitmap = thirdBitmapFor(frame, createIfMissing = false)
         val backgroundBitmap = backgroundBitmapFor(frame, createIfMissing = false)
         val unifiedBitmap = bitmapFor(frame)
-        val wetBitmap = inProgressBitmap
+        val wetBitmap = inProgressDisplayBitmap()
         val wetBounds = inProgressBounds
 
         val showThird = isThirdVisible(frame)
