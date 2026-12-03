@@ -137,7 +137,9 @@ class MainActivity : Activity() {
     private var backgroundEraserToolButton: Button? = null
     private var thirdPencilToolButton: Button? = null
     private var thirdEraserToolButton: Button? = null
-    private var thirdVisibilityButton: Button? = null
+    private var foregroundPixelSelectionButton: Button? = null
+    private var backgroundPixelSelectionButton: Button? = null
+    private var thirdPixelSelectionButton: Button? = null
     private var eyedropperToolButton: Button? = null
     private var paperColorIndicator: View? = null
     private var waveform = FloatArray(0)
@@ -843,6 +845,8 @@ class MainActivity : Activity() {
             updateLayerVisibilityControls()
             scheduleAutosave()
         })
+        foregroundPixelSelectionButton = tool("ic_adjust_image", "Seleccionar capa principal") { cycleLayerPixelSelection(0, foregroundPixelSelectionButton) }
+        addToolCell(toolRow1, foregroundPixelSelectionButton!!)
 
         backgroundPencilToolButton = tool("ic_pencil_2", "Lápiz de fondo") {
             drawing.setBackgroundPencil(true)
@@ -861,6 +865,8 @@ class MainActivity : Activity() {
             updateLayerVisibilityControls()
             scheduleAutosave()
         })
+        backgroundPixelSelectionButton = tool("ic_adjust_image", "Seleccionar capa de fondo") { cycleLayerPixelSelection(1, backgroundPixelSelectionButton) }
+        addToolCell(toolRow2, backgroundPixelSelectionButton!!)
 
         // Herramientas generales: comparten una única fila y celdas del mismo ancho.
         pressureToolButton = tool("ic_pressure", "Presión del lápiz", iconSizeDp = 28) {
@@ -903,6 +909,8 @@ class MainActivity : Activity() {
         thirdEraserToolButton = tool("ic_eraser_3", "Goma capa 3") { drawing.setThirdEraser(true); refreshActiveToolControls(); setStatus("Goma de la capa 3 activa") }
         addToolCell(toolRow3, thirdEraserToolButton!!)
         addToolCell(toolRow3, tool("ic_clear", "Limpiar capa 3") { drawing.clearThirdLayer(); updateLayerVisibilityControls(); scheduleAutosave() })
+        thirdPixelSelectionButton = tool("ic_adjust_image", "Seleccionar capa 3") { cycleLayerPixelSelection(2, thirdPixelSelectionButton) }
+        addToolCell(toolRow3, thirdPixelSelectionButton!!)
         toolsGrid.addView(toolRow3, LinearLayout.LayoutParams(-1, dp(34)))
         toolsGrid.addView(toolRow4, LinearLayout.LayoutParams(-1, dp(34)))
         sideContent.addView(toolsGrid, LinearLayout.LayoutParams(-1, dp(136)))
