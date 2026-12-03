@@ -540,6 +540,7 @@ class MainActivity : Activity() {
             }
             onUndoGesture = { undoGlobal() }
             onRedoGesture = { redoGlobal() }
+            onFullscreenGesture = { setFullscreenMode(!fullscreenMode) }
             onStrokeCommitted = { patch -> enqueueStrokeHistory(patch) }
             onColorUsed = { usedColor -> rememberRecentColor(usedColor) }
             onColorPicked = { pickedColor ->
@@ -1211,12 +1212,12 @@ class MainActivity : Activity() {
             clipChildren = false
             clipToPadding = false
         }
-        sliderRail.addView(sizeSlider, LinearLayout.LayoutParams(dp(132), dp(32)))
-        sliderRail.addView(opacitySlider, LinearLayout.LayoutParams(dp(132), dp(32)))
+        sliderRail.addView(sizeSlider, LinearLayout.LayoutParams(dp(396), dp(32)))
+        sliderRail.addView(opacitySlider, LinearLayout.LayoutParams(dp(396), dp(32)))
         fullscreenSliderRail = sliderRail
         canvasArea.addView(
             sliderRail,
-            FrameLayout.LayoutParams(dp(264), dp(32), Gravity.LEFT or Gravity.TOP).apply {
+            FrameLayout.LayoutParams(dp(792), dp(32), Gravity.LEFT or Gravity.TOP).apply {
                 leftMargin = dp(108)
                 topMargin = -dp(6)
             }
@@ -4356,6 +4357,7 @@ class DrawingView(context: android.content.Context) : View(context) {
     var onHistoryAction: (() -> Unit)? = null
     var onUndoGesture: (() -> Unit)? = null
     var onRedoGesture: (() -> Unit)? = null
+    var onFullscreenGesture: (() -> Unit)? = null
     var onStrokeCommitted: ((StrokeHistoryPatch) -> Unit)? = null
     var onColorUsed: ((Int) -> Unit)? = null
     var onColorPicked: ((Int) -> Unit)? = null
