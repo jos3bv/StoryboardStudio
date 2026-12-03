@@ -828,6 +828,7 @@ class MainActivity : Activity() {
             scheduleAutosave()
         })
         foregroundPixelSelectionButton = tool("ic_pixel_selection", "Seleccionar capa principal") { cycleLayerPixelSelection(0, foregroundPixelSelectionButton) }
+        updatePixelSelectionButton(0, foregroundPixelSelectionButton)
         addToolCell(toolRow1, foregroundPixelSelectionButton!!)
 
         backgroundPencilToolButton = tool("ic_pencil_2", "Lápiz de fondo") {
@@ -850,6 +851,7 @@ class MainActivity : Activity() {
             scheduleAutosave()
         })
         backgroundPixelSelectionButton = tool("ic_pixel_selection", "Seleccionar capa de fondo") { cycleLayerPixelSelection(1, backgroundPixelSelectionButton) }
+        updatePixelSelectionButton(1, backgroundPixelSelectionButton)
         addToolCell(toolRow2, backgroundPixelSelectionButton!!)
 
         // Herramientas generales: comparten una única fila y celdas del mismo ancho.
@@ -894,6 +896,7 @@ class MainActivity : Activity() {
         addToolCell(toolRow3, thirdEraserToolButton!!)
         addToolCell(toolRow3, tool("ic_clear", "Limpiar capa 3") { drawing.clearPixelSelection(2); updatePixelSelectionButton(2, thirdPixelSelectionButton); drawing.clearThirdLayer(); updateLayerVisibilityControls(); scheduleAutosave() })
         thirdPixelSelectionButton = tool("ic_pixel_selection", "Seleccionar capa 3") { cycleLayerPixelSelection(2, thirdPixelSelectionButton) }
+        updatePixelSelectionButton(2, thirdPixelSelectionButton)
         addToolCell(toolRow3, thirdPixelSelectionButton!!)
         toolsGrid.addView(toolRow3, LinearLayout.LayoutParams(-1, dp(34)))
         toolsGrid.addView(toolRow4, LinearLayout.LayoutParams(-1, dp(34)))
