@@ -1352,7 +1352,6 @@ class MainActivity : Activity() {
                     child.includeFontPadding = false
                 } else if (child is SeekBar) {
                     child.minimumHeight = dp(24)
-                    child.minHeight = dp(24)
                     child.setPadding(dp(2), 0, dp(2), 0)
                 }
             }
