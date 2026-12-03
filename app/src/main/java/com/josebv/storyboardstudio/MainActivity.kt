@@ -538,6 +538,8 @@ class MainActivity : Activity() {
                 drawing.clearPlaybackPreviews()
                 if (!restoringHistory) scheduleHistoryRecord()
             }
+            onUndoGesture = { undoGlobal() }
+            onRedoGesture = { redoGlobal() }
             onStrokeCommitted = { patch -> enqueueStrokeHistory(patch) }
             onColorUsed = { usedColor -> rememberRecentColor(usedColor) }
             onColorPicked = { pickedColor ->
@@ -1126,7 +1128,6 @@ class MainActivity : Activity() {
         sideContent.addView(exports, LinearLayout.LayoutParams(-1, dp(40)))
         sidebar.addView(sideContent, LinearLayout.LayoutParams(0, -1, 1f))
 
-        // Sliders are positioned beside the canvas, matching the annotated layout.
         val sizeSlider = VerticalSliderView(this, "", 1, 200,
             drawing.activeBrushSize().toInt()) { value ->
             drawing.setActiveBrushSize(value.toFloat())
@@ -1150,15 +1151,15 @@ class MainActivity : Activity() {
         }
         canvasArea.addView(drawing, FrameLayout.LayoutParams(-1, -1))
 
-        val canvasButtons = LinearLayout(this).apply {
+        val historyButtons = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        addCanvasIconButton(canvasButtons, "ic_undo", "Deshacer") { undoGlobal() }
-        addCanvasIconButton(canvasButtons, "ic_redo", "Rehacer") { redoGlobal() }
-        canvasArea.addView(canvasButtons, FrameLayout.LayoutParams(-2, dp(48), Gravity.TOP or Gravity.LEFT).apply {
-            leftMargin = dp(30)
-            topMargin = dp(12)
+        addCanvasIconButton(historyButtons, "ic_undo", "Deshacer") { undoGlobal() }
+        addCanvasIconButton(historyButtons, "ic_redo", "Rehacer") { redoGlobal() }
+        canvasArea.addView(historyButtons, FrameLayout.LayoutParams(-2, dp(48), Gravity.BOTTOM or Gravity.LEFT).apply {
+            leftMargin = dp(12)
+            bottomMargin = dp(12)
         })
         val selectionActions = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1200,25 +1201,23 @@ class MainActivity : Activity() {
             topMargin = dp(12)
         })
 
+        // The vertical brush controls now hang from the lower edge of the top bar.
+        // Their track starts exactly at the canvas' upper boundary.
         val sliderRail = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
             setPadding(0, 0, 0, 0)
             clipChildren = false
             clipToPadding = false
         }
-        sliderRail.addView(sizeSlider, LinearLayout.LayoutParams(dp(32), 0, 1f))
-        sliderRail.addView(opacitySlider, LinearLayout.LayoutParams(dp(32), 0, 1f))
+        sliderRail.addView(sizeSlider, LinearLayout.LayoutParams(dp(32), dp(100)))
+        sliderRail.addView(opacitySlider, LinearLayout.LayoutParams(dp(32), dp(100)))
         fullscreenSliderRail = sliderRail
         canvasArea.addView(
             sliderRail,
-            FrameLayout.LayoutParams(dp(32), -1, Gravity.LEFT or Gravity.TOP).apply {
-                // The slider track is 6dp from its own left edge; offset it so
-                // the track's centerline sits exactly on the canvas boundary.
-                leftMargin = -dp(6)
-                topMargin = 0
-                rightMargin = 0
-                bottomMargin = 0
+            FrameLayout.LayoutParams(dp(64), dp(100), Gravity.LEFT or Gravity.TOP).apply {
+                leftMargin = dp(108)
+                topMargin = -dp(15)
             }
         )
         val centerButton = Button(this).apply {
@@ -1235,16 +1234,16 @@ class MainActivity : Activity() {
             setOnClickListener { drawing.resetViewport() }
             setButtonIcon(this, "ic_fit_canvas", 34, transparent = true)
         }
-        canvasArea.addView(centerButton, FrameLayout.LayoutParams(dp(42), dp(42), Gravity.BOTTOM or Gravity.LEFT).apply {
+        canvasArea.addView(centerButton, FrameLayout.LayoutParams(dp(42), dp(42), Gravity.TOP or Gravity.LEFT).apply {
             leftMargin = dp(12)
-            bottomMargin = dp(12)
+            topMargin = dp(8)
         })
         showPanelsButton = CanvasFullscreenControls.createToggleButton(this) {
             setFullscreenMode(!fullscreenMode)
         }
-        canvasArea.addView(showPanelsButton, FrameLayout.LayoutParams(dp(42), dp(42), Gravity.BOTTOM or Gravity.LEFT).apply {
+        canvasArea.addView(showPanelsButton, FrameLayout.LayoutParams(dp(42), dp(42), Gravity.TOP or Gravity.LEFT).apply {
             leftMargin = dp(60)
-            bottomMargin = dp(12)
+            topMargin = dp(8)
         })
 
         work.addView(canvasArea, LinearLayout.LayoutParams(0, -1, 0.83f))
@@ -4354,6 +4353,8 @@ private data class Stroke(
 class DrawingView(context: android.content.Context) : View(context) {
     var onChanged: (() -> Unit)? = null
     var onHistoryAction: (() -> Unit)? = null
+    var onUndoGesture: (() -> Unit)? = null
+    var onRedoGesture: (() -> Unit)? = null
     var onStrokeCommitted: ((StrokeHistoryPatch) -> Unit)? = null
     var onColorUsed: ((Int) -> Unit)? = null
     var onColorPicked: ((Int) -> Unit)? = null
@@ -5257,6 +5258,11 @@ class DrawingView(context: android.content.Context) : View(context) {
     private var viewportPanY = 0f
     private var lastFingerX = 0f
     private var lastFingerY = 0f
+    private var fingerSwipeStartX = 0f
+    private var fingerSwipeStartY = 0f
+    private var fingerSwipeStartTime = 0L
+    private var previousHorizontalSwipeDirection = 0
+    private var previousHorizontalSwipeTime = 0L
     private var previousSpan = 0f
     private var previousAngle = 0f
     private var previousMidX = 0f
@@ -7139,9 +7145,12 @@ class DrawingView(context: android.content.Context) : View(context) {
         if (!hasStylusPointer) {
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-            current = null
+                    current = null
                     lastFingerX = event.x
                     lastFingerY = event.y
+                    fingerSwipeStartX = event.x
+                    fingerSwipeStartY = event.y
+                    fingerSwipeStartTime = SystemClock.uptimeMillis()
                     previousSpan = 0f
                     return true
                 }
@@ -7174,8 +7183,39 @@ class DrawingView(context: android.content.Context) : View(context) {
                     }
                     return true
                 }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                MotionEvent.ACTION_UP -> {
                     previousSpan = 0f
+                    val dx = event.x - fingerSwipeStartX
+                    val dy = event.y - fingerSwipeStartY
+                    val elapsed = SystemClock.uptimeMillis() - fingerSwipeStartTime
+                    val direction = when {
+                        abs(dx) >= 120f * resources.displayMetrics.density &&
+                            abs(dy) <= 80f * resources.displayMetrics.density &&
+                            elapsed in 1L..650L -> if (dx < 0f) -1 else 1
+                        else -> 0
+                    }
+                    if (direction != 0) {
+                        val now = SystemClock.uptimeMillis()
+                        if (direction == previousHorizontalSwipeDirection &&
+                            now - previousHorizontalSwipeTime in 1L..700L) {
+                            if (direction < 0) onUndoGesture?.invoke() else onRedoGesture?.invoke()
+                            previousHorizontalSwipeDirection = 0
+                            previousHorizontalSwipeTime = 0L
+                        } else {
+                            previousHorizontalSwipeDirection = direction
+                            previousHorizontalSwipeTime = now
+                        }
+                    } else {
+                        previousHorizontalSwipeDirection = 0
+                        previousHorizontalSwipeTime = 0L
+                    }
+                    parent?.requestDisallowInterceptTouchEvent(false)
+                    return true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    previousSpan = 0f
+                    previousHorizontalSwipeDirection = 0
+                    previousHorizontalSwipeTime = 0L
                     parent?.requestDisallowInterceptTouchEvent(false)
                     return true
                 }
