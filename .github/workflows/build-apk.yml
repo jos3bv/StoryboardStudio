@@ -7,6 +7,7 @@ on:
       - main
       - master
       - feature/three-drawing-layers-transform-bounds-0.9.102
+      - feature/uniform-five-icon-rows-0.9.117
 
 permissions:
   contents: read
