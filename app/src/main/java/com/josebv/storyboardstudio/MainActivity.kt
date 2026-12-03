@@ -146,8 +146,8 @@ class MainActivity : Activity() {
     private var inlineColorPicker: HueSatValPickerView? = null
     private var selectedColorIndicator: View? = null
     private var selectionActionsView: View? = null
-    private var brushSizeSlider: VerticalSliderView? = null
-    private var brushOpacitySlider: VerticalSliderView? = null
+    private var brushSizeSlider: HorizontalSliderView? = null
+    private var brushOpacitySlider: HorizontalSliderView? = null
     private var fullscreenMode = false
     private var fullscreenHeader: View? = null
     private var fullscreenSidebar: View? = null
@@ -1128,13 +1128,13 @@ class MainActivity : Activity() {
         sideContent.addView(exports, LinearLayout.LayoutParams(-1, dp(40)))
         sidebar.addView(sideContent, LinearLayout.LayoutParams(0, -1, 1f))
 
-        val sizeSlider = VerticalSliderView(this, "", 1, 200,
+        val sizeSlider = HorizontalSliderView(this, "", 1, 200,
             drawing.activeBrushSize().toInt()) { value ->
             drawing.setActiveBrushSize(value.toFloat())
             scheduleAutosave()
         }
         brushSizeSlider = sizeSlider
-        val opacitySlider = VerticalSliderView(this, "", 0, 100,
+        val opacitySlider = HorizontalSliderView(this, "", 0, 100,
             drawing.brushOpacity()) { value ->
             drawing.configureBrush(drawing.activeBrushSize(), value * 255 / 100, drawing.pressureEnabled())
             scheduleAutosave()
@@ -1201,23 +1201,24 @@ class MainActivity : Activity() {
             topMargin = dp(12)
         })
 
-        // The vertical brush controls now hang from the lower edge of the top bar.
-        // Their track starts exactly at the canvas' upper boundary.
+        // Horizontal brush controls sit on the lower edge of the header.
+        // The line itself is drawn 6dp below the rail top, so the rail overlaps
+        // the canvas by 6dp and the track aligns exactly with that boundary.
         val sliderRail = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            gravity = Gravity.TOP or Gravity.CENTER_VERTICAL
             setPadding(0, 0, 0, 0)
             clipChildren = false
             clipToPadding = false
         }
-        sliderRail.addView(sizeSlider, LinearLayout.LayoutParams(dp(32), dp(100)))
-        sliderRail.addView(opacitySlider, LinearLayout.LayoutParams(dp(32), dp(100)))
+        sliderRail.addView(sizeSlider, LinearLayout.LayoutParams(dp(132), dp(32)))
+        sliderRail.addView(opacitySlider, LinearLayout.LayoutParams(dp(132), dp(32)))
         fullscreenSliderRail = sliderRail
         canvasArea.addView(
             sliderRail,
-            FrameLayout.LayoutParams(dp(64), dp(100), Gravity.LEFT or Gravity.TOP).apply {
+            FrameLayout.LayoutParams(dp(264), dp(32), Gravity.LEFT or Gravity.TOP).apply {
                 leftMargin = dp(108)
-                topMargin = -dp(15)
+                topMargin = -dp(6)
             }
         )
         val centerButton = Button(this).apply {
@@ -1455,7 +1456,9 @@ class MainActivity : Activity() {
         fullscreenTimeline?.visibility = if (enabled) View.GONE else View.VISIBLE
         fullscreenSliderRail?.visibility = View.VISIBLE
         (fullscreenSliderRail?.layoutParams as? FrameLayout.LayoutParams)?.let { params ->
-            params.leftMargin = -dp(6)
+            // Canvas begins immediately below the header in normal mode and at
+            // the screen edge in fullscreen; the same 6dp overlap aligns the track.
+            params.topMargin = -dp(6)
             fullscreenSliderRail?.layoutParams = params
         }
         showPanelsButton?.visibility = View.VISIBLE
@@ -4274,7 +4277,7 @@ private class HueSatValPickerView(
     }
 }
 
-private class VerticalSliderView(
+private class HorizontalSliderView(
     context: android.content.Context,
     private val shortLabel: String,
     private val minimum: Int,
@@ -4293,27 +4296,25 @@ private class VerticalSliderView(
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        val cx = 6f * density
-        val top = 15f * density
-        val bottom = height - 15f * density
+        val left = 15f * density
+        val right = width - 15f * density
+        val centerY = 6f * density
         paint.color = Color.rgb(135, 135, 135)
         paint.strokeWidth = 3f * density
-        canvas.drawLine(cx, top, cx, bottom, paint)
+        canvas.drawLine(left, centerY, right, centerY, paint)
         val fraction = if (maximum == minimum) 0f else (value - minimum).toFloat() / (maximum - minimum)
-        val y = bottom - fraction * (bottom - top)
+        val x = left + fraction * (right - left)
         paint.color = Color.rgb(190, 190, 190)
-        canvas.drawRoundRect(cx - 4f * density, y - 14f * density, cx + 4f * density,
-            y + 14f * density, 4f * density, 4f * density, paint)
-        paint.textAlign = Paint.Align.LEFT
+        canvas.drawRoundRect(x - 14f * density, centerY - 4f * density, x + 14f * density,
+            centerY + 4f * density, 4f * density, 4f * density, paint)
+        paint.textAlign = Paint.Align.CENTER
         paint.textSize = 9f * density
         paint.typeface = Typeface.create("sans-serif", Typeface.BOLD)
-        if (shortLabel.isNotBlank()) canvas.drawText(shortLabel, cx, 11f * density, paint)
+        if (shortLabel.isNotBlank()) canvas.drawText(shortLabel, x, height - 2f * density, paint)
         if (showValue) {
             paint.textSize = 9f * density
             paint.color = Color.WHITE
-            // The value is beside the thumb, not above it.
-            canvas.drawText(value.toString(), cx + thumbRadius + 4f * density,
-                (y + 3f * density).coerceIn(15f * density, height - 15f * density), paint)
+            canvas.drawText(value.toString(), x, (centerY + 20f * density).coerceAtMost(height.toFloat()), paint)
         }
         paint.textAlign = Paint.Align.LEFT
     }
@@ -4321,9 +4322,9 @@ private class VerticalSliderView(
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (event.actionMasked == MotionEvent.ACTION_DOWN || event.actionMasked == MotionEvent.ACTION_MOVE) {
             showValue = true
-            val top = 15f * density
-            val bottom = height - 15f * density
-            val fraction = (1f - ((event.y - top) / (bottom - top).coerceAtLeast(1f))).coerceIn(0f, 1f)
+            val left = 15f * density
+            val right = width - 15f * density
+            val fraction = ((event.x - left) / (right - left).coerceAtLeast(1f)).coerceIn(0f, 1f)
             val next = (minimum + fraction * (maximum - minimum)).toInt().coerceIn(minimum, maximum)
             if (next != value) {
                 value = next
@@ -5258,15 +5259,11 @@ class DrawingView(context: android.content.Context) : View(context) {
     private var viewportPanY = 0f
     private var lastFingerX = 0f
     private var lastFingerY = 0f
-    private var fingerSwipeStartX = 0f
-    private var fingerSwipeStartY = 0f
-    private var fingerSwipeStartTime = 0L
-    private var previousHorizontalSwipeDirection = 0
-    private var previousHorizontalSwipeTime = 0L
-    private var previousHorizontalSwipePanX = 0f
-    private var previousHorizontalSwipePanY = 0f
-    private var currentFingerSwipePanX = 0f
-    private var currentFingerSwipePanY = 0f
+    private var fingerTapStartX = 0f
+    private var fingerTapStartY = 0f
+    private var fingerTapStartTime = 0L
+    private var previousTapSide = 0
+    private var previousTapTime = 0L
     private var previousSpan = 0f
     private var previousAngle = 0f
     private var previousMidX = 0f
@@ -7152,11 +7149,9 @@ class DrawingView(context: android.content.Context) : View(context) {
                     current = null
                     lastFingerX = event.x
                     lastFingerY = event.y
-                    fingerSwipeStartX = event.x
-                    fingerSwipeStartY = event.y
-                    fingerSwipeStartTime = SystemClock.uptimeMillis()
-                    currentFingerSwipePanX = 0f
-                    currentFingerSwipePanY = 0f
+                    fingerTapStartX = event.x
+                    fingerTapStartY = event.y
+                    fingerTapStartTime = SystemClock.uptimeMillis()
                     previousSpan = 0f
                     return true
                 }
@@ -7176,8 +7171,6 @@ class DrawingView(context: android.content.Context) : View(context) {
                         val panDeltaY = event.y - lastFingerY
                         viewportPanX += panDeltaX
                         viewportPanY += panDeltaY
-                        currentFingerSwipePanX += panDeltaX
-                        currentFingerSwipePanY += panDeltaY
                         lastFingerX = event.x
                         lastFingerY = event.y
                         invalidate()
@@ -7195,49 +7188,34 @@ class DrawingView(context: android.content.Context) : View(context) {
                 }
                 MotionEvent.ACTION_UP -> {
                     previousSpan = 0f
-                    val dx = event.x - fingerSwipeStartX
-                    val dy = event.y - fingerSwipeStartY
-                    val elapsed = SystemClock.uptimeMillis() - fingerSwipeStartTime
-                    val direction = when {
-                        abs(dx) >= 120f * resources.displayMetrics.density &&
-                            abs(dy) <= 80f * resources.displayMetrics.density &&
-                            elapsed in 1L..650L -> if (dx < 0f) -1 else 1
-                        else -> 0
-                    }
-                    if (direction != 0) {
+                    val dx = event.x - fingerTapStartX
+                    val dy = event.y - fingerTapStartY
+                    val elapsed = SystemClock.uptimeMillis() - fingerTapStartTime
+                    val isTap = abs(dx) <= 24f * resources.displayMetrics.density &&
+                        abs(dy) <= 24f * resources.displayMetrics.density &&
+                        elapsed in 1L..250L
+                    if (isTap) {
+                        val side = if (fingerTapStartX < width / 2f) -1 else 1
                         val now = SystemClock.uptimeMillis()
-                        if (direction == previousHorizontalSwipeDirection &&
-                            now - previousHorizontalSwipeTime in 1L..700L) {
-                            // A recognized double-swipe is a history command, not a canvas pan.
-                            viewportPanX -= previousHorizontalSwipePanX + currentFingerSwipePanX
-                            viewportPanY -= previousHorizontalSwipePanY + currentFingerSwipePanY
-                            invalidate()
-                            if (direction < 0) onUndoGesture?.invoke() else onRedoGesture?.invoke()
-                            previousHorizontalSwipeDirection = 0
-                            previousHorizontalSwipeTime = 0L
-                            previousHorizontalSwipePanX = 0f
-                            previousHorizontalSwipePanY = 0f
+                        if (side == previousTapSide && now - previousTapTime in 1L..350L) {
+                            if (side < 0) onUndoGesture?.invoke() else onRedoGesture?.invoke()
+                            previousTapSide = 0
+                            previousTapTime = 0L
                         } else {
-                            previousHorizontalSwipeDirection = direction
-                            previousHorizontalSwipeTime = now
-                            previousHorizontalSwipePanX = currentFingerSwipePanX
-                            previousHorizontalSwipePanY = currentFingerSwipePanY
+                            previousTapSide = side
+                            previousTapTime = now
                         }
                     } else {
-                        previousHorizontalSwipeDirection = 0
-                        previousHorizontalSwipeTime = 0L
-                        previousHorizontalSwipePanX = 0f
-                        previousHorizontalSwipePanY = 0f
+                        previousTapSide = 0
+                        previousTapTime = 0L
                     }
                     parent?.requestDisallowInterceptTouchEvent(false)
                     return true
                 }
                 MotionEvent.ACTION_CANCEL -> {
                     previousSpan = 0f
-                    previousHorizontalSwipeDirection = 0
-                    previousHorizontalSwipeTime = 0L
-                    previousHorizontalSwipePanX = 0f
-                    previousHorizontalSwipePanY = 0f
+                    previousTapSide = 0
+                    previousTapTime = 0L
                     parent?.requestDisallowInterceptTouchEvent(false)
                     return true
                 }
