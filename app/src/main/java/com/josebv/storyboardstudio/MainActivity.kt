@@ -5379,6 +5379,7 @@ class DrawingView(context: android.content.Context) : View(context) {
         if (!mask.isRecycled && !bitmap.isRecycled) Canvas(bitmap).drawBitmap(mask, 0f, 0f, selectionMaskPaint)
     }
 
+    private fun expandInProgressBounds(point: PointF, width: Float) {
         val pad = width * 0.5f + 3f
         val bounds = inProgressBounds ?: RectF(point.x, point.y, point.x, point.y).also { inProgressBounds = it }
         bounds.union(point.x - pad, point.y - pad, point.x + pad, point.y + pad)
