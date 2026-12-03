@@ -137,6 +137,7 @@ class MainActivity : Activity() {
     private var backgroundEraserToolButton: Button? = null
     private var thirdPencilToolButton: Button? = null
     private var thirdEraserToolButton: Button? = null
+    private var thirdVisibilityButton: Button? = null
     private var foregroundPixelSelectionButton: Button? = null
     private var backgroundPixelSelectionButton: Button? = null
     private var thirdPixelSelectionButton: Button? = null
