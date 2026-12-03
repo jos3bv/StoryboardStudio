@@ -5216,6 +5216,23 @@ class DrawingView(context: android.content.Context) : View(context) {
         strokeJoin = Paint.Join.ROUND
         isDither = true
     }
+    // Reused by DrawingView.onDraw to avoid per-frame object allocation.
+    private val bitmapFilterPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val boardPaperPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val selectionBitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val selectionOutlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(35, 155, 235)
+        style = Paint.Style.STROKE
+        strokeWidth = 3f
+        pathEffect = android.graphics.DashPathEffect(floatArrayOf(12f, 8f), 0f)
+    }
+    private val lassoPath = Path()
+    private val lassoPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(35, 155, 235)
+        style = Paint.Style.STROKE
+        strokeWidth = 3f
+        pathEffect = android.graphics.DashPathEffect(floatArrayOf(10f, 7f), 0f)
+    }
     private val inProgressDisplayPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val inProgressDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val clearDirtyPaint = Paint().apply {
@@ -6477,14 +6494,15 @@ class DrawingView(context: android.content.Context) : View(context) {
         if (playbackPreviewActive && playbackImage != null && !playbackImage.isRecycled) {
             canvas.drawBitmap(
                 playbackImage, null, boardBounds,
-                Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+                bitmapFilterPaint
             )
             canvas.restore()
             canvas.restore()
             return
         }
         // The editable bitmap stays transparent; the paper color is composited underneath.
-        canvas.drawRect(boardBounds, Paint().apply { color = canvasPaperColor(frame); style = Paint.Style.FILL })
+        boardPaperPaint.color = canvasPaperColor(frame)
+        canvas.drawRect(boardBounds, boardPaperPaint)
         // Reference image is always behind the background-pencil and foreground-pencil layers.
         drawReferenceImageLayer(canvas, frame, showTransformHandles = true)
         // One RGBA bitmap is the complete artwork for this frame; transparency is preserved.
@@ -6502,14 +6520,14 @@ class DrawingView(context: android.content.Context) : View(context) {
                 // Preview erasing on layer 3 with the same destination-out compositing
                 // used by the other layer erasers; do not show the mask as white ink.
                 val thirdLayer = canvas.saveLayer(boardBounds, null)
-                thirdBitmap?.let { canvas.drawBitmap(it, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG)) }
+                thirdBitmap?.let { canvas.drawBitmap(it, 0f, 0f, bitmapFilterPaint) }
                 canvas.save()
                 canvas.clipRect(wetBounds)
                 canvas.drawBitmap(wetBitmap, 0f, 0f, inProgressErasePaint)
                 canvas.restore()
                 canvas.restoreToCount(thirdLayer)
             } else {
-                thirdBitmap?.let { canvas.drawBitmap(it, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG)) }
+                thirdBitmap?.let { canvas.drawBitmap(it, 0f, 0f, bitmapFilterPaint) }
                 if (current != null && inProgressThirdLayer && wetBitmap != null && wetBounds != null) {
                     canvas.save()
                     canvas.clipRect(wetBounds)
@@ -6525,14 +6543,14 @@ class DrawingView(context: android.content.Context) : View(context) {
             if (current != null && inProgressBackground && wetBitmap != null && wetBounds != null) {
                 if (inProgressErase) {
                     val bgLayer = canvas.saveLayer(boardBounds, null)
-                    backgroundBitmap?.let { canvas.drawBitmap(it, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG)) }
+                    backgroundBitmap?.let { canvas.drawBitmap(it, 0f, 0f, bitmapFilterPaint) }
                     canvas.save()
                     canvas.clipRect(wetBounds)
                     canvas.drawBitmap(wetBitmap, 0f, 0f, inProgressErasePaint)
                     canvas.restore()
                     canvas.restoreToCount(bgLayer)
                 } else {
-                    backgroundBitmap?.let { canvas.drawBitmap(it, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG)) }
+                    backgroundBitmap?.let { canvas.drawBitmap(it, 0f, 0f, bitmapFilterPaint) }
                     canvas.save()
                     canvas.clipRect(wetBounds)
                     inProgressDisplayPaint.alpha = inProgressAlpha
@@ -6541,21 +6559,21 @@ class DrawingView(context: android.content.Context) : View(context) {
                     canvas.restore()
                 }
             } else {
-                backgroundBitmap?.let { canvas.drawBitmap(it, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG)) }
+                backgroundBitmap?.let { canvas.drawBitmap(it, 0f, 0f, bitmapFilterPaint) }
             }
         }
 
         if (showForeground) {
             if (current != null && inProgressErase && !inProgressBackground && !inProgressThirdLayer && wetBitmap != null && wetBounds != null) {
                 val inkLayer = canvas.saveLayer(boardBounds, null)
-                canvas.drawBitmap(unifiedBitmap, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
+                canvas.drawBitmap(unifiedBitmap, 0f, 0f, bitmapFilterPaint)
                 canvas.save()
                 canvas.clipRect(wetBounds)
                 canvas.drawBitmap(wetBitmap, 0f, 0f, inProgressErasePaint)
                 canvas.restore()
                 canvas.restoreToCount(inkLayer)
             } else {
-                canvas.drawBitmap(unifiedBitmap, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
+                canvas.drawBitmap(unifiedBitmap, 0f, 0f, bitmapFilterPaint)
                 if (current != null && !inProgressBackground && !inProgressThirdLayer && wetBitmap != null && wetBounds != null) {
                     canvas.save()
                     canvas.clipRect(wetBounds)
@@ -6573,16 +6591,11 @@ class DrawingView(context: android.content.Context) : View(context) {
             canvas.translate(selectionTranslateX, selectionTranslateY)
             canvas.rotate(selectionRotation, selectionCenterX, selectionCenterY)
             canvas.scale(selectionScale, selectionScale, selectionCenterX, selectionCenterY)
-            val selectionPaintBitmap = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
             // Preserve the original layer order while the selection floats.
-            selectedThirdPixels?.let { canvas.drawBitmap(it, selectionPixelBounds.left, selectionPixelBounds.top, selectionPaintBitmap) }
-            selectedBackgroundPixels?.let { canvas.drawBitmap(it, selectionPixelBounds.left, selectionPixelBounds.top, selectionPaintBitmap) }
-            selectedPixels?.let { canvas.drawBitmap(it, selectionPixelBounds.left, selectionPixelBounds.top, selectionPaintBitmap) }
-            val selectionPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.rgb(35, 155, 235); style = Paint.Style.STROKE; strokeWidth = 3f
-                pathEffect = android.graphics.DashPathEffect(floatArrayOf(12f, 8f), 0f)
-            }
-            canvas.drawRect(selectionPixelBounds, selectionPaint)
+            selectedThirdPixels?.let { canvas.drawBitmap(it, selectionPixelBounds.left, selectionPixelBounds.top, selectionBitmapPaint) }
+            selectedBackgroundPixels?.let { canvas.drawBitmap(it, selectionPixelBounds.left, selectionPixelBounds.top, selectionBitmapPaint) }
+            selectedPixels?.let { canvas.drawBitmap(it, selectionPixelBounds.left, selectionPixelBounds.top, selectionBitmapPaint) }
+            canvas.drawRect(selectionPixelBounds, selectionOutlinePaint)
             canvas.restore()
         } else if (hasSelection()) {
             canvas.save()
@@ -6591,26 +6604,14 @@ class DrawingView(context: android.content.Context) : View(context) {
             canvas.scale(selectionScale, selectionScale, selectionCenterX, selectionCenterY)
             selectedStrokes.forEach { drawStroke(canvas, it) }
             val bounds = selectionBounds()
-            val selectionPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.rgb(35, 155, 235)
-                style = Paint.Style.STROKE
-                strokeWidth = 3f
-                pathEffect = android.graphics.DashPathEffect(floatArrayOf(12f, 8f), 0f)
-            }
-            canvas.drawRect(bounds, selectionPaint)
+            canvas.drawRect(bounds, selectionOutlinePaint)
             canvas.restore()
         }
         if (lassoEnabled && lassoPoints.size > 1) {
-            val path = Path().apply {
-                moveTo(lassoPoints[0].x, lassoPoints[0].y)
-                for (i in 1 until lassoPoints.size) lineTo(lassoPoints[i].x, lassoPoints[i].y)
-            }
-            canvas.drawPath(path, Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.rgb(35, 155, 235)
-                style = Paint.Style.STROKE
-                strokeWidth = 3f
-                pathEffect = android.graphics.DashPathEffect(floatArrayOf(10f, 7f), 0f)
-            })
+            lassoPath.reset()
+            lassoPath.moveTo(lassoPoints[0].x, lassoPoints[0].y)
+            for (i in 1 until lassoPoints.size) lassoPath.lineTo(lassoPoints[i].x, lassoPoints[i].y)
+            canvas.drawPath(lassoPath, lassoPaint)
         }
         canvas.restoreToCount(layer)
         canvas.restore()
