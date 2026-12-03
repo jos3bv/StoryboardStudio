@@ -1,0 +1,7 @@
+<resources>
+    <style name="AppTheme">
+        <item name="android:windowSplashScreenBackground">#171A1F</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@android:color/transparent</item>
+        <item name="android:windowSplashScreenIconBackgroundColor">@android:color/transparent</item>
+    </style>
+</resources>
