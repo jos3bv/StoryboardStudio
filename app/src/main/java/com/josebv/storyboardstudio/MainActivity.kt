@@ -2315,7 +2315,7 @@ class MainActivity : Activity() {
     private fun editDuration() {
         val input = EditText(this).apply {
             inputType = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL
-            setText(String.format("%.2f", frameDurations[currentFrame] / 1000f).replace(',', '.'))
+            setText(String.format(java.util.Locale.US, "%.2f", frameDurations[currentFrame] / 1000f))
             hint = "Segundos"
         }
         AlertDialog.Builder(this)
@@ -2590,6 +2590,7 @@ class MainActivity : Activity() {
     }
 
     @Deprecated("Legacy callback retained for broad Android compatibility")
+    @android.annotation.SuppressLint("WrongConstant")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (resultCode != RESULT_OK || data?.data == null) return
