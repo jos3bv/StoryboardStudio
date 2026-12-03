@@ -5266,6 +5266,11 @@ class DrawingView(context: android.content.Context) : View(context) {
     private var fingerTapStartTime = 0L
     private var previousTapSide = 0
     private var previousTapTime = 0L
+    private var twoFingerTapStartTime = 0L
+    private var twoFingerTapStartX = 0f
+    private var twoFingerTapStartY = 0f
+    private var twoFingerTapCandidate = false
+    private var previousTwoFingerTapTime = 0L
     private var previousSpan = 0f
     private var previousAngle = 0f
     private var previousMidX = 0f
@@ -7158,15 +7163,29 @@ class DrawingView(context: android.content.Context) : View(context) {
                     return true
                 }
                 MotionEvent.ACTION_POINTER_DOWN -> {
-                    if (event.pointerCount >= 2) {
+                    if (event.pointerCount == 2) {
+                        twoFingerTapStartTime = SystemClock.uptimeMillis()
+                        twoFingerTapStartX = (event.getX(0) + event.getX(1)) * 0.5f
+                        twoFingerTapStartY = (event.getY(0) + event.getY(1)) * 0.5f
+                        twoFingerTapCandidate = true
                         parent?.requestDisallowInterceptTouchEvent(true)
                         previousSpan = 0f
                         updateTwoFingerTransform(event)
+                    } else {
+                        twoFingerTapCandidate = false
                     }
                     return true
                 }
                 MotionEvent.ACTION_MOVE -> {
                     if (event.pointerCount >= 2) {
+                        if (twoFingerTapCandidate) {
+                            val cx = (event.getX(0) + event.getX(1)) * 0.5f
+                            val cy = (event.getY(0) + event.getY(1)) * 0.5f
+                            val limit = 18f * resources.displayMetrics.density
+                            if (kotlin.math.hypot((cx-twoFingerTapStartX).toDouble(), (cy-twoFingerTapStartY).toDouble()) > limit) {
+                                twoFingerTapCandidate = false
+                            }
+                        }
                         updateTwoFingerTransform(event)
                     } else {
                         val panDeltaX = event.x - lastFingerX
@@ -7180,6 +7199,16 @@ class DrawingView(context: android.content.Context) : View(context) {
                     return true
                 }
                 MotionEvent.ACTION_POINTER_UP -> {
+                    if (event.pointerCount == 2 && twoFingerTapCandidate) {
+                        val elapsed = SystemClock.uptimeMillis() - twoFingerTapStartTime
+                        val remainingIndex = if (event.actionIndex == 0) 1 else 0
+                        val rx = event.getX(remainingIndex)
+                        val ry = event.getY(remainingIndex)
+                        val limit = 18f * resources.displayMetrics.density
+                        if (kotlin.math.hypot((rx-twoFingerTapStartX).toDouble(), (ry-twoFingerTapStartY).toDouble()) > limit || elapsed !in 1L..280L) {
+                            twoFingerTapCandidate = false
+                        }
+                    } else if (event.pointerCount > 2) twoFingerTapCandidate = false
                     previousSpan = 0f
                     val remaining = if (event.actionIndex == 0) 1 else 0
                     if (remaining < event.pointerCount) {
@@ -7190,6 +7219,20 @@ class DrawingView(context: android.content.Context) : View(context) {
                 }
                 MotionEvent.ACTION_UP -> {
                     previousSpan = 0f
+                    if (twoFingerTapCandidate) {
+                        val now = SystemClock.uptimeMillis()
+                        val elapsed = now - twoFingerTapStartTime
+                        val dx = event.x - twoFingerTapStartX
+                        val dy = event.y - twoFingerTapStartY
+                        val limit = 18f * resources.displayMetrics.density
+                        if (elapsed in 1L..350L && kotlin.math.hypot(dx.toDouble(), dy.toDouble()) <= limit) {
+                            if (previousTwoFingerTapTime > 0L && now - previousTwoFingerTapTime in 1L..450L) {
+                                onFullscreenGesture?.invoke()
+                                previousTwoFingerTapTime = 0L
+                            } else previousTwoFingerTapTime = now
+                        } else previousTwoFingerTapTime = 0L
+                    }
+                    twoFingerTapCandidate = false
                     val dx = event.x - fingerTapStartX
                     val dy = event.y - fingerTapStartY
                     val elapsed = SystemClock.uptimeMillis() - fingerTapStartTime
@@ -7216,6 +7259,8 @@ class DrawingView(context: android.content.Context) : View(context) {
                 }
                 MotionEvent.ACTION_CANCEL -> {
                     previousSpan = 0f
+                    twoFingerTapCandidate = false
+                    previousTwoFingerTapTime = 0L
                     previousTapSide = 0
                     previousTapTime = 0L
                     parent?.requestDisallowInterceptTouchEvent(false)
