@@ -27,4 +27,10 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
+
+    lint {
+        // targetSdk 28 is intentionally retained until legacy public Documents
+        // storage is migrated without risking existing BVStoryBoarder projects.
+        disable += "ExpiredTargetSdkVersion"
+    }
 }
