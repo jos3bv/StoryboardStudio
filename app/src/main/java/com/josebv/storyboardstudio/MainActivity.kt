@@ -5502,6 +5502,7 @@ class DrawingView(context: android.content.Context) : View(context) {
     }
     fun clearProject() {
         clearPlaybackPreviews()
+        clearPixelSelectionMasks()
         // Restore/dispose any floating lasso selection before deleting the source frame.
         cancelSelection()
         frames.clear()
