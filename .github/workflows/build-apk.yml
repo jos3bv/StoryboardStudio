@@ -32,7 +32,7 @@ on:
       - feature/third-layer-live-preview-reference-collage-0.9.105
       - feature/autosave-idle-tools-text-0.9.106
       - feature/idle-autosave-panel-svg-0.9.107
-      - feature/brush-pixel-selection-fullscreen-0.9.117
+      - feature/uniform-five-icon-rows-0.9.117
 
 permissions:
   contents: read
