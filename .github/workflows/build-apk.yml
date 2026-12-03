@@ -1,4 +1,4 @@
-name: Build BV Storyboarder APK # release 0.9.119
+name: Build BV Storyboarder APK # release 0.9.120
 
 on:
   workflow_dispatch:
@@ -35,6 +35,7 @@ on:
       - feature/uniform-five-icon-rows-0.9.117
       - fix/alpha-pixel-selection-icons-0.9.118
       - fix/startup-stability-performance-0.9.119
+      - fix/pixel-selection-three-states-0.9.120
 
 permissions:
   contents: read
@@ -123,7 +124,7 @@ jobs:
         run: |
           set -euo pipefail
           SOURCE_APK="app/build/outputs/apk/debug/app-debug.apk"
-          VERSIONED_APK="app/build/outputs/apk/debug/BV-Storyboarder-0.9.119.apk"
+          VERSIONED_APK="app/build/outputs/apk/debug/BV-Storyboarder-0.9.120.apk"
           test -s "$SOURCE_APK"
           mv "$SOURCE_APK" "$VERSIONED_APK"
           test -s "$VERSIONED_APK"
@@ -131,7 +132,7 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: BV-Storyboarder-0.9.119
-          path: app/build/outputs/apk/debug/BV-Storyboarder-0.9.119.apk
+          name: BV-Storyboarder-0.9.120
+          path: app/build/outputs/apk/debug/BV-Storyboarder-0.9.120.apk
           if-no-files-found: error
           retention-days: 30
