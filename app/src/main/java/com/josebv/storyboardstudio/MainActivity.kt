@@ -5964,6 +5964,8 @@ class DrawingView(context: android.content.Context) : View(context) {
     }
 
     fun duplicateFrame(source: Int, target: Int) {
+        // Frame indices change: discard previews cached under the previous ordering.
+        clearPlaybackPreviews()
         bakeLegacyFrame(source)
         val sourceBitmap = bitmapFor(source).copy(Bitmap.Config.ARGB_8888, true)
         val sourceBackgroundBitmap = backgroundFrameBitmaps[source]?.takeIf { !it.isRecycled }?.copy(Bitmap.Config.ARGB_8888, true)
@@ -6086,6 +6088,8 @@ class DrawingView(context: android.content.Context) : View(context) {
     }
 
     fun removeFrame(index: Int) {
+        // Frame indices change: discard previews cached under the previous ordering.
+        clearPlaybackPreviews()
         val newFrames = mutableMapOf<Int, MutableList<Stroke>>()
         frames.forEach { (key, value) -> if (key != index) newFrames[if (key > index) key - 1 else key] = value }
         frames.clear()
@@ -6165,6 +6169,8 @@ class DrawingView(context: android.content.Context) : View(context) {
     }
 
     fun moveFrame(from: Int, to: Int) {
+        // Frame indices change: discard previews cached under the previous ordering.
+        clearPlaybackPreviews()
         if (from == to) return
         val allKeys = (frames.keys + frameBitmaps.keys + frameBitmapFiles.keys + backgroundFrameBitmaps.keys +
             backgroundFrameBitmapFiles.keys + thirdFrameBitmaps.keys + thirdFrameBitmapFiles.keys + thirdVisibleByFrame.keys + referenceFrameBitmaps.keys + referenceFrameBitmapFiles.keys +
