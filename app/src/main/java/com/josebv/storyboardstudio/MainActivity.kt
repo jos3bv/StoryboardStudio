@@ -1518,19 +1518,23 @@ class MainActivity : Activity() {
         val svgBitmap = svgAsset?.let { loadSvgIconBitmap(it, size) }
         val resourceId = resources.getIdentifier(drawableName, "drawable", packageName)
         if (svgBitmap == null && resourceId == 0) return
-        val sourceDrawable = if (svgBitmap == null && Build.VERSION.SDK_INT >= 21) {
-            resources.getDrawable(resourceId, theme)
-        } else {
-            @Suppress("DEPRECATION")
-            resources.getDrawable(resourceId)
-        }
-        val bitmap = svgBitmap ?: if (sourceDrawable is android.graphics.drawable.BitmapDrawable) {
-            Bitmap.createScaledBitmap(sourceDrawable.bitmap, size, size, true)
-        } else {
-            Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888).also { target ->
-                val iconCanvas = Canvas(target)
-                sourceDrawable.setBounds(0, 0, size, size)
-                sourceDrawable.draw(iconCanvas)
+        // SVG-backed controls may not have an Android drawable resource ID.
+        // Never call Resources.getDrawable(0): it throws NotFoundException during startup.
+        val bitmap = svgBitmap ?: run {
+            val sourceDrawable = if (Build.VERSION.SDK_INT >= 21) {
+                resources.getDrawable(resourceId, theme)
+            } else {
+                @Suppress("DEPRECATION")
+                resources.getDrawable(resourceId)
+            }
+            if (sourceDrawable is android.graphics.drawable.BitmapDrawable) {
+                Bitmap.createScaledBitmap(sourceDrawable.bitmap, size, size, true)
+            } else {
+                Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888).also { target ->
+                    val iconCanvas = Canvas(target)
+                    sourceDrawable.setBounds(0, 0, size, size)
+                    sourceDrawable.draw(iconCanvas)
+                }
             }
         }
         val drawable = android.graphics.drawable.BitmapDrawable(resources, bitmap)
@@ -5203,9 +5207,6 @@ class DrawingView(context: android.content.Context) : View(context) {
     // Separate masked preview prevents repeated DST_IN operations from reducing
     // antialiased edge alpha as each S Pen sample arrives.
     private var inProgressMaskedBitmap: Bitmap? = null
-    private val inProgressMaskedClearPaint = Paint().apply {
-        xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
-    }
     private val inProgressMaskedCopyPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
         xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC)
     }
@@ -5376,11 +5377,11 @@ class DrawingView(context: android.content.Context) : View(context) {
     private fun inProgressDisplayBitmap(): Bitmap? =
         if (inProgressSelectionMask != null) inProgressMaskedBitmap else inProgressBitmap
 
-    private fun applyInProgressSelectionMask() {
+    private fun applyInProgressSelectionMask(region: RectF? = inProgressBounds) {
         val mask = inProgressSelectionMask ?: return
         val source = inProgressBitmap ?: return
         if (mask.isRecycled || source.isRecycled) return
-        val bounds = inProgressBounds ?: return
+        val bounds = region ?: return
         var masked = inProgressMaskedBitmap
         if (masked == null || masked.isRecycled) {
             masked = Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888)
@@ -5393,10 +5394,10 @@ class DrawingView(context: android.content.Context) : View(context) {
         if (right <= left || bottom <= top) return
         val dirty = Rect(left, top, right, bottom)
         val maskedCanvas = Canvas(masked)
-        maskedCanvas.drawRect(RectF(dirty), inProgressMaskedClearPaint)
         maskedCanvas.save()
         maskedCanvas.clipRect(dirty)
-        // Rebuild from the unmasked stroke, then apply the layer alpha mask once.
+        // Only refresh the pixels touched by the newest segment. SRC replaces even
+        // transparent pixels in that rectangle, then DST_IN applies the alpha mask.
         maskedCanvas.drawBitmap(source, 0f, 0f, inProgressMaskedCopyPaint)
         maskedCanvas.drawBitmap(mask, 0f, 0f, selectionMaskPaint)
         maskedCanvas.restore()
@@ -5427,7 +5428,14 @@ class DrawingView(context: android.content.Context) : View(context) {
         inProgressLastWidth = nextWidth
         expandInProgressBounds(previous, inProgressPaint.strokeWidth)
         expandInProgressBounds(point, nextWidth)
-        applyInProgressSelectionMask()
+        val segmentPad = max(inProgressPaint.strokeWidth, nextWidth) * 0.5f + 3f
+        val segmentBounds = RectF(
+            min(previous.x, point.x) - segmentPad,
+            min(previous.y, point.y) - segmentPad,
+            max(previous.x, point.x) + segmentPad,
+            max(previous.y, point.y) + segmentPad
+        )
+        applyInProgressSelectionMask(segmentBounds)
     }
 
     private fun clearInProgressDirtyRegion() {
@@ -5699,15 +5707,16 @@ class DrawingView(context: android.content.Context) : View(context) {
             1 -> {
                 val source = selectionSourceForLayer(layer)
                 // Use a dedicated ARGB alpha-bearing mask for consistent PorterDuff compositing.
-                val base = source?.copy(Bitmap.Config.ARGB_8888, false)
-                    ?: Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888)
+                // Alpha-only masks use one byte per pixel instead of four.
+                val base = source?.extractAlpha()
+                    ?: Bitmap.createBitmap(1920, 1080, Bitmap.Config.ALPHA_8)
                 pixelSelectionBaseMasks[layer] = base
                 pixelSelectionMasks[layer] = base
             }
             2 -> {
                 val base = pixelSelectionBaseMasks[layer] ?: Bitmap.createBitmap(1920, 1080, Bitmap.Config.ALPHA_8)
                     .also { pixelSelectionBaseMasks[layer] = it }
-                val inverse = Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888)
+                val inverse = Bitmap.createBitmap(1920, 1080, Bitmap.Config.ALPHA_8)
                 val inverseCanvas = Canvas(inverse)
                 inverseCanvas.drawColor(Color.WHITE)
                 val erasePaint = Paint(Paint.FILTER_BITMAP_FLAG).apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT) }
