@@ -1,4 +1,4 @@
-name: Build BV Storyboarder APK # release 0.9.114
+name: Build BV Storyboarder APK # release 0.9.115
 
 on:
   workflow_dispatch:
@@ -32,6 +32,7 @@ on:
       - feature/third-layer-live-preview-reference-collage-0.9.105
       - feature/autosave-idle-tools-text-0.9.106
       - feature/idle-autosave-panel-svg-0.9.107
+      - feature/brush-pixel-selection-fullscreen-0.9.115
 
 permissions:
   contents: read
@@ -88,7 +89,7 @@ jobs:
         run: |
           set -euo pipefail
           SOURCE_APK="app/build/outputs/apk/debug/app-debug.apk"
-          VERSIONED_APK="app/build/outputs/apk/debug/BV-Storyboarder-0.9.114.apk"
+          VERSIONED_APK="app/build/outputs/apk/debug/BV-Storyboarder-0.9.115.apk"
           test -s "$SOURCE_APK"
           mv "$SOURCE_APK" "$VERSIONED_APK"
           test -s "$VERSIONED_APK"
@@ -96,7 +97,7 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: BV-Storyboarder-0.9.114
+          name: BV-Storyboarder-0.9.115
           path: app/build/outputs/apk/debug/BV-Storyboarder-0.9.114.apk
           if-no-files-found: error
           retention-days: 30
