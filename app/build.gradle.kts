@@ -15,8 +15,8 @@ android {
         applicationId = "com.josebv.storyboardstudio"
         minSdk = 23
         targetSdk = 28
-        versionCode = 138
-        versionName = "0.9.125"
+        versionCode = 139
+        versionName = "0.9.126"
     }
 
     compileOptions {

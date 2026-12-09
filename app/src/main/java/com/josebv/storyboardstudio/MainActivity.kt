@@ -1,6 +1,6 @@
 package com.josebv.storyboardstudio
 
-// BV Storyboarder 0.9.125 - timeline responsiveness and loading feedback.
+// BV Storyboarder 0.9.126 - unified controls, loading feedback and faster frame navigation.
 
 import android.graphics.RectF
 import com.caverock.androidsvg.SVG
@@ -105,7 +105,7 @@ class MainActivity : Activity() {
     private lateinit var durationLabel: TextView
     private lateinit var playPauseButton: Button
     private lateinit var shotLabel: TextView
-    private lateinit var timelineZoomSeek: SeekBar
+    private lateinit var timelineZoomSeek: HorizontalSliderView
     private var headerStatusMessage: String = ""
     private var paletteDialog: AlertDialog? = null
     private var mediaPlayer: MediaPlayer? = null
@@ -152,7 +152,7 @@ class MainActivity : Activity() {
     private var referenceTransformActions: View? = null
     private var foregroundVisibilityButton: Button? = null
     private var backgroundVisibilityButton: Button? = null
-    private var referenceImageOpacitySlider: SeekBar? = null
+    private var referenceImageOpacitySlider: HorizontalSliderView? = null
     private var referenceImageOpacityLabel: TextView? = null
     private var backgroundPencilToolButton: Button? = null
     private var backgroundEraserToolButton: Button? = null
@@ -617,7 +617,9 @@ class MainActivity : Activity() {
     }
 
     private fun writeProjectArchiveAsync(destination: File, onComplete: (Exception?) -> Unit) {
+        beginHeaderLoading()
         val snapshot = try { createProjectSaveSnapshot() } catch (error: Exception) {
+            endHeaderLoading()
             onComplete(error)
             return
         }
@@ -626,10 +628,14 @@ class MainActivity : Activity() {
                 var failure: Exception? = null
                 try { writeProjectArchive(destination, snapshot) } catch (error: Exception) { failure = error }
                 finally { snapshot.dispose() }
-                handler.post { if (!isDestroyed) onComplete(failure) }
+                handler.post {
+                    endHeaderLoading()
+                    if (!isDestroyed) onComplete(failure)
+                }
             }
         } catch (error: Exception) {
             snapshot.dispose()
+            endHeaderLoading()
             onComplete(error)
         }
     }
@@ -937,15 +943,6 @@ class MainActivity : Activity() {
             setPadding(0, 0, dp(8), 0)
         }
         top.addView(status, LinearLayout.LayoutParams(0, -1, 1f))
-        val brand = TextView(this).apply {
-            text = "BV'Storyboarder  v${packageManager.getPackageInfo(packageName, 0).versionName}"
-            setTextColor(Color.WHITE)
-            textSize = 16f
-            typeface = Typeface.create("sans-serif", Typeface.BOLD)
-            gravity = Gravity.CENTER_VERTICAL or Gravity.RIGHT
-            setPadding(0, 0, dp(14), 0)
-        }
-        top.addView(brand, LinearLayout.LayoutParams(0, -1, 0.72f))
         headerContainer.addView(top, FrameLayout.LayoutParams(-1, -1))
         headerLoadingBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             isIndeterminate = true
@@ -1381,24 +1378,12 @@ class MainActivity : Activity() {
         sideContent.addView(referenceOpacityRow, LinearLayout.LayoutParams(-1, dp(20)).apply {
             setMargins(0, dp(2), 0, 0)
         })
-        referenceImageOpacitySlider = SeekBar(this).apply {
-            max = 100
-            progress = 100
-            isEnabled = false
-            setPadding(0, 0, 0, 0)
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                    referenceImageOpacityLabel?.text = "$progress%"
-                    if (fromUser) {
-                        drawing.setReferenceImageOpacity(progress)
-                        scheduleAutosave()
-                    }
-                }
-                override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
-                override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
-            })
-        }
-        sideContent.addView(referenceImageOpacitySlider, LinearLayout.LayoutParams(-1, dp(28)).apply {
+        referenceImageOpacitySlider = HorizontalSliderView(this, "", 0, 100, 100) { value ->
+            referenceImageOpacityLabel?.text = "$value%"
+            drawing.setReferenceImageOpacity(value)
+            scheduleAutosave()
+        }.apply { isEnabled = false }
+        sideContent.addView(referenceImageOpacitySlider, LinearLayout.LayoutParams(-1, dp(32)).apply {
             setMargins(0, 0, 0, dp(2))
         })
 
@@ -1635,31 +1620,20 @@ class MainActivity : Activity() {
         val zoomGroup = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
         addIconCompactButton(zoomGroup, "ic_center_timeline", "Ir al plano seleccionado") { timelineView.centerOnPlayhead() }
         addIconCompactButton(zoomGroup, "ic_zoom_out", "Alejar timeline") {
-            timelineZoomSeek.progress = timelineView.changeZoom(1f / 1.25f)
+            timelineZoomSeek.setValue(timelineView.changeZoom(1f / 1.25f))
         }
-        timelineZoomSeek = SeekBar(this).apply {
-            max = 100
-            progress = 35
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                    if (fromUser) timelineView.setZoomProgress(progress)
-                }
-
-                override fun onStartTrackingTouch(seekBar: SeekBar?) {
-                    timelineView.beginZoomInteraction()
-                }
-
-                override fun onStopTrackingTouch(seekBar: SeekBar?) {
-                    timelineView.endZoomInteraction()
-                }
+        timelineZoomSeek = HorizontalSliderView(this, "", 0, 100, 35,
+            onValueChanged = { value -> timelineView.setZoomProgress(value) },
+            onTrackingChanged = { tracking ->
+                if (tracking) timelineView.beginZoomInteraction()
+                else timelineView.endZoomInteraction()
             })
-        }
-        zoomGroup.addView(timelineZoomSeek, LinearLayout.LayoutParams(0, dp(24), 1f).apply {
+        zoomGroup.addView(timelineZoomSeek, LinearLayout.LayoutParams(0, dp(32), 1f).apply {
             gravity = Gravity.CENTER_VERTICAL
             setMargins(dp(4), 0, dp(4), 0)
         })
         addIconCompactButton(zoomGroup, "ic_zoom_in", "Acercar timeline") {
-            timelineZoomSeek.progress = timelineView.changeZoom(1.25f)
+            timelineZoomSeek.setValue(timelineView.changeZoom(1.25f))
         }
         val zoomHolder = FrameLayout(this).apply { addView(zoomGroup, FrameLayout.LayoutParams(-1, dp(32), Gravity.CENTER)) }
         toolbar.addView(zoomHolder, LinearLayout.LayoutParams(dp(430), dp(32)))
@@ -1679,9 +1653,6 @@ class MainActivity : Activity() {
                     child.layoutParams = child.layoutParams.apply { height = dp(32) }
                     child.gravity = Gravity.CENTER
                     child.includeFontPadding = false
-                } else if (child is SeekBar) {
-                    child.minimumHeight = dp(24)
-                    child.setPadding(dp(2), 0, dp(2), 0)
                 }
             }
         }
@@ -2116,7 +2087,7 @@ class MainActivity : Activity() {
         val opacity = drawing.referenceImageOpacity()
         referenceImageOpacitySlider?.let { slider ->
             slider.isEnabled = hasImage
-            if (slider.progress != opacity) slider.progress = opacity
+            if (slider.currentValue() != opacity) slider.setValue(opacity)
         }
         referenceImageOpacityLabel?.text = "$opacity%"
         referenceImageTransformButton?.isEnabled = drawing.hasPendingReferenceImage() && !drawing.isReferenceImageTransformActive()
@@ -2863,12 +2834,12 @@ class MainActivity : Activity() {
         panel.addView(preview, LinearLayout.LayoutParams(-1, dp(24)))
         val opacityLabel = TextView(this).apply { text = "Opacidad ${drawing.brushOpacity()}%"; setTextColor(Color.WHITE); textSize = 12f }
         panel.addView(opacityLabel)
-        val opacity = SeekBar(this).apply { max = 100; progress = drawing.brushOpacity() }
-        opacity.setOnSeekBarChangeListener(simpleSeekListener {
-            drawing.configureBrush(drawing.activeBrushSize(), opacity.progress*255/100, drawing.pressureEnabled())
-            opacityLabel.text = "Opacidad ${opacity.progress}%"; scheduleAutosave()
-        })
-        panel.addView(opacity)
+        val opacity = HorizontalSliderView(this, "", 0, 100, drawing.brushOpacity()) { value ->
+            drawing.configureBrush(drawing.activeBrushSize(), value * 255 / 100, drawing.pressureEnabled())
+            opacityLabel.text = "Opacidad $value%"
+            scheduleAutosave()
+        }
+        panel.addView(opacity, LinearLayout.LayoutParams(-1, dp(32)))
         AlertDialog.Builder(this).setTitle("Fill Color").setView(panel).setPositiveButton("Listo", null).show()
     }
 
@@ -2976,14 +2947,6 @@ class MainActivity : Activity() {
         setStatus("SRT importado · ${blocks.size} planos creados")
         Toast.makeText(this, "Sesión creada: $projectName · ${blocks.size} planos", Toast.LENGTH_LONG).show()
     }
-
-    private fun simpleSeekListener(onChanged: () -> Unit) =
-        object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) = onChanged()
-            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
-        }
-
 
     private data class TaskProgressUi(
         val dialog: Dialog,
@@ -3214,20 +3177,27 @@ class MainActivity : Activity() {
                     val staged = File(cacheDir, "session_export_${SystemClock.uptimeMillis()}.sbd")
                     writeProjectArchiveAsync(staged) { error ->
                         if (error != null) setStatus("No se pudo exportar la sesión: ${error.message}")
-                        else Thread({
-                            try {
-                                contentResolver.openOutputStream(uri)?.use { output ->
-                                    staged.inputStream().use { it.copyTo(output, 64 * 1024) }
-                                } ?: throw IllegalStateException("No se pudo crear el archivo")
-                                handler.post {
+                        else {
+                            beginHeaderLoading()
+                            Thread({
+                                try {
+                                    contentResolver.openOutputStream(uri)?.use { output ->
+                                        staged.inputStream().use { it.copyTo(output, 64 * 1024) }
+                                    } ?: throw IllegalStateException("No se pudo crear el archivo")
+                                    handler.post {
+                                        staged.delete()
+                                        endHeaderLoading()
+                                        if (!isDestroyed) Toast.makeText(this, "Archivo de sesión guardado", Toast.LENGTH_LONG).show()
+                                    }
+                                } catch (exportError: Exception) {
                                     staged.delete()
-                                    if (!isDestroyed) Toast.makeText(this, "Archivo de sesión guardado", Toast.LENGTH_LONG).show()
+                                    handler.post {
+                                        endHeaderLoading()
+                                        if (!isDestroyed) setStatus("No se pudo exportar la sesión: ${exportError.message}")
+                                    }
                                 }
-                            } catch (exportError: Exception) {
-                                staged.delete()
-                                handler.post { if (!isDestroyed) setStatus("No se pudo exportar la sesión: ${exportError.message}") }
-                            }
-                        }, "StoryboardSessionExport").start()
+                            }, "StoryboardSessionExport").start()
+                        }
                     }
                 } catch (error: Exception) { setStatus("No se pudo exportar la sesión: ${error.message}") }
             }
@@ -3534,6 +3504,7 @@ class MainActivity : Activity() {
                 if (!autosaveVersionsDirectory.exists() && !autosaveVersionsDirectory.mkdirs()) {
                     throw java.io.IOException("No se pudo crear la carpeta de versiones de autoguardado")
                 }
+                beginHeaderLoading()
                 projectSaveExecutor.execute {
                     var failure: Exception? = null
                     try {
@@ -3551,6 +3522,7 @@ class MainActivity : Activity() {
                             ?.forEach { it.delete() }
                     } catch (error: Exception) { failure = error }
                     handler.post {
+                        endHeaderLoading()
                         if (isDestroyed) return@post
                         if (failure == null && versionGeneration == projectSaveGeneration) {
                             versionAutosaveDirty = false
@@ -3567,6 +3539,7 @@ class MainActivity : Activity() {
                     }
                 }
             } catch (error: Exception) {
+                endHeaderLoading()
                 android.util.Log.e("StoryboardStudio", "Versioned autosave failed", error)
                 setStatus("Error en versión de autoguardado: ${error.message}")
                 handler.postDelayed(this, 30_000L)
@@ -3788,6 +3761,7 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this)
             .setTitle("Sesiones recientes")
             .setItems(labels) { _, which ->
+                beginHeaderLoading()
                 try {
                     saveSession(showMessage = false)
                     saveLocalSnapshot()
@@ -3796,6 +3770,8 @@ class MainActivity : Activity() {
                     Toast.makeText(this, "Sesión abierta", Toast.LENGTH_SHORT).show()
                 } catch (e: Exception) {
                     setStatus("No se pudo abrir la sesión: ${e.message}")
+                } finally {
+                    endHeaderLoading()
                 }
             }
             .setNegativeButton("Cancelar", null)
@@ -4015,6 +3991,7 @@ class MainActivity : Activity() {
     }
 
     private fun exportPdf() {
+        beginHeaderLoading()
         val progress = showTaskProgress("Preparando PDF…")
         Thread {
             var document: PdfDocument? = null
@@ -4054,13 +4031,14 @@ class MainActivity : Activity() {
                 }
             } finally {
                 try { document?.close() } catch (_: Exception) {}
-                runOnUiThread { progress.dialog.dismiss() }
+                runOnUiThread { progress.dialog.dismiss(); endHeaderLoading() }
             }
         }.start()
     }
 
     private fun exportCurrentPng() {
         val frameIndex = currentFrame
+        beginHeaderLoading()
         val progress = showTaskProgress("Exportando plano…")
         Thread {
             try {
@@ -4085,13 +4063,14 @@ class MainActivity : Activity() {
                     Toast.makeText(this, "Falló la exportación PNG: ${e.message}", Toast.LENGTH_LONG).show()
                 }
             } finally {
-                runOnUiThread { progress.dialog.dismiss() }
+                runOnUiThread { progress.dialog.dismiss(); endHeaderLoading() }
             }
         }.start()
     }
 
     private fun exportAllPng() {
         val total = frameDurations.size.coerceAtLeast(1)
+        beginHeaderLoading()
         val progress = showTaskProgress("Exportando todos los planos…")
         Thread {
             try {
@@ -4122,7 +4101,7 @@ class MainActivity : Activity() {
                     Toast.makeText(this, "Falló la exportación: ${e.message}", Toast.LENGTH_LONG).show()
                 }
             } finally {
-                runOnUiThread { progress.dialog.dismiss() }
+                runOnUiThread { progress.dialog.dismiss(); endHeaderLoading() }
             }
         }.start()
     }
@@ -4923,6 +4902,7 @@ private class HorizontalSliderView(
     private val minimum: Int,
     private val maximum: Int,
     initialValue: Int,
+    private val onTrackingChanged: ((Boolean) -> Unit)? = null,
     private val onValueChanged: (Int) -> Unit
 ) : View(context) {
     private val density = resources.displayMetrics.density
@@ -4933,18 +4913,21 @@ private class HorizontalSliderView(
     private val thumbRadius = 6f * density
 
     fun setValue(next: Int) { value = next.coerceIn(minimum, maximum); invalidate() }
+    fun currentValue(): Int = value
+    private var tracking = false
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val left = 15f * density
         val right = width - 15f * density
         val centerY = 6f * density
-        paint.color = Color.rgb(135, 135, 135)
+        val sliderAlpha = if (isEnabled) 255 else 85
+        paint.color = Color.argb(sliderAlpha, 135, 135, 135)
         paint.strokeWidth = 3f * density
         canvas.drawLine(left, centerY, right, centerY, paint)
         val fraction = if (maximum == minimum) 0f else (value - minimum).toFloat() / (maximum - minimum)
         val x = left + fraction * (right - left)
-        paint.color = Color.rgb(190, 190, 190)
+        paint.color = Color.argb(sliderAlpha, 190, 190, 190)
         canvas.drawRoundRect(x - 14f * density, centerY - 4f * density, x + 14f * density,
             centerY + 4f * density, 4f * density, 4f * density, paint)
         paint.textAlign = Paint.Align.CENTER
@@ -4953,32 +4936,44 @@ private class HorizontalSliderView(
         if (shortLabel.isNotBlank()) canvas.drawText(shortLabel, x, height - 2f * density, paint)
         if (showValue) {
             paint.textSize = 9f * density
-            paint.color = Color.WHITE
+            paint.color = Color.argb(sliderAlpha, 255, 255, 255)
             canvas.drawText(value.toString(), x, (centerY + 20f * density).coerceAtMost(height.toFloat()), paint)
         }
         paint.textAlign = Paint.Align.LEFT
+        paint.alpha = 255
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (event.actionMasked == MotionEvent.ACTION_DOWN || event.actionMasked == MotionEvent.ACTION_MOVE) {
-            showValue = true
-            val left = 15f * density
-            val right = width - 15f * density
-            val fraction = ((event.x - left) / (right - left).coerceAtLeast(1f)).coerceIn(0f, 1f)
-            val next = (minimum + fraction * (maximum - minimum)).toInt().coerceIn(minimum, maximum)
-            if (next != value) {
-                value = next
-                invalidate()
-                onValueChanged(value)
+        if (!isEnabled) return false
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
+                if (event.actionMasked == MotionEvent.ACTION_DOWN && !tracking) {
+                    tracking = true
+                    onTrackingChanged?.invoke(true)
+                }
+                showValue = true
+                val left = 15f * density
+                val right = width - 15f * density
+                val fraction = ((event.x - left) / (right - left).coerceAtLeast(1f)).coerceIn(0f, 1f)
+                val next = (minimum + fraction * (maximum - minimum)).toInt().coerceIn(minimum, maximum)
+                if (next != value) {
+                    value = next
+                    invalidate()
+                    onValueChanged(value)
+                }
+                parent?.requestDisallowInterceptTouchEvent(true)
+                return true
             }
-            parent?.requestDisallowInterceptTouchEvent(true)
-            return true
-        }
-        if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
-            showValue = false
-            invalidate()
-            parent?.requestDisallowInterceptTouchEvent(false)
-            return true
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                showValue = false
+                if (tracking) {
+                    tracking = false
+                    onTrackingChanged?.invoke(false)
+                }
+                invalidate()
+                parent?.requestDisallowInterceptTouchEvent(false)
+                return true
+            }
         }
         return true
     }
@@ -5068,6 +5063,8 @@ class DrawingView(context: android.content.Context) : View(context) {
     }
     private val playbackPreviews = LinkedHashMap<Int, Bitmap>(6, 0.75f, true)
     private val previewJobs = mutableSetOf<Int>()
+    private val editablePrefetchJobs = mutableSetOf<Int>()
+    private var editablePrefetchGeneration = 0
     private var previewGeneration = 0
     private var playbackPreviewActive = false
     private var playbackPreviewFrame = -1
@@ -5322,12 +5319,21 @@ class DrawingView(context: android.content.Context) : View(context) {
     }
 
     private fun spillInactiveFrameBitmaps(keepIndex: Int) {
-        frameBitmaps.keys.toList().filter { it != keepIndex }.forEach { spillFrameBitmap(it) }
+        while (frameBitmaps.size > 4) {
+            val oldest = frameBitmaps.keys.firstOrNull { it != keepIndex } ?: break
+            spillFrameBitmap(oldest)
+        }
     }
 
     private fun bitmapFor(index: Int = frame): Bitmap {
-        frameBitmaps[index]?.let { if (!it.isRecycled) return it }
-        spillInactiveFrameBitmaps(index)
+        frameBitmaps[index]?.let {
+            if (!it.isRecycled) {
+                frameBitmaps.remove(index)
+                frameBitmaps[index] = it
+                return it
+            }
+            frameBitmaps.remove(index)
+        }
         val file = frameBitmapFiles[index]
         val loaded = if (file != null && file.isFile && file.length() > 0L) {
             try { BitmapFactory.decodeFile(file.absolutePath) } catch (_: Exception) { null }
@@ -5358,7 +5364,50 @@ class DrawingView(context: android.content.Context) : View(context) {
             Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888)
         }
         frameBitmaps[index] = bitmap
+        spillInactiveFrameBitmaps(index)
         return bitmap
+    }
+
+    private fun prefetchEditableFrame(index: Int) {
+        if (index < 0 || index == frame || frameBitmaps[index]?.isRecycled == false) return
+        if (editablePrefetchJobs.isNotEmpty()) return
+        val file = frameBitmapFiles[index]?.takeIf { it.isFile && it.length() > 0L } ?: return
+        if (!editablePrefetchJobs.add(index)) return
+        val generation = editablePrefetchGeneration
+        previewExecutor.execute {
+            val decoded = try { BitmapFactory.decodeFile(file.absolutePath) } catch (_: Exception) { null }
+            val prepared = try {
+                if (decoded == null) null
+                else if (decoded.width == 1920 && decoded.height == 1080 &&
+                    decoded.config == Bitmap.Config.ARGB_8888 && decoded.isMutable) decoded
+                else Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888).also { target ->
+                    Canvas(target).drawBitmap(
+                        decoded, null, Rect(0, 0, 1920, 1080),
+                        Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+                    )
+                    if (!decoded.isRecycled) decoded.recycle()
+                }
+            } catch (_: Exception) {
+                decoded?.let { if (!it.isRecycled) it.recycle() }
+                null
+            }
+            previewHandler.post {
+                editablePrefetchJobs.remove(index)
+                if (prepared != null) {
+                    if (generation != editablePrefetchGeneration || !isAttachedToWindow ||
+                        index != frame + 1 || frameBitmaps[index]?.isRecycled == false) {
+                        if (!prepared.isRecycled) prepared.recycle()
+                    } else {
+                        frameBitmapFiles.remove(index)?.let { if (it.isFile) it.delete() }
+                        frameBitmaps[index] = prepared
+                        spillInactiveFrameBitmaps(frame)
+                    }
+                }
+                if (generation == editablePrefetchGeneration && isAttachedToWindow && index != frame + 1) {
+                    prefetchEditableFrame(frame + 1)
+                }
+            }
+        }
     }
 
     private fun deleteStoredFrame(index: Int) {
@@ -5408,12 +5457,21 @@ class DrawingView(context: android.content.Context) : View(context) {
     }
 
     private fun spillInactiveBackgroundFrameBitmaps(keepIndex: Int) {
-        backgroundFrameBitmaps.keys.toList().filter { it != keepIndex }.forEach { spillBackgroundFrameBitmap(it) }
+        while (backgroundFrameBitmaps.size > 3) {
+            val oldest = backgroundFrameBitmaps.keys.firstOrNull { it != keepIndex } ?: break
+            spillBackgroundFrameBitmap(oldest)
+        }
     }
 
     private fun backgroundBitmapFor(index: Int = frame, createIfMissing: Boolean = true): Bitmap? {
-        backgroundFrameBitmaps[index]?.let { if (!it.isRecycled) return it }
-        spillInactiveBackgroundFrameBitmaps(index)
+        backgroundFrameBitmaps[index]?.let {
+            if (!it.isRecycled) {
+                backgroundFrameBitmaps.remove(index)
+                backgroundFrameBitmaps[index] = it
+                return it
+            }
+            backgroundFrameBitmaps.remove(index)
+        }
         val file = backgroundFrameBitmapFiles[index]
         val loaded = if (file != null && file.isFile && file.length() > 0L) {
             try { BitmapFactory.decodeFile(file.absolutePath) } catch (_: Exception) { null }
@@ -5441,6 +5499,7 @@ class DrawingView(context: android.content.Context) : View(context) {
             Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888)
         }
         backgroundFrameBitmaps[index] = bitmap
+        spillInactiveBackgroundFrameBitmaps(index)
         return bitmap
     }
 
@@ -5494,12 +5553,21 @@ class DrawingView(context: android.content.Context) : View(context) {
     }
 
     private fun spillInactiveThirdFrameBitmaps(keepIndex: Int) {
-        thirdFrameBitmaps.keys.toList().filter { it != keepIndex }.forEach { spillThirdFrameBitmap(it) }
+        while (thirdFrameBitmaps.size > 3) {
+            val oldest = thirdFrameBitmaps.keys.firstOrNull { it != keepIndex } ?: break
+            spillThirdFrameBitmap(oldest)
+        }
     }
 
     private fun thirdBitmapFor(index: Int = frame, createIfMissing: Boolean = true): Bitmap? {
-        thirdFrameBitmaps[index]?.let { if (!it.isRecycled) return it }
-        spillInactiveThirdFrameBitmaps(index)
+        thirdFrameBitmaps[index]?.let {
+            if (!it.isRecycled) {
+                thirdFrameBitmaps.remove(index)
+                thirdFrameBitmaps[index] = it
+                return it
+            }
+            thirdFrameBitmaps.remove(index)
+        }
         val file = thirdFrameBitmapFiles[index]
         val loaded = if (file != null && file.isFile && file.length() > 0L) {
             try { BitmapFactory.decodeFile(file.absolutePath) } catch (_: Exception) { null }
@@ -5527,6 +5595,7 @@ class DrawingView(context: android.content.Context) : View(context) {
             Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888)
         }
         thirdFrameBitmaps[index] = bitmap
+        spillInactiveThirdFrameBitmaps(index)
         return bitmap
     }
 
@@ -5571,14 +5640,21 @@ class DrawingView(context: android.content.Context) : View(context) {
         else throw IllegalStateException("No se pudo guardar el collage del plano " + (index + 1))
     }
     private fun spillInactiveCollageBases(keepIndex: Int) {
-        referenceCollageBaseBitmaps.keys.toList()
-            .filter { it != keepIndex }
-            .forEach { spillCollageBase(it) }
+        while (referenceCollageBaseBitmaps.size > 3) {
+            val oldest = referenceCollageBaseBitmaps.keys.firstOrNull { it != keepIndex } ?: break
+            spillCollageBase(oldest)
+        }
     }
 
     private fun collageBaseFor(index: Int, create: Boolean = false): Bitmap? {
-        referenceCollageBaseBitmaps[index]?.let { if (!it.isRecycled) return it }
-        spillInactiveCollageBases(index)
+        referenceCollageBaseBitmaps[index]?.let {
+            if (!it.isRecycled) {
+                referenceCollageBaseBitmaps.remove(index)
+                referenceCollageBaseBitmaps[index] = it
+                return it
+            }
+            referenceCollageBaseBitmaps.remove(index)
+        }
         val file = referenceCollageBaseFiles[index]
         val loaded = if (file != null && file.isFile) try { BitmapFactory.decodeFile(file.absolutePath) } catch (_: Exception) { null } else null
         if (loaded != null) {
@@ -5589,9 +5665,13 @@ class DrawingView(context: android.content.Context) : View(context) {
                 if (!loaded.isRecycled) loaded.recycle()
             }
             referenceCollageBaseBitmaps[index] = normalized
+            spillInactiveCollageBases(index)
             return normalized
         }
-        return if (create) Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888).also { referenceCollageBaseBitmaps[index] = it } else null
+        return if (create) Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888).also {
+            referenceCollageBaseBitmaps[index] = it
+            spillInactiveCollageBases(index)
+        } else null
     }
     private fun deleteCollageBase(index: Int) {
         referenceCollageBaseFiles.remove(index)?.let { if (it.exists()) it.delete() }
@@ -5655,12 +5735,21 @@ class DrawingView(context: android.content.Context) : View(context) {
     }
 
     private fun spillInactiveReferenceImages(keepIndex: Int) {
-        referenceFrameBitmaps.keys.toList().filter { it != keepIndex }.forEach { spillReferenceImage(it) }
+        while (referenceFrameBitmaps.size > 3) {
+            val oldest = referenceFrameBitmaps.keys.firstOrNull { it != keepIndex } ?: break
+            spillReferenceImage(oldest)
+        }
     }
 
     private fun referenceImageFor(index: Int = frame, createIfMissing: Boolean = false): Bitmap? {
-        referenceFrameBitmaps[index]?.let { if (!it.isRecycled) return it }
-        spillInactiveReferenceImages(index)
+        referenceFrameBitmaps[index]?.let {
+            if (!it.isRecycled) {
+                referenceFrameBitmaps.remove(index)
+                referenceFrameBitmaps[index] = it
+                return it
+            }
+            referenceFrameBitmaps.remove(index)
+        }
         val file = referenceFrameBitmapFiles[index]
         val loaded = if (file != null && file.isFile && file.length() > 0L) {
             try { BitmapFactory.decodeFile(file.absolutePath) } catch (_: Exception) { null }
@@ -5672,6 +5761,7 @@ class DrawingView(context: android.content.Context) : View(context) {
             if (!createIfMissing) return null
             return Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888).also {
                 referenceFrameBitmaps[index] = it
+                spillInactiveReferenceImages(index)
             }
         }
         referenceFrameBitmapFiles.remove(index)?.let { if (it.exists()) it.delete() }
@@ -5688,6 +5778,7 @@ class DrawingView(context: android.content.Context) : View(context) {
             }
         }
         referenceFrameBitmaps[index] = normalized
+        spillInactiveReferenceImages(index)
         return normalized
     }
 
@@ -5966,25 +6057,22 @@ class DrawingView(context: android.content.Context) : View(context) {
     }
 
     fun releaseCachedBitmaps(clearUndoHistory: Boolean = false, releaseActive: Boolean = true) {
+        editablePrefetchGeneration++
+        editablePrefetchJobs.clear()
         if (releaseActive) {
             cancelSelection()
-            spillInactiveFrameBitmaps(-1)
             frameBitmaps.keys.toList().forEach { spillFrameBitmap(it) }
-            spillInactiveBackgroundFrameBitmaps(-1)
             backgroundFrameBitmaps.keys.toList().forEach { spillBackgroundFrameBitmap(it) }
-            spillInactiveThirdFrameBitmaps(-1)
             thirdFrameBitmaps.keys.toList().forEach { spillThirdFrameBitmap(it) }
-            spillInactiveReferenceImages(-1)
             referenceFrameBitmaps.keys.toList().forEach { spillReferenceImage(it) }
-            spillInactiveCollageBases(-1)
             referenceCollageBaseBitmaps.keys.toList().forEach { spillCollageBase(it) }
             releaseInProgressSurface()
         } else {
-            spillInactiveFrameBitmaps(frame)
-            spillInactiveBackgroundFrameBitmaps(frame)
-            spillInactiveThirdFrameBitmaps(frame)
-            spillInactiveReferenceImages(frame)
-            spillInactiveCollageBases(frame)
+            frameBitmaps.keys.toList().filter { it != frame }.forEach { spillFrameBitmap(it) }
+            backgroundFrameBitmaps.keys.toList().filter { it != frame }.forEach { spillBackgroundFrameBitmap(it) }
+            thirdFrameBitmaps.keys.toList().filter { it != frame }.forEach { spillThirdFrameBitmap(it) }
+            referenceFrameBitmaps.keys.toList().filter { it != frame }.forEach { spillReferenceImage(it) }
+            referenceCollageBaseBitmaps.keys.toList().filter { it != frame }.forEach { spillCollageBase(it) }
             if (current == null) releaseInProgressSurface()
         }
     }
@@ -6173,17 +6261,16 @@ class DrawingView(context: android.content.Context) : View(context) {
 
     fun setFrame(index: Int) {
         if (index != frame) clearPixelSelectionMasks()
-        if (index == frame) { bitmapFor(index); invalidate(); return }
+        if (index == frame) { bitmapFor(index); prefetchEditableFrame(index + 1); invalidate(); return }
         cancelSelection()
-        spillFrameBitmap(frame)
-        spillBackgroundFrameBitmap(frame)
-        spillThirdFrameBitmap(frame)
-        spillReferenceImage(frame)
         frame = index
         bitmapFor(frame)
+        prefetchEditableFrame(frame + 1)
         invalidate()
     }
     fun clearProject() {
+        editablePrefetchGeneration++
+        editablePrefetchJobs.clear()
         clearPlaybackPreviews()
         clearPixelSelectionMasks()
         // Restore/dispose any floating lasso selection before deleting the source frame.
