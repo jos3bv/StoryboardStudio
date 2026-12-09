@@ -1695,10 +1695,16 @@ class MainActivity : Activity() {
         timelineView = TimelineView(this).apply {
             onSelectFrame = { index -> selectFrame(index, true) }
             onScrubStarted = {
-                stopPlayback()
-                drawing.startPlaybackPreview(currentFrame, playbackPrefetchIndices(currentFrame))
+                mediaPlayer?.takeIf { it.isPlaying }?.pause()
+                sequencePlaying = false
+                handler.removeCallbacks(playbackUpdater)
+                if (::playPauseButton.isInitialized) setButtonIcon(playPauseButton, "ic_play", 28)
+                drawing.startPlaybackPreview(currentFrame, timelineScrubPrefetchIndices(currentFrame))
             }
-            onScrubEnded = {
+            onScrubEnded = { position ->
+                if (audioDurationMs > 0) {
+                    mediaPlayer?.seekTo(position.coerceIn(0, max(0, audioDurationMs)))
+                }
                 beginHeaderLoading()
                 handler.post {
                     try { drawing.stopPlaybackPreview(currentFrame) }
@@ -1723,13 +1729,10 @@ class MainActivity : Activity() {
                 }
             }
             onSeek = { position ->
-                if (audioDurationMs > 0) {
-                    mediaPlayer?.let { it.seekTo(position.coerceIn(0, max(0, audioDurationMs))) }
-                }
                 val idx = frameAtTime(position)
                 if (idx != currentFrame) {
                     currentFrame = idx
-                    drawing.setPlaybackPreviewFrame(currentFrame, playbackPrefetchIndices(currentFrame))
+                    drawing.setPlaybackPreviewFrame(currentFrame, timelineScrubPrefetchIndices(currentFrame))
                     updatePaperColorIndicator()
                     updateFrameStatus()
                     timelineView.setSelectedFrame(currentFrame)
@@ -1818,7 +1821,7 @@ class MainActivity : Activity() {
                     bottomMargin = dp(12)
                 })
             } else {
-                playbackToolbarParent?.addView(holder, LinearLayout.LayoutParams(0, dp(32), 1f))
+                playbackToolbarParent?.addView(holder, 1, LinearLayout.LayoutParams(0, dp(32), 1f))
             }
         }
         fullscreenHeader?.visibility = if (enabled) View.GONE else View.VISIBLE
@@ -2717,6 +2720,10 @@ class MainActivity : Activity() {
 
     private fun splitFrame(index: Int, firstDuration: Int) {
         if (index !in frameDurations.indices) return
+        if (historySnapshotWriteInProgress || pendingHistorySnapshots.isNotEmpty()) {
+            setStatus("Espera a que termine el corte anterior")
+            return
+        }
         beginHeaderLoading()
         handler.post {
             try {
@@ -3404,6 +3411,13 @@ class MainActivity : Activity() {
         if (frameDurations.isEmpty()) return emptyList()
         val end = min(frameDurations.lastIndex, index + 5)
         return if (index < end) (index + 1..end).toList() else emptyList()
+    }
+
+    private fun timelineScrubPrefetchIndices(index: Int): List<Int> {
+        if (frameDurations.isEmpty()) return emptyList()
+        val start = (index - 3).coerceAtLeast(0)
+        val end = (index + 3).coerceAtMost(frameDurations.lastIndex)
+        return (start..end).filter { it != index }
     }
 
     private fun toggleAudio() {
@@ -4162,7 +4176,7 @@ class TimelineView(context: android.content.Context) : View(context) {
     var onBoundaryChanged: ((Int, Int, Int) -> Unit)? = null
     var onSeek: ((Int) -> Unit)? = null
     var onScrubStarted: (() -> Unit)? = null
-    var onScrubEnded: (() -> Unit)? = null
+    var onScrubEnded: ((Int) -> Unit)? = null
     var onMoveFrame: ((Int, Int) -> Unit)? = null
     var onResizeFinished: (() -> Unit)? = null
     var onSplitFrame: ((Int, Int) -> Unit)? = null
@@ -4749,7 +4763,7 @@ class TimelineView(context: android.content.Context) : View(context) {
                     }
                 }
                 if (gestureMode == GestureMode.SCRUB || gestureMode == GestureMode.AUDIO_PENDING) {
-                    onScrubEnded?.invoke()
+                    onScrubEnded?.invoke(playheadMs)
                 }
                 if (gestureMode == GestureMode.RESIZE) onResizeFinished?.invoke()
                 if (gestureMode == GestureMode.MOVE && activeIndex >= 0 && dragTarget >= 0 && dragTarget != activeIndex) {
