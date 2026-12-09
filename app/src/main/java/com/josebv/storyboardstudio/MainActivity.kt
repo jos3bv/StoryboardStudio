@@ -183,6 +183,7 @@ class MainActivity : Activity() {
     private var playbackControlsHolder: FrameLayout? = null
     private val fullscreenPencilButtons = mutableListOf<Pair<Int, Button>>()
     private var fullscreenPencilDock: LinearLayout? = null
+    private var fullscreenColorDock: LinearLayout? = null
     private val pendingHistorySnapshots = ArrayDeque<PendingHistorySnapshot>()
     private var historySnapshotWriteInProgress = false
     private var historyResetGeneration = 0L
@@ -1037,16 +1038,6 @@ class MainActivity : Activity() {
         val saveHeaderButton = addHeaderButton(top, "Guardar", dp(60)) { saveProject() }
         saveHeaderButton.textSize = 12f
         headerDivider()
-        headerLoadingBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            isIndeterminate = true
-            visibility = if (activeHeaderLoads > 0) View.VISIBLE else View.GONE
-            indeterminateTintList = android.content.res.ColorStateList.valueOf(Color.rgb(65, 190, 225))
-            progressTintList = android.content.res.ColorStateList.valueOf(Color.rgb(65, 190, 225))
-        }
-        top.addView(headerLoadingBar, LinearLayout.LayoutParams(dp(42), dp(3)).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            setMargins(dp(5), 0, dp(5), 0)
-        })
         projectTitleLabel = TextView(this).apply {
             text = projectName
             setTextColor(Color.WHITE)
@@ -1071,6 +1062,16 @@ class MainActivity : Activity() {
             setPadding(0, 0, dp(8), 0)
         }
         top.addView(status, LinearLayout.LayoutParams(0, -1, 1f))
+        headerLoadingBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            isIndeterminate = true
+            visibility = if (activeHeaderLoads > 0) View.VISIBLE else View.GONE
+            indeterminateTintList = android.content.res.ColorStateList.valueOf(Color.rgb(65, 190, 225))
+            progressTintList = android.content.res.ColorStateList.valueOf(Color.rgb(65, 190, 225))
+        }
+        top.addView(headerLoadingBar, LinearLayout.LayoutParams(dp(42), dp(3)).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setMargins(dp(5), 0, dp(5), 0)
+        })
         // Original application identity, kept inside the existing header row.
         val brand = TextView(this).apply {
             text = "BV'Storyboarder  v${packageManager.getPackageInfo(packageName, 0).versionName}"
@@ -1969,6 +1970,7 @@ class MainActivity : Activity() {
             }
         }
         fullscreenPencilDock?.visibility = if (enabled) View.VISIBLE else View.GONE
+        fullscreenColorDock?.visibility = if (enabled) View.VISIBLE else View.GONE
         fullscreenHeader?.visibility = if (enabled) View.GONE else View.VISIBLE
         fullscreenSidebar?.visibility = if (enabled) View.GONE else View.VISIBLE
         fullscreenTimeline?.visibility = if (enabled) View.GONE else View.VISIBLE
@@ -4339,6 +4341,7 @@ class TimelineView(context: android.content.Context) : View(context) {
     private var audioLoading = false
     private var playheadMs = 0
     private var pixelsPerSecond = 85f
+    private val maxPixelsPerSecond = 147f
     private val density = resources.displayMetrics.density
     private val leftMargin = 0f
     private val rulerHeight = 22f * density
@@ -4381,6 +4384,7 @@ class TimelineView(context: android.content.Context) : View(context) {
     private var lastDuration = 0
     private var lastNextDuration = 0
     private var dragTarget = -1
+    private var audioVelocityTracker: android.view.VelocityTracker? = null
 
     private enum class GestureMode { NONE, RESIZE, MOVE, SCRUB, AUDIO_PENDING, PAN_AUDIO }
 
@@ -4487,7 +4491,7 @@ class TimelineView(context: android.content.Context) : View(context) {
     }
 
     private fun applyZoomScale(requestedScale: Float) {
-        val nextScale = requestedScale.coerceIn(8f, 420f)
+        val nextScale = requestedScale.coerceIn(8f, 147f)
         if (abs(nextScale - pixelsPerSecond) < 0.001f) return
 
         val scroll = parent as? HorizontalScrollView
@@ -4554,15 +4558,15 @@ class TimelineView(context: android.content.Context) : View(context) {
 
     fun changeZoom(factor: Float): Int {
         applyZoomScale(pixelsPerSecond * factor)
-        return (((pixelsPerSecond - 8f) / (420f - 8f)) * 100f).toInt().coerceIn(0, 100)
+        return (((pixelsPerSecond - 8f) / (147f - 8f)) * 100f).toInt().coerceIn(0, 100)
     }
 
     fun zoomToFitAll(): Int {
         val scroll = parent as? HorizontalScrollView
         val viewport = (scroll?.width ?: width).toFloat().coerceAtLeast(1f)
         val totalSeconds = max(durations.sum(), audioDurationMs).coerceAtLeast(1) / 1000f
-        pixelsPerSecond = (viewport / totalSeconds).coerceIn(8f, 420f)
-        val progress = (((pixelsPerSecond - 8f) / (420f - 8f)) * 100f).toInt().coerceIn(0, 100)
+        pixelsPerSecond = (viewport / totalSeconds).coerceIn(8f, 147f)
+        val progress = (((pixelsPerSecond - 8f) / (147f - 8f)) * 100f).toInt().coerceIn(0, 100)
         invalidateStaticTimeline()
         requestLayout()
         invalidate()
@@ -4571,7 +4575,7 @@ class TimelineView(context: android.content.Context) : View(context) {
     }
 
     fun setZoomProgress(progress: Int) {
-        val nextScale = 8f + (progress.coerceIn(0, 100) / 100f) * (420f - 8f)
+        val nextScale = 8f + (progress.coerceIn(0, 100) / 100f) * (147f - 8f)
         applyZoomScale(nextScale)
     }
 
@@ -4771,6 +4775,11 @@ class TimelineView(context: android.content.Context) : View(context) {
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            audioVelocityTracker?.recycle()
+            audioVelocityTracker = android.view.VelocityTracker.obtain()
+        }
+        audioVelocityTracker?.addMovement(event)
         scaleDetector.onTouchEvent(event)
         if (event.pointerCount > 1 || scaleDetector.isInProgress) {
             gestureMode = GestureMode.NONE
@@ -4841,7 +4850,7 @@ class TimelineView(context: android.content.Context) : View(context) {
                     GestureMode.SCRUB -> seekFromTimelineX(event.x)
                     GestureMode.AUDIO_PENDING -> {
                         val deltaFromDown = event.x - downX
-                        if (kotlin.math.abs(deltaFromDown) >= 8f * density) {
+                        if (kotlin.math.abs(deltaFromDown) >= 2f * density) {
                             gestureMode = GestureMode.PAN_AUDIO
                             val scroll = parent as? HorizontalScrollView
                             scroll?.scrollBy((lastTouchX - event.x).toInt(), 0)
@@ -4899,11 +4908,18 @@ class TimelineView(context: android.content.Context) : View(context) {
                 if (gestureMode == GestureMode.SCRUB || gestureMode == GestureMode.AUDIO_PENDING) {
                     onScrubEnded?.invoke(playheadMs)
                 }
+                if (gestureMode == GestureMode.PAN_AUDIO && event.actionMasked == MotionEvent.ACTION_UP) {
+                    audioVelocityTracker?.computeCurrentVelocity(1000)
+                    val velocity = audioVelocityTracker?.xVelocity?.toInt() ?: 0
+                    if (kotlin.math.abs(velocity) > 120) (parent as? HorizontalScrollView)?.fling(-velocity)
+                }
                 if (gestureMode == GestureMode.RESIZE) onResizeFinished?.invoke()
                 if (gestureMode == GestureMode.MOVE && activeIndex >= 0 && dragTarget >= 0 && dragTarget != activeIndex) {
                     onMoveFrame?.invoke(activeIndex, dragTarget)
                 }
                 gestureMode = GestureMode.NONE
+                audioVelocityTracker?.recycle()
+                audioVelocityTracker = null
                 parent?.requestDisallowInterceptTouchEvent(false)
                 invalidate()
                 return true
