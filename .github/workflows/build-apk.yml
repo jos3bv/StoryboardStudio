@@ -101,7 +101,7 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: BV-Storyboarder-0.9.135
-          path: app/build/outputs/apk/debug/BV-Storyboarder-0.9.135.apk
+          name: BV-Storyboarder-0.9.136
+          path: app/build/outputs/apk/debug/BV-Storyboarder-0.9.136.apk
           if-no-files-found: error
           retention-days: 30
