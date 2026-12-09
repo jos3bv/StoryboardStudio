@@ -1746,7 +1746,7 @@ class MainActivity : Activity() {
             isFillViewport = true
             isVerticalScrollBarEnabled = false
             clipToPadding = false
-            addView(pencilDock, android.widget.ScrollView.LayoutParams(-1, -2))
+            addView(pencilDock, LinearLayout.LayoutParams(-1, -2))
             visibility = View.GONE
         }
         fullscreenPencilDock = toolDockScroll
