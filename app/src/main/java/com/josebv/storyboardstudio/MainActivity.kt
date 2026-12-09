@@ -1,6 +1,6 @@
 package com.josebv.storyboardstudio
 
-// BV Storyboarder 0.9.121 - complete temporary bitmap cache lifecycle.
+// BV Storyboarder 0.9.122 - stable alpha-selection compositing.
 
 import android.graphics.RectF
 import com.caverock.androidsvg.SVG
@@ -5760,6 +5760,22 @@ class DrawingView(context: android.content.Context) : View(context) {
         invalidate()
     }
 
+    private fun createPixelAlphaMask(source: Bitmap?): Bitmap {
+        // Use a conventional 32-bit alpha mask rather than relying on ALPHA_8
+        // Canvas compositing, which can vary between Android rendering backends.
+        val mask = Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888)
+        val maskCanvas = Canvas(mask)
+        maskCanvas.drawColor(Color.WHITE)
+        if (source != null && !source.isRecycled) {
+            val alphaPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
+                xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+            }
+            maskCanvas.drawBitmap(source, 0f, 0f, alphaPaint)
+            alphaPaint.xfermode = null
+        }
+        return mask
+    }
+
     fun cyclePixelSelection(layer: Int): Int {
         require(layer in 0..2)
         // Materialize legacy/vector strokes before reading alpha. Otherwise the
@@ -5769,17 +5785,15 @@ class DrawingView(context: android.content.Context) : View(context) {
         when (nextMode) {
             1 -> {
                 val source = selectionSourceForLayer(layer)
-                // Use a dedicated ARGB alpha-bearing mask for consistent PorterDuff compositing.
-                // Alpha-only masks use one byte per pixel instead of four.
-                val base = source?.extractAlpha()
-                    ?: Bitmap.createBitmap(1920, 1080, Bitmap.Config.ALPHA_8)
+                // Preserve partial alpha and antialiased edges for both live and committed strokes.
+                val base = createPixelAlphaMask(source)
                 pixelSelectionBaseMasks[layer] = base
                 pixelSelectionMasks[layer] = base
             }
             2 -> {
-                val base = pixelSelectionBaseMasks[layer] ?: Bitmap.createBitmap(1920, 1080, Bitmap.Config.ALPHA_8)
+                val base = pixelSelectionBaseMasks[layer] ?: createPixelAlphaMask(null)
                     .also { pixelSelectionBaseMasks[layer] = it }
-                val inverse = Bitmap.createBitmap(1920, 1080, Bitmap.Config.ALPHA_8)
+                val inverse = Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888)
                 val inverseCanvas = Canvas(inverse)
                 inverseCanvas.drawColor(Color.WHITE)
                 val erasePaint = Paint(Paint.FILTER_BITMAP_FLAG).apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT) }
