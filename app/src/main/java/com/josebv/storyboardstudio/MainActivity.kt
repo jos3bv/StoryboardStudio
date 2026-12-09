@@ -1596,7 +1596,7 @@ class MainActivity : Activity() {
         addCanvasIconButton(historyButtons, "ic_undo", "Deshacer") { undoGlobal() }
         addCanvasIconButton(historyButtons, "ic_redo", "Rehacer") { redoGlobal() }
         canvasArea.addView(historyButtons, FrameLayout.LayoutParams(-2, dp(48), Gravity.BOTTOM or Gravity.LEFT).apply {
-            leftMargin = dp(12)
+            leftMargin = dp(58)
             bottomMargin = dp(12)
         })
         val selectionActions = LinearLayout(this).apply {
@@ -1704,7 +1704,7 @@ class MainActivity : Activity() {
                     scheduleAutosave()
                 }
             }
-            pencilDock.addView(swatch, LinearLayout.LayoutParams(dp(42), dp(42)))
+            pencilDock.addView(swatch, LinearLayout.LayoutParams(dp(34), dp(34)))
         }
         while (recentColors.size < 7) recentColors.add(Color.GRAY)
         recentColors.take(7).forEachIndexed { index, color ->
@@ -1729,9 +1729,9 @@ class MainActivity : Activity() {
                     action()
                     refreshActiveToolControls()
                 }
-                setButtonIcon(this, icon, 28)
+                setButtonIcon(this, icon, 24)
             }
-            pencilDock.addView(button, LinearLayout.LayoutParams(dp(42), dp(42)))
+            pencilDock.addView(button, LinearLayout.LayoutParams(dp(34), dp(34)))
             fullscreenPencilButtons.add(toolId to button)
         }
         addFullscreenPencil(0, "ic_pencil", "Lápiz de capa principal") { drawing.setEraser(false) }
@@ -1746,7 +1746,7 @@ class MainActivity : Activity() {
             visibility = View.GONE
         }
         fullscreenPencilDock = toolDockScroll
-        canvasArea.addView(toolDockScroll, FrameLayout.LayoutParams(dp(42), -1, Gravity.LEFT or Gravity.CENTER_VERTICAL).apply {
+        canvasArea.addView(toolDockScroll, FrameLayout.LayoutParams(dp(34), -1, Gravity.LEFT or Gravity.CENTER_VERTICAL).apply {
             leftMargin = dp(10)
             topMargin = dp(58)
             bottomMargin = dp(58)
@@ -2417,7 +2417,7 @@ class MainActivity : Activity() {
                     scheduleAutosave()
                 }
             }
-            dock.addView(chip, index, LinearLayout.LayoutParams(dp(42), dp(42)))
+            dock.addView(chip, index, LinearLayout.LayoutParams(dp(34), dp(34)))
         }
     }
 
@@ -2503,25 +2503,36 @@ class MainActivity : Activity() {
         val brand = headerBrandLabel ?: return
         if (activeHeaderLoads > 0) {
             if (brandLoadingAnimator?.isRunning == true) return
-            brandLoadingAnimator = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 1050L
-                repeatCount = android.animation.ValueAnimator.INFINITE
-                repeatMode = android.animation.ValueAnimator.REVERSE
-                addUpdateListener { animator ->
-                    val fraction = animator.animatedValue as Float
-                    val color = android.animation.ArgbEvaluator().evaluate(
-                        fraction, Color.WHITE, Color.rgb(65, 190, 225)
-                    ) as Int
-                    brand.setTextColor(color)
-                    brand.alpha = 0.72f + fraction * 0.28f
+            brand.post {
+                if (activeHeaderLoads <= 0 || brand.width <= 0) return@post
+                val width = brand.width.toFloat()
+                val sweep = android.graphics.LinearGradient(
+                    0f, 0f, width * 0.42f, 0f,
+                    intArrayOf(Color.WHITE, Color.WHITE, Color.rgb(65, 190, 225), Color.WHITE, Color.WHITE),
+                    floatArrayOf(0f, 0.32f, 0.5f, 0.68f, 1f),
+                    android.graphics.Shader.TileMode.CLAMP
+                )
+                val matrix = android.graphics.Matrix()
+                brand.paint.shader = sweep
+                brandLoadingAnimator = android.animation.ValueAnimator.ofFloat(-width, width).apply {
+                    duration = 1350L
+                    repeatCount = android.animation.ValueAnimator.INFINITE
+                    interpolator = android.view.animation.LinearInterpolator()
+                    addUpdateListener { animator ->
+                        matrix.setTranslate(animator.animatedValue as Float, 0f)
+                        sweep.setLocalMatrix(matrix)
+                        brand.invalidate()
+                    }
+                    start()
                 }
-                start()
             }
         } else {
             brandLoadingAnimator?.cancel()
             brandLoadingAnimator = null
+            brand.paint.shader = null
             brand.setTextColor(Color.WHITE)
             brand.alpha = 1f
+            brand.invalidate()
         }
     }
 
