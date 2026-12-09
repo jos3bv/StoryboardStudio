@@ -8251,7 +8251,7 @@ class DrawingView(context: android.content.Context) : View(context) {
         }
     }
 
-    fun createSaveBitmapSnapshot(snapshotDirectory: File): List<SaveBitmapEntry> {
+    private fun createSaveBitmapSnapshot(snapshotDirectory: File): List<SaveBitmapEntry> {
         val entries = mutableListOf<SaveBitmapEntry>()
         var fileCounter = 0
         fun addBitmap(archivePath: String, bitmap: Bitmap?) {
