@@ -1,4 +1,4 @@
-name: Build BV Storyboarder APK # release 0.9.135
+name: Build BV Storyboarder APK # release 0.9.136
 
 on:
   workflow_dispatch:
@@ -93,7 +93,7 @@ jobs:
         run: |
           set -euo pipefail
           SOURCE_APK="app/build/outputs/apk/debug/app-debug.apk"
-          VERSIONED_APK="app/build/outputs/apk/debug/BV-Storyboarder-0.9.135.apk"
+          VERSIONED_APK="app/build/outputs/apk/debug/BV-Storyboarder-0.9.136.apk"
           test -s "$SOURCE_APK"
           mv "$SOURCE_APK" "$VERSIONED_APK"
           test -s "$VERSIONED_APK"
