@@ -1741,18 +1741,16 @@ class MainActivity : Activity() {
         addFullscreenPencil(0, "ic_pencil", "Lápiz de capa principal") { drawing.setEraser(false) }
         addFullscreenPencil(2, "ic_pencil_2", "Lápiz de fondo") { drawing.setBackgroundPencil(true) }
         addFullscreenPencil(4, "ic_pencil_3", "Lápiz de capa 3") { drawing.setThirdPencil(true) }
-        fullscreenPencilDock = pencilDock
-        fullscreenPencilDock = pencilDock
         fullscreenColorDock = pencilDock
         val toolDockScroll = android.widget.ScrollView(this).apply {
-            isFillViewport = false
+            isFillViewport = true
             isVerticalScrollBarEnabled = false
             clipToPadding = false
             addView(pencilDock, android.widget.ScrollView.LayoutParams(-1, -2))
             visibility = View.GONE
         }
         fullscreenPencilDock = toolDockScroll
-        canvasArea.addView(toolDockScroll, FrameLayout.LayoutParams(dp(42), dp(520), Gravity.LEFT or Gravity.CENTER_VERTICAL).apply {
+        canvasArea.addView(toolDockScroll, FrameLayout.LayoutParams(dp(42), -1, Gravity.LEFT or Gravity.CENTER_VERTICAL).apply {
             leftMargin = dp(10)
         })
         updateActiveToolButton()
