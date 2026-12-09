@@ -181,6 +181,8 @@ class MainActivity : Activity() {
     private var fullscreenCanvasArea: FrameLayout? = null
     private var playbackToolbarParent: LinearLayout? = null
     private var playbackControlsHolder: FrameLayout? = null
+    private val fullscreenPencilButtons = mutableListOf<Pair<Int, Button>>()
+    private var fullscreenPencilDock: LinearLayout? = null
     private val pendingHistorySnapshots = ArrayDeque<PendingHistorySnapshot>()
     private var historySnapshotWriteInProgress = false
     private var historyResetGeneration = 0L
@@ -973,7 +975,8 @@ class MainActivity : Activity() {
                 scheduleAutosave()
             }
             onHistoryAction = {
-                drawing.clearPlaybackPreviews()
+                // onChanged invalidates the edited frame preview; clearing every
+                // cached playback frame here caused avoidable layer-toggle latency.
                 if (!restoringHistory) scheduleHistoryRecord()
             }
             onUndoGesture = { undoGlobal() }
@@ -1034,6 +1037,16 @@ class MainActivity : Activity() {
         val saveHeaderButton = addHeaderButton(top, "Guardar", dp(60)) { saveProject() }
         saveHeaderButton.textSize = 12f
         headerDivider()
+        headerLoadingBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            isIndeterminate = true
+            visibility = if (activeHeaderLoads > 0) View.VISIBLE else View.GONE
+            indeterminateTintList = android.content.res.ColorStateList.valueOf(Color.rgb(65, 190, 225))
+            progressTintList = android.content.res.ColorStateList.valueOf(Color.rgb(65, 190, 225))
+        }
+        top.addView(headerLoadingBar, LinearLayout.LayoutParams(dp(42), dp(3)).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setMargins(dp(5), 0, dp(5), 0)
+        })
         projectTitleLabel = TextView(this).apply {
             text = projectName
             setTextColor(Color.WHITE)
@@ -1069,13 +1082,6 @@ class MainActivity : Activity() {
         }
         top.addView(brand, LinearLayout.LayoutParams(0, -1, 0.72f))
         headerContainer.addView(top, FrameLayout.LayoutParams(-1, -1))
-        headerLoadingBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            isIndeterminate = true
-            visibility = if (activeHeaderLoads > 0) View.VISIBLE else View.GONE
-            indeterminateTintList = android.content.res.ColorStateList.valueOf(Color.rgb(65, 190, 225))
-            progressTintList = android.content.res.ColorStateList.valueOf(Color.rgb(65, 190, 225))
-        }
-        headerContainer.addView(headerLoadingBar, FrameLayout.LayoutParams(-1, dp(3), Gravity.BOTTOM))
         fullscreenHeader = headerContainer
         root.addView(headerContainer, LinearLayout.LayoutParams(-1, dp(40)))
         // Work area: left tool panel and a large central canvas.
@@ -1115,7 +1121,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_HORIZONTAL
             setMargins(0, dp(1), 0, dp(2))
         })
-        sideContent.addView(picker, LinearLayout.LayoutParams(-1, 0, 2.0f).apply {
+        sideContent.addView(picker, LinearLayout.LayoutParams(-1, 0, 2.67f).apply {
             // Keep the chromatic controls flush with the color preview and swatches.
             setMargins(0, 0, 0, 0)
         })
@@ -1677,6 +1683,45 @@ class MainActivity : Activity() {
             leftMargin = dp(60)
             topMargin = dp(8)
         })
+        val pencilDock = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(3), dp(3), dp(3), dp(3))
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(0xCC353535.toInt())
+                cornerRadius = dp(8).toFloat()
+                setStroke(dp(1), 0x665E5E5E)
+            }
+            visibility = View.GONE
+        }
+        fun addFullscreenPencil(toolId: Int, icon: String, description: String, action: () -> Unit) {
+            val button = Button(this).apply {
+                text = ""
+                contentDescription = description
+                isAllCaps = false
+                minWidth = 0; minimumWidth = 0; minHeight = 0; minimumHeight = 0
+                setPadding(0, 0, 0, 0)
+                gravity = Gravity.CENTER
+                background = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
+                elevation = 0f
+                stateListAnimator = null
+                setOnClickListener {
+                    action()
+                    refreshActiveToolControls()
+                }
+                setButtonIcon(this, icon, 28)
+            }
+            pencilDock.addView(button, LinearLayout.LayoutParams(dp(42), dp(42)))
+            fullscreenPencilButtons.add(toolId to button)
+        }
+        addFullscreenPencil(0, "ic_pencil", "Lápiz de capa principal") { drawing.setEraser(false) }
+        addFullscreenPencil(2, "ic_pencil_2", "Lápiz de fondo") { drawing.setBackgroundPencil(true) }
+        addFullscreenPencil(4, "ic_pencil_3", "Lápiz de capa 3") { drawing.setThirdPencil(true) }
+        fullscreenPencilDock = pencilDock
+        canvasArea.addView(pencilDock, FrameLayout.LayoutParams(-2, -2, Gravity.RIGHT or Gravity.CENTER_VERTICAL).apply {
+            rightMargin = dp(12)
+        })
+        updateActiveToolButton()
 
         work.addView(canvasArea, LinearLayout.LayoutParams(0, -1, 0.83f))
         root.addView(work, LinearLayout.LayoutParams(-1, 0, 2.4f))
@@ -1748,6 +1793,7 @@ class MainActivity : Activity() {
             timelineZoomSeek.setValue(timelineView.changeZoom(1f / 1.25f))
         }
         timelineZoomSeek = HorizontalSliderView(this, "", 0, 100, 35,
+            centerVertically = true,
             onValueChanged = { value -> timelineView.setZoomProgress(value) },
             onTrackingChanged = { tracking ->
                 if (tracking) timelineView.beginZoomInteraction()
@@ -1883,7 +1929,9 @@ class MainActivity : Activity() {
 
     private fun cycleLayerPixelSelection(layer: Int, button: Button?) {
         val mode = drawing.cyclePixelSelection(layer)
-        updatePixelSelectionButton(layer, button, mode)
+        updatePixelSelectionButton(0, foregroundPixelSelectionButton)
+        updatePixelSelectionButton(1, backgroundPixelSelectionButton)
+        updatePixelSelectionButton(2, thirdPixelSelectionButton)
         val state = when (mode) { 1 -> "selección de píxeles"; 2 -> "selección inversa"; else -> "selección desactivada" }
         setStatus("Capa " + (layer + 1) + ": " + state)
     }
@@ -1920,6 +1968,7 @@ class MainActivity : Activity() {
                 playbackToolbarParent?.addView(holder, 1, LinearLayout.LayoutParams(0, dp(32), 1f))
             }
         }
+        fullscreenPencilDock?.visibility = if (enabled) View.VISIBLE else View.GONE
         fullscreenHeader?.visibility = if (enabled) View.GONE else View.VISIBLE
         fullscreenSidebar?.visibility = if (enabled) View.GONE else View.VISIBLE
         fullscreenTimeline?.visibility = if (enabled) View.GONE else View.VISIBLE
@@ -2147,6 +2196,13 @@ class MainActivity : Activity() {
         listOf(pencilToolButton, eraserToolButton, backgroundPencilToolButton, backgroundEraserToolButton, thirdPencilToolButton, thirdEraserToolButton, eyedropperToolButton).forEach { button ->
             button ?: return@forEach
             val selected = button === activeToolButton
+            button.tag = selected
+            button.compoundDrawables.getOrNull(1)?.alpha = if (selected) 255 else 128
+        }
+        val activeTool = drawing.activeToolId()
+        val activePencilLayer = if (activeTool == 1 || activeTool == 3 || activeTool == 5) activeTool - 1 else activeTool
+        fullscreenPencilButtons.forEach { (toolId, button) ->
+            val selected = activePencilLayer == toolId
             button.tag = selected
             button.compoundDrawables.getOrNull(1)?.alpha = if (selected) 255 else 128
         }
@@ -5001,6 +5057,7 @@ private class HorizontalSliderView(
     private val minimum: Int,
     private val maximum: Int,
     initialValue: Int,
+    private val centerVertically: Boolean = false,
     private val onTrackingChanged: ((Boolean) -> Unit)? = null,
     private val onValueChanged: (Int) -> Unit
 ) : View(context) {
@@ -5019,7 +5076,7 @@ private class HorizontalSliderView(
         super.onDraw(canvas)
         val left = 15f * density
         val right = width - 15f * density
-        val centerY = 6f * density
+        val centerY = if (centerVertically) height / 2f else 6f * density
         val sliderAlpha = if (isEnabled) 255 else 85
         paint.color = Color.argb(sliderAlpha, 135, 135, 135)
         paint.strokeWidth = 3f * density
@@ -6558,32 +6615,32 @@ class DrawingView(context: android.content.Context) : View(context) {
         // Materialize legacy/vector strokes before reading alpha. Otherwise the
         // foreground bitmap can still be empty even though the layer visibly has ink.
         bakeLegacyFrame(frame)
-        val nextMode = ((pixelSelectionModes[layer] ?: 0) + 1) % 3
+        val currentMode = pixelSelectionModes[layer] ?: 0
+        val nextMode = (currentMode + 1) % 3
         when (nextMode) {
             1 -> {
-                val source = selectionSourceForLayer(layer)
-                // Preserve partial alpha and antialiased edges for both live and committed strokes.
-                val base = createPixelAlphaMask(source)
+                // A new selection replaces the previous source, regardless of layer.
+                clearPixelSelectionMasks()
+                val base = createPixelAlphaMask(selectionSourceForLayer(layer))
                 pixelSelectionBaseMasks[layer] = base
                 pixelSelectionMasks[layer] = base
             }
             2 -> {
+                // Preserve the source mask only while inverting this same selection.
                 val base = pixelSelectionBaseMasks[layer] ?: createPixelAlphaMask(null)
                     .also { pixelSelectionBaseMasks[layer] = it }
                 val inverse = Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888)
                 val inverseCanvas = Canvas(inverse)
                 inverseCanvas.drawColor(Color.WHITE)
-                val erasePaint = Paint(Paint.FILTER_BITMAP_FLAG).apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT) }
+                val erasePaint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
+                    xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT)
+                }
                 inverseCanvas.drawBitmap(base, 0f, 0f, erasePaint)
                 erasePaint.xfermode = null
                 pixelSelectionMasks[layer]?.takeIf { it !== base }?.let { if (!it.isRecycled) it.recycle() }
                 pixelSelectionMasks[layer] = inverse
             }
-            else -> {
-                pixelSelectionMasks[layer]?.takeIf { it !== pixelSelectionBaseMasks[layer] }?.let { if (!it.isRecycled) it.recycle() }
-                pixelSelectionBaseMasks.remove(layer)?.let { if (!it.isRecycled) it.recycle() }
-                pixelSelectionMasks.remove(layer)
-            }
+            else -> clearPixelSelectionMasks()
         }
         pixelSelectionModes[layer] = nextMode
         invalidate()
@@ -6686,7 +6743,6 @@ class DrawingView(context: android.content.Context) : View(context) {
     fun toggleForegroundVisibility(): Boolean {
         val next = !isForegroundVisible(frame)
         foregroundVisibleByFrame[frame] = next
-        invalidatePlaybackPreview(frame)
         invalidate()
         onChanged?.invoke()
         onHistoryAction?.invoke()
@@ -6695,13 +6751,12 @@ class DrawingView(context: android.content.Context) : View(context) {
 
     fun toggleThirdVisibility(): Boolean {
         val next = !isThirdVisible(frame); thirdVisibleByFrame[frame] = next
-        invalidatePlaybackPreview(frame); invalidate(); onChanged?.invoke(); onHistoryAction?.invoke(); return next
+        invalidate(); onChanged?.invoke(); onHistoryAction?.invoke(); return next
     }
 
     fun toggleBackgroundVisibility(): Boolean {
         val next = !isBackgroundVisible(frame)
         backgroundVisibleByFrame[frame] = next
-        invalidatePlaybackPreview(frame)
         invalidate()
         onChanged?.invoke()
         onHistoryAction?.invoke()
@@ -7939,7 +7994,8 @@ class DrawingView(context: android.content.Context) : View(context) {
         } else activeSettings.size
         val stroke = Stroke(mutableListOf(point), mutableListOf(initialWidth), strokeColor, eraseStroke)
         val activeLayer = if (inProgressThirdLayer) 2 else if (inProgressBackground) 1 else 0
-        inProgressSelectionMask = pixelSelectionMasks[activeLayer]
+        // The single active alpha mask constrains strokes from all three pencil layers.
+        inProgressSelectionMask = pixelSelectionMasks.values.firstOrNull()
         current = stroke
         beginInProgressStroke(point, initialWidth, stroke)
         applyInProgressSelectionMask()
