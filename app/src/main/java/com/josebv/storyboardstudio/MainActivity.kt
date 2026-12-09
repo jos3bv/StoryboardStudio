@@ -729,12 +729,6 @@ class MainActivity : Activity() {
         } else readLegacySessionFile(file)
     }
 
-    private fun readSessionFile(file: File) {
-        val (root, extracted) = readSessionPackage(file)
-        try { applySessionJson(root, File(extracted, "frames")) }
-        catch (e: Exception) { extracted.deleteRecursively(); throw e }
-    }
-
     private fun finishSessionPackageLoad(
         loaded: Pair<JSONObject, File>?,
         failure: Exception?,
@@ -5323,6 +5317,8 @@ class DrawingView(context: android.content.Context) : View(context) {
     }
 
     fun shutdownPlaybackPreviews() {
+        editablePrefetchGeneration++
+        editablePrefetchJobs.clear()
         clearPlaybackPreviews()
         previewExecutor.shutdownNow()
     }
