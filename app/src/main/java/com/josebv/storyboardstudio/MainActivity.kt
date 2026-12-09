@@ -86,7 +86,7 @@ private data class HistoryCheckpoint(
     val lastStrokePatch: StoredStrokeHistoryPatch?
 )
 
-private data class SaveBitmapEntry(val archivePath: String, val bitmap: Bitmap? = null, val file: File? = null)
+internal data class SaveBitmapEntry(val archivePath: String, val bitmap: Bitmap? = null, val file: File? = null)
 private data class ProjectSaveSnapshot(val manifest: String, val entries: List<SaveBitmapEntry>, val directory: File) {
     fun dispose() {
         entries.forEach { it.bitmap?.let { bitmap -> if (!bitmap.isRecycled) bitmap.recycle() } }
@@ -8251,7 +8251,7 @@ class DrawingView(context: android.content.Context) : View(context) {
         }
     }
 
-    private fun createSaveBitmapSnapshot(snapshotDirectory: File): List<SaveBitmapEntry> {
+    internal fun createSaveBitmapSnapshot(snapshotDirectory: File): List<SaveBitmapEntry> {
         val entries = mutableListOf<SaveBitmapEntry>()
         var fileCounter = 0
         fun addBitmap(archivePath: String, bitmap: Bitmap?) {
