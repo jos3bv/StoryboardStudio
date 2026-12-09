@@ -3,6 +3,10 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+dependencies {
+    implementation("com.caverock:androidsvg-aar:1.4")
+}
+
 android {
     namespace = "com.josebv.storyboardstudio"
     compileSdk = 35
@@ -11,8 +15,8 @@ android {
         applicationId = "com.josebv.storyboardstudio"
         minSdk = 23
         targetSdk = 28
-        versionCode = 84
-        versionName = "0.9.74"
+        versionCode = 134
+        versionName = "0.9.121"
     }
 
     compileOptions {
@@ -22,5 +26,11 @@ android {
 
     kotlinOptions {
         jvmTarget = "17"
+    }
+
+    lint {
+        // targetSdk 28 is intentionally retained until legacy public Documents
+        // storage is migrated without risking existing BVStoryBoarder projects.
+        disable += "ExpiredTargetSdkVersion"
     }
 }

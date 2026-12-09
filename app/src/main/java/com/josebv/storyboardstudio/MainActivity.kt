@@ -1,7 +1,9 @@
 package com.josebv.storyboardstudio
 
-// BV'Storyboarder 0.9.73 - clean session archive and temporary undo history.
+// BV Storyboarder 0.9.121 - complete temporary bitmap cache lifecycle.
 
+import android.graphics.RectF
+import com.caverock.androidsvg.SVG
 import android.app.Activity
 import android.app.AlertDialog
 import android.app.Dialog
@@ -42,6 +44,8 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 import java.util.zip.Deflater
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import android.util.Base64
 import android.util.Base64InputStream
 import android.util.JsonReader
@@ -52,6 +56,35 @@ import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
+
+data class StrokeHistoryPatch(
+    val frame: Int,
+    val layer: Int,
+    val left: Int,
+    val top: Int,
+    val beforeBitmap: Bitmap,
+    val afterBitmap: Bitmap
+)
+
+data class StoredStrokeHistoryPatch(
+    val frame: Int,
+    val layer: Int,
+    val left: Int,
+    val top: Int,
+    val beforeFile: File,
+    val afterFile: File
+)
+
+private data class HistoryPatchNode(
+    val patch: StoredStrokeHistoryPatch,
+    val previous: HistoryPatchNode?
+)
+
+private data class HistoryCheckpoint(
+    val baseFile: File,
+    val patchTail: HistoryPatchNode?,
+    val lastStrokePatch: StoredStrokeHistoryPatch?
+)
 
 class MainActivity : Activity() {
     companion object { private const val REQUEST_IMAGE = 8042; private const val REQUEST_SRT = 8043; private const val REQUEST_SESSION = 8044 }
@@ -76,6 +109,14 @@ class MainActivity : Activity() {
     private val exportsDirectory by lazy { File(appStorageDirectory, "Exports/PNG") }
     private val pdfDirectory by lazy { File(appStorageDirectory, "Exports/PDF") }
     private var restoringSession = false
+    private var autosaveDirty = false
+    private var autosaveScheduled = false
+    private var versionAutosaveDirty = false
+    private var versionAutosaveScheduled = false
+    private var lastAutosaveChangeUptime = 0L
+    private val autosaveIntervalMs = 180_000L
+    private val autosaveIdleDelayMs = 5_000L
+    private val autosaveVersionsDirectory by lazy { File(appStorageDirectory, "Autosave/Versions") }
     private var audioUri: Uri? = null
     private var audioDurationMs = 0
     private var audioActionButton: View? = null
@@ -85,13 +126,31 @@ class MainActivity : Activity() {
     private var eraserToolButton: Button? = null
     private var pressureToolButton: Button? = null
     private var lassoToolButton: Button? = null
+    private var referenceImageVisibilityButton: Button? = null
+    private var referenceImageTransformButton: Button? = null
+    private var referenceTransformActions: View? = null
+    private var foregroundVisibilityButton: Button? = null
+    private var backgroundVisibilityButton: Button? = null
+    private var referenceImageOpacitySlider: SeekBar? = null
+    private var referenceImageOpacityLabel: TextView? = null
+    private var backgroundPencilToolButton: Button? = null
+    private var backgroundEraserToolButton: Button? = null
+    private var thirdPencilToolButton: Button? = null
+    private var thirdEraserToolButton: Button? = null
+    private var thirdVisibilityButton: Button? = null
+    private var foregroundPixelSelectionButton: Button? = null
+    private var backgroundPixelSelectionButton: Button? = null
+    private var thirdPixelSelectionButton: Button? = null
+    private var eyedropperToolButton: Button? = null
+    private var paperColorIndicator: View? = null
     private var waveform = FloatArray(0)
     private val recentColors = mutableListOf<Int>()
     private var recentColorContainer: LinearLayout? = null
     private var inlineColorPicker: HueSatValPickerView? = null
     private var selectedColorIndicator: View? = null
     private var selectionActionsView: View? = null
-    private var brushSizeSlider: VerticalSliderView? = null
+    private var brushSizeSlider: HorizontalSliderView? = null
+    private var brushOpacitySlider: HorizontalSliderView? = null
     private var fullscreenMode = false
     private var fullscreenHeader: View? = null
     private var fullscreenSidebar: View? = null
@@ -106,14 +165,24 @@ class MainActivity : Activity() {
     private lateinit var projectTitleLabel: TextView
     private var updatingFromPlayback = false
     private val historyDirectory by lazy { File(cacheDir, "storyboard_history").apply { mkdirs() } }
-    private val undoHistory = ArrayDeque<File>()
-    private val redoHistory = ArrayDeque<File>()
+    private val undoHistory = ArrayDeque<HistoryCheckpoint>()
+    private val redoHistory = ArrayDeque<HistoryCheckpoint>()
     private var restoringHistory = false
-    private var lastHistoryStateFile: File? = null
+    private var lastHistoryCheckpoint: HistoryCheckpoint? = null
     private var activeSessionAssetDirectory: File? = null
     private var historyFileCounter = 0L
-    private val maxHistorySteps = 4
-    private val maxHistoryBytes = 128L * 1024L * 1024L
+    private val maxHistorySteps = 100
+    private val historyExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "StoryboardHistory").apply {
+            isDaemon = true
+            priority = Thread.MIN_PRIORITY
+        }
+    }
+    private data class PendingStrokeHistory(
+        val patch: StoredStrokeHistoryPatch,
+        val future: Future<*>
+    )
+    private val pendingStrokeHistory = ArrayDeque<PendingStrokeHistory>()
 
     /** History checkpoints are ZIP streams of a small manifest plus PNG files.
      *  No full-project Base64 strings are created in memory. */
@@ -140,22 +209,56 @@ class MainActivity : Activity() {
         return file
     }
 
-    private fun trimHistory(queue: ArrayDeque<File>) {
-        var totalBytes = queue.sumOf { if (it.isFile) it.length() else 0L }
-        while (queue.isNotEmpty() && (queue.size > maxHistorySteps || totalBytes > maxHistoryBytes)) {
-            val oldest = queue.removeFirst()
-            if (oldest.isFile) totalBytes -= oldest.length()
-            oldest.delete()
+    private fun trimHistory(queue: ArrayDeque<HistoryCheckpoint>) {
+        while (queue.size > maxHistorySteps) queue.removeFirst()
+    }
+
+    private fun clearHistoryFiles(queue: ArrayDeque<HistoryCheckpoint>) {
+        queue.clear()
+    }
+
+    private fun cleanupHistoryFiles() {
+        val retained = mutableSetOf<String>()
+        fun retainPatch(patch: StoredStrokeHistoryPatch) {
+            retained.add(patch.beforeFile.absolutePath)
+            retained.add(patch.afterFile.absolutePath)
+            retained.add(patch.beforeFile.absolutePath + ".writing")
+            retained.add(patch.afterFile.absolutePath + ".writing")
+        }
+        fun retain(checkpoint: HistoryCheckpoint?) {
+            if (checkpoint == null) return
+            retained.add(checkpoint.baseFile.absolutePath)
+            var node = checkpoint.patchTail
+            while (node != null) {
+                retainPatch(node.patch)
+                node = node.previous
+            }
+        }
+        retain(lastHistoryCheckpoint)
+        undoHistory.forEach { retain(it) }
+        redoHistory.forEach { retain(it) }
+        pendingStrokeHistory.forEach { retainPatch(it.patch) }
+        historyDirectory.listFiles()?.forEach { file ->
+            if (file.absolutePath !in retained) file.delete()
         }
     }
 
-    private fun clearHistoryFiles(queue: ArrayDeque<File>) {
-        while (queue.isNotEmpty()) queue.removeFirst().delete()
+    private fun historyPatches(checkpoint: HistoryCheckpoint): List<StoredStrokeHistoryPatch> {
+        val result = mutableListOf<StoredStrokeHistoryPatch>()
+        var node = checkpoint.patchTail
+        while (node != null) {
+            result.add(node.patch)
+            node = node.previous
+        }
+        result.reverse()
+        return result
     }
 
     private fun clearStaleHistoryFiles() {
         try { historyDirectory.listFiles()?.forEach { it.delete() } }
-        catch (e: Exception) { android.util.Log.w("StoryboardStudio", "Could not clear temporary history", e) }
+        catch (e: Exception) {
+            android.util.Log.w("StoryboardStudio", "Could not clear temporary history", e)
+        }
     }
 
     private fun extractArchive(archive: File): Pair<JSONObject, File> {
@@ -330,12 +433,15 @@ class MainActivity : Activity() {
             }
             val bounded = position.coerceAtMost(totalDuration())
             timelineView.setPlayhead(bounded)
+            timelineView.followPlayheadDuringPlayback()
             val frame = if (bounded >= totalDuration()) frameDurations.lastIndex else frameAtTime(bounded)
             if (frame != currentFrame && frame in frameDurations.indices) {
                 currentFrame = frame
-                drawing.setFrame(frame)
+                drawing.setPlaybackPreviewFrame(frame, playbackPrefetchIndices(frame))
+                updatePaperColorIndicator()
                 updateFrameStatus()
                 timelineView.setSelectedFrame(frame)
+                timelineView.notifyViewportChanged()
             }
             if (sequencePlaying && bounded >= totalDuration()) {
                 stopPlayback()
@@ -362,9 +468,8 @@ class MainActivity : Activity() {
 
         // Handle the press itself, including generic-motion delivery from Samsung S Pen.
         if (pressEdge && !stylusSideButtonDown && ::drawing.isInitialized) {
-            drawing.setEraser(!drawing.isEraser())
-            updateActiveToolButton()
-            brushSizeSlider?.setValue(drawing.activeBrushSize().toInt())
+            drawing.togglePencilEraser()
+            refreshActiveToolControls()
             scheduleAutosave()
         }
 
@@ -408,6 +513,9 @@ class MainActivity : Activity() {
         }?.forEach { it.deleteRecursively() }
         loadSession()
         handler.removeCallbacks(autosaveRunnable)
+        handler.removeCallbacks(versionAutosaveRunnable)
+        versionAutosaveScheduled = false
+        versionAutosaveDirty = false
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
@@ -426,12 +534,24 @@ class MainActivity : Activity() {
     private fun buildInterface() {
         drawing = DrawingView(this).apply {
             onChanged = {
+                drawing.invalidatePlaybackPreview(drawing.currentFrameIndex())
                 scheduleAutosave()
             }
             onHistoryAction = {
+                drawing.clearPlaybackPreviews()
                 if (!restoringHistory) scheduleHistoryRecord()
             }
+            onUndoGesture = { undoGlobal() }
+            onRedoGesture = { redoGlobal() }
+            onFullscreenGesture = { setFullscreenMode(!fullscreenMode) }
+            onStrokeCommitted = { patch -> enqueueStrokeHistory(patch) }
             onColorUsed = { usedColor -> rememberRecentColor(usedColor) }
+            onColorPicked = { pickedColor ->
+                rememberRecentColor(pickedColor)
+                refreshActiveToolControls()
+                setStatus("Color capturado")
+                scheduleAutosave()
+            }
             onLassoStateChanged = { active -> updateModeToolAlpha(lassoActive = active) }
         }
         if (recentColors.isEmpty()) {
@@ -534,7 +654,6 @@ class MainActivity : Activity() {
             this, drawing.currentHue(), drawing.currentSaturation() / 100f, drawing.currentValue() / 100f
         ) { h, sat, v ->
             drawing.setColorFromHsv(h, sat, v)
-            updateActiveToolButton(false)
             updateSelectedColorIndicator()
             scheduleAutosave()
         }
@@ -549,9 +668,9 @@ class MainActivity : Activity() {
         }
         sideContent.addView(selectedColorIndicator, LinearLayout.LayoutParams(-1, dp(24)).apply {
             gravity = Gravity.CENTER_HORIZONTAL
-            setMargins(0, dp(2), 0, dp(3))
+            setMargins(0, dp(1), 0, dp(2))
         })
-        sideContent.addView(picker, LinearLayout.LayoutParams(-1, 0, 2.8f).apply {
+        sideContent.addView(picker, LinearLayout.LayoutParams(-1, 0, 2.0f).apply {
             // Keep the chromatic controls flush with the color preview and swatches.
             setMargins(0, 0, 0, 0)
         })
@@ -565,7 +684,33 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
         }
-        swatchWrap.addView(recentColorContainer, LinearLayout.LayoutParams(-1, dp(24)))
+        val paperColorRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            contentDescription = "Cambiar color del fondo del lienzo"
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { showPaperColorDialog() }
+        }
+        val paperColorLabel = TextView(this).apply {
+            text = "Fondo del lienzo"
+            setTextColor(Color.LTGRAY)
+            textSize = 10f
+            gravity = Gravity.CENTER_VERTICAL
+            includeFontPadding = false
+        }
+        paperColorRow.addView(paperColorLabel, LinearLayout.LayoutParams(0, -1, 1f))
+        paperColorIndicator = View(this).apply {
+            contentDescription = "Color actual del fondo del lienzo"
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(drawing.canvasPaperColor())
+                setStroke(dp(1), Color.WHITE)
+                cornerRadius = dp(3).toFloat()
+            }
+        }
+        paperColorRow.addView(paperColorIndicator, LinearLayout.LayoutParams(dp(60), dp(28)))
+        swatchWrap.addView(paperColorRow, LinearLayout.LayoutParams(-1, dp(36)))
+        swatchWrap.addView(recentColorContainer, LinearLayout.LayoutParams(-1, dp(16)))
         val grayRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -577,22 +722,23 @@ class MainActivity : Activity() {
                 setBackgroundColor(color)
                 setOnClickListener {
                     drawing.setColor(color)
-                    updateActiveToolButton(false)
                     picker.setColor(color)
                     updateSelectedColorIndicator()
                     scheduleAutosave()
                 }
             }
-            grayRow.addView(chip, LinearLayout.LayoutParams(0, dp(24), 1f).apply {
+            grayRow.addView(chip, LinearLayout.LayoutParams(0, dp(16), 1f).apply {
                 setMargins(dp(0.25f), dp(0.25f), dp(0.25f), dp(0.25f))
             })
         }
-        swatchWrap.addView(grayRow, LinearLayout.LayoutParams(-1, dp(24)))
-        sideContent.addView(swatchWrap, LinearLayout.LayoutParams(-1, dp(52)).apply {
-            // Small gap to the HSV selector; more breathing room before tool buttons.
-            setMargins(0, 0, 0, dp(8))
+        swatchWrap.addView(grayRow, LinearLayout.LayoutParams(-1, dp(16)))
+        sideContent.addView(swatchWrap, LinearLayout.LayoutParams(-1, dp(70)).apply {
+            // Taller paper-color control; recent colors and grayscale swatches remain compact.
+            setMargins(0, 0, 0, dp(4))
         })
+        sideContent.addView(View(this), LinearLayout.LayoutParams(-1, 0, 0.25f))
         refreshRecentColorSwatches()
+        updatePaperColorIndicator()
 
         // Tool buttons: two explicit weighted rows. This avoids GridLayout width collapse
         // observed on some tablet densities with zero-width weighted children.
@@ -605,7 +751,10 @@ class MainActivity : Activity() {
         }
 
         val toolButtons = mutableListOf<Button>()
-        fun tool(iconName: String, description: String, action: () -> Unit): Button {
+
+        // Match the import-panel controls exactly: transparent button, pure icon image,
+        // 34dp square touch target, with no added border, background, or decoration.
+        fun tool(iconName: String, description: String, iconSizeDp: Int = 24, action: () -> Unit): Button {
             val button = Button(this).apply {
                 text = ""
                 contentDescription = description
@@ -628,51 +777,85 @@ class MainActivity : Activity() {
                     }
                     action()
                     if (description != "Selección tipo lazo") updateModeToolAlpha(lassoActive = false)
-                    if (description == "Lápiz" || description == "Goma") {
-                        updateActiveToolButton(description == "Goma")
+                    if (description == "Lápiz" || description == "Goma" ||
+                        description == "Lápiz de fondo" || description == "Goma de fondo" ||
+                        description == "Lápiz capa 3" || description == "Goma capa 3" || description == "Cuentagotas") {
+                        updateActiveToolButton()
                     }
                 }
-                setButtonIcon(this, iconName, 40)
+                setButtonIcon(this, iconName, iconSizeDp)
             }
             toolButtons.add(button)
             return button
         }
 
-        val toolRow1 = LinearLayout(this).apply {
+        // Todas las filas de herramientas usan exactamente cinco celdas iguales.
+        fun createToolRow() = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
+            weightSum = 5f
             setPadding(0, 0, 0, 0)
             clipChildren = false
             clipToPadding = false
         }
-        val toolRow2 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            setPadding(0, 0, 0, 0)
-            clipChildren = false
-            clipToPadding = false
-        }
+        val toolRow1 = createToolRow()
+        val toolRow2 = createToolRow()
+        val toolRow3 = createToolRow()
+        val toolRow4 = createToolRow()
 
         fun addToolCell(row: LinearLayout, button: Button) {
-            // Exact zero margins: adjacent button bounds share an edge.
-            row.addView(button, LinearLayout.LayoutParams(dp(40), dp(40)).apply {
-                setMargins(0, 0, dp(1), 0)
-            })
+            button.minimumWidth = 0
+            button.minimumHeight = 0
+            button.gravity = Gravity.CENTER
+            row.addView(button, LinearLayout.LayoutParams(0, dp(34), 1f))
         }
 
         pencilToolButton = tool("ic_pencil", "Lápiz") {
             drawing.setEraser(false)
-            brushSizeSlider?.setValue(drawing.activeBrushSize().toInt())
+            refreshActiveToolControls()
         }
         addToolCell(toolRow1, pencilToolButton!!)
         eraserToolButton = tool("ic_eraser", "Goma") {
             drawing.setEraser(true)
-            brushSizeSlider?.setValue(drawing.activeBrushSize().toInt())
+            refreshActiveToolControls()
         }
         addToolCell(toolRow1, eraserToolButton!!)
-        addToolCell(toolRow1, tool("ic_text", "Texto") { addTextNote() })
+        addToolCell(toolRow1, tool("ic_clear", "Limpiar capa del lápiz") {
+            drawing.clearPixelSelection(0)
+            updatePixelSelectionButton(0, foregroundPixelSelectionButton)
+            drawing.clearForegroundLayer()
+            updateLayerVisibilityControls()
+            scheduleAutosave()
+        })
+        foregroundPixelSelectionButton = tool("ic_pixel_selection", "Seleccionar capa principal") { cycleLayerPixelSelection(0, foregroundPixelSelectionButton) }
+        updatePixelSelectionButton(0, foregroundPixelSelectionButton)
+        addToolCell(toolRow1, foregroundPixelSelectionButton!!)
 
-        pressureToolButton = tool("ic_pressure", "Presión del lápiz") {
+        backgroundPencilToolButton = tool("ic_pencil_2", "Lápiz de fondo") {
+            drawing.setBackgroundPencil(true)
+            refreshActiveToolControls()
+            setStatus("Lápiz de fondo activo")
+        }
+        addToolCell(toolRow2, backgroundPencilToolButton!!)
+        backgroundEraserToolButton = tool("ic_eraser_2", "Goma de fondo") {
+            drawing.setBackgroundEraser(true)
+            refreshActiveToolControls()
+            setStatus("Goma de fondo activa")
+        }
+        addToolCell(toolRow2, backgroundEraserToolButton!!)
+        addToolCell(toolRow2, tool("ic_clear", "Limpiar capa del fondo") {
+            drawing.clearPixelSelection(1)
+            updatePixelSelectionButton(1, backgroundPixelSelectionButton)
+            drawing.clearBackgroundLayer()
+            updateLayerVisibilityControls()
+            scheduleAutosave()
+        })
+        backgroundPixelSelectionButton = tool("ic_pixel_selection", "Seleccionar capa de fondo") { cycleLayerPixelSelection(1, backgroundPixelSelectionButton) }
+        updatePixelSelectionButton(1, backgroundPixelSelectionButton)
+        addToolCell(toolRow2, backgroundPixelSelectionButton!!)
+
+        // Herramientas generales: comparten una única fila y celdas del mismo ancho.
+        pressureToolButton = tool("ic_pressure", "Presión del lápiz", iconSizeDp = 24) {
             drawing.configureBrush(
                 drawing.activeBrushSize(),
                 drawing.brushOpacity() * 255 / 100,
@@ -682,35 +865,84 @@ class MainActivity : Activity() {
             setStatus(if (drawing.pressureEnabled()) "Presión activada" else "Presión desactivada")
             scheduleAutosave()
         }
-        addToolCell(toolRow2, pressureToolButton!!)
-        addToolCell(toolRow2, tool("ic_clear", "Limpiar lienzo") { drawing.clear(); scheduleAutosave() })
+        addToolCell(toolRow4, pressureToolButton!!)
         lassoToolButton = tool("ic_lasso", "Selección tipo lazo") {
             drawing.startLassoSelection()
             selectionActionsView?.visibility = View.VISIBLE
             updateModeToolAlpha(lassoActive = true)
         }
-        addToolCell(toolRow2, lassoToolButton!!)
+        addToolCell(toolRow4, lassoToolButton!!)
+        eyedropperToolButton = tool("ic_eyedropper_custom", "Cuentagotas") {
+            drawing.activateEyedropper()
+            updateActiveToolButton()
+            setStatus("Toca el lienzo para capturar un color")
+        }
+        addToolCell(toolRow4, eyedropperToolButton!!)
+        addToolCell(toolRow4, tool("ic_import_srt", "Importar archivo SRT") { chooseSrt() })
+        addToolCell(toolRow4, tool("ic_text", "Texto del plano") { addTextNote() })
         toolButtons.forEach { button ->
             button.tag = false
             button.compoundDrawables.getOrNull(1)?.alpha = 128
         }
-        updateActiveToolButton(false)
+        updateActiveToolButton()
         updateModeToolAlpha()
 
-        // Tool buttons are flush: row height matches button height exactly, with no hidden vertical gap.
-        toolsGrid.addView(toolRow1, LinearLayout.LayoutParams(-1, dp(40)))
-        toolsGrid.addView(toolRow2, LinearLayout.LayoutParams(-1, dp(40)))
-        sideContent.addView(toolsGrid, LinearLayout.LayoutParams(-1, dp(80)))
+        // Un solo bloque de lápices y herramientas, sin encabezado ni separadores.
+        toolsGrid.addView(toolRow1, LinearLayout.LayoutParams(-1, dp(34)))
+        toolsGrid.addView(toolRow2, LinearLayout.LayoutParams(-1, dp(34)))
+        thirdPencilToolButton = tool("ic_pencil_3", "Lápiz capa 3") { drawing.setThirdPencil(true); refreshActiveToolControls(); setStatus("Lápiz de la capa 3 activo") }
+        addToolCell(toolRow3, thirdPencilToolButton!!)
+        thirdEraserToolButton = tool("ic_eraser_3", "Goma capa 3") { drawing.setThirdEraser(true); refreshActiveToolControls(); setStatus("Goma de la capa 3 activa") }
+        addToolCell(toolRow3, thirdEraserToolButton!!)
+        addToolCell(toolRow3, tool("ic_clear", "Limpiar capa 3") { drawing.clearPixelSelection(2); updatePixelSelectionButton(2, thirdPixelSelectionButton); drawing.clearThirdLayer(); updateLayerVisibilityControls(); scheduleAutosave() })
+        thirdPixelSelectionButton = tool("ic_pixel_selection", "Seleccionar capa 3") { cycleLayerPixelSelection(2, thirdPixelSelectionButton) }
+        updatePixelSelectionButton(2, thirdPixelSelectionButton)
+        addToolCell(toolRow3, thirdPixelSelectionButton!!)
+        toolsGrid.addView(toolRow3, LinearLayout.LayoutParams(-1, dp(34)))
+        toolsGrid.addView(toolRow4, LinearLayout.LayoutParams(-1, dp(34)))
+        sideContent.addView(toolsGrid, LinearLayout.LayoutParams(-1, dp(136)))
 
         val importLabel = TextView(this).apply {
-            text = "Importar"
+            text = "Imagen"
             setTextColor(Color.LTGRAY)
             textSize = 12f
             gravity = Gravity.CENTER
         }
+        fun layerEyeButton(description: String, action: () -> Unit): Button = Button(this).apply {
+            text = ""
+            contentDescription = description
+            isAllCaps = false
+            minWidth = 0; minimumWidth = 0; minHeight = 0; minimumHeight = 0
+            setPadding(0, 0, 0, 0)
+            gravity = Gravity.CENTER
+            setTextColor(Color.LTGRAY)
+            background = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
+            elevation = 0f
+            stateListAnimator = null
+            tag = true
+            setButtonIcon(this, "ic_visibility_custom", 24)
+            setOnClickListener { action() }
+        }
+        foregroundVisibilityButton = layerEyeButton("Ocultar trazo de lápiz") {
+            drawing.toggleForegroundVisibility()
+            updateLayerVisibilityControls()
+            scheduleAutosave()
+        }
+        backgroundVisibilityButton = layerEyeButton("Ocultar trazo de fondo") {
+            drawing.toggleBackgroundVisibility()
+            updateLayerVisibilityControls()
+            scheduleAutosave()
+        }
+        addToolCell(toolRow1, foregroundVisibilityButton!!)
+        addToolCell(toolRow2, backgroundVisibilityButton!!)
+        thirdVisibilityButton = layerEyeButton("Ocultar tercera capa") { drawing.toggleThirdVisibility(); updateLayerVisibilityControls(); scheduleAutosave() }
+        addToolCell(toolRow3, thirdVisibilityButton!!)
+
+        importLabel.text = "Imagen"
         sideContent.addView(importLabel, LinearLayout.LayoutParams(-1, dp(25)).apply {
             setMargins(0, dp(10), 0, 0)
         })
+
         val imports = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -718,7 +950,7 @@ class MainActivity : Activity() {
             clipChildren = false
             clipToPadding = false
         }
-        fun importButton(iconName: String, description: String, action: () -> Unit) {
+        fun importButton(iconName: String, description: String, iconSizeDp: Int = 28, action: () -> Unit): Button {
             val b = Button(this).apply {
                 text = ""
                 contentDescription = description
@@ -734,18 +966,118 @@ class MainActivity : Activity() {
                 stateListAnimator = null
                 setPadding(0, 0, 0, 0)
                 setOnClickListener { action() }
-                setButtonIcon(this, iconName, 40)
+                setButtonIcon(this, iconName, iconSizeDp)
                 tag = false
                 compoundDrawables.getOrNull(1)?.alpha = 128
             }
-            imports.addView(b, LinearLayout.LayoutParams(dp(40), dp(40)).apply {
+            imports.addView(b, LinearLayout.LayoutParams(dp(34), dp(34)).apply {
                 setMargins(0, 0, dp(1), 0)
             })
+            return b
         }
-        importButton("ic_import_image", "Importar imágenes") { chooseImage() }
-        // Temporary icon: reuse the PDF export artwork until the final SRT icon is supplied.
-        importButton("ic_import_srt", "Importar archivo SRT") { chooseSrt() }
-        sideContent.addView(imports, LinearLayout.LayoutParams(-1, dp(40)))
+        importButton("ic_import_image", "Cargar imagen de referencia") { chooseImage() }
+        referenceImageTransformButton = Button(this).apply {
+            text = ""
+            contentDescription = "Transformar imagen"
+            setPadding(0,0,0,0); minWidth=0; minimumWidth=0; minHeight=0; minimumHeight=0
+            background = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
+            elevation=0f; stateListAnimator=null
+            setButtonIcon(this, "ic_adjust_image", 28)
+            setOnClickListener {
+                if (drawing.beginReferenceImageTransform()) {
+                    referenceTransformActions?.visibility = View.VISIBLE
+                    referenceImageOpacitySlider?.isEnabled = false
+                    referenceImageTransformButton?.isEnabled = false
+                } else Toast.makeText(this@MainActivity, "Primero carga una imagen", Toast.LENGTH_SHORT).show()
+            }
+        }
+        imports.addView(referenceImageTransformButton, LinearLayout.LayoutParams(dp(34),dp(34)).apply { setMargins(0,0,dp(1),0) })
+        importButton("ic_clear", "Limpiar imagen de referencia") {
+            if (drawing.hasReferenceImage()) {
+                drawing.clearReferenceImage()
+                updateReferenceImageControls()
+                scheduleAutosave()
+            }
+        }
+        referenceImageVisibilityButton = importButton("ic_visibility_custom", "Mostrar/Ocultar imagen de referencia", 28) {
+            if (!drawing.hasReferenceImage()) {
+                Toast.makeText(this, "No hay una imagen de referencia cargada", Toast.LENGTH_SHORT).show()
+            } else {
+                drawing.toggleReferenceImageVisibility()
+                updateReferenceImageControls()
+                scheduleAutosave()
+            }
+        }
+        sideContent.addView(imports, LinearLayout.LayoutParams(-1, dp(36)))
+        val transformActions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER; visibility = View.GONE
+        }
+        val acceptTransform = Button(this).apply { text = "Aceptar"; textSize = 11f; isAllCaps = false
+            setOnClickListener {
+                drawing.confirmReferenceImageTransform()
+                transformActions.visibility = View.GONE
+                referenceImageTransformButton?.let { setButtonIcon(it, "ic_adjust_image", 28) }
+                referenceImageTransformButton?.isEnabled = drawing.hasPendingReferenceImage()
+                referenceImageOpacitySlider?.isEnabled = drawing.hasReferenceImage()
+                updateReferenceImageControls()
+                scheduleAutosave()
+            }
+        }
+        val cancelTransform = Button(this).apply { text = "Cancelar"; textSize = 11f; isAllCaps = false
+            setOnClickListener {
+                drawing.cancelReferenceImageTransform()
+                transformActions.visibility = View.GONE
+                referenceImageTransformButton?.let { setButtonIcon(it, "ic_adjust_image", 28) }
+                referenceImageTransformButton?.isEnabled = true
+                updateReferenceImageControls()
+                referenceImageOpacitySlider?.isEnabled = drawing.hasReferenceImage()
+            }
+        }
+        transformActions.addView(acceptTransform, LinearLayout.LayoutParams(0,dp(36),1f))
+        transformActions.addView(cancelTransform, LinearLayout.LayoutParams(0,dp(36),1f))
+        referenceTransformActions = transformActions
+
+        val referenceOpacityRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(2), 0, dp(2), 0)
+        }
+        referenceOpacityRow.addView(TextView(this).apply {
+            text = "Opacidad imagen"
+            setTextColor(Color.LTGRAY)
+            textSize = 10f
+            gravity = Gravity.CENTER_VERTICAL
+        }, LinearLayout.LayoutParams(0, dp(20), 1f))
+        referenceImageOpacityLabel = TextView(this).apply {
+            text = "100%"
+            setTextColor(Color.WHITE)
+            textSize = 10f
+            gravity = Gravity.CENTER
+        }
+        referenceOpacityRow.addView(referenceImageOpacityLabel, LinearLayout.LayoutParams(dp(34), dp(20)))
+        sideContent.addView(referenceOpacityRow, LinearLayout.LayoutParams(-1, dp(20)).apply {
+            setMargins(0, dp(2), 0, 0)
+        })
+        referenceImageOpacitySlider = SeekBar(this).apply {
+            max = 100
+            progress = 100
+            isEnabled = false
+            setPadding(0, 0, 0, 0)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    referenceImageOpacityLabel?.text = "$progress%"
+                    if (fromUser) {
+                        drawing.setReferenceImageOpacity(progress)
+                        scheduleAutosave()
+                    }
+                }
+                override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+                override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
+            })
+        }
+        sideContent.addView(referenceImageOpacitySlider, LinearLayout.LayoutParams(-1, dp(28)).apply {
+            setMargins(0, 0, 0, dp(2))
+        })
 
         val exportSpacer = View(this)
         sideContent.addView(exportSpacer, LinearLayout.LayoutParams(1, 0, 0.35f))
@@ -779,11 +1111,11 @@ class MainActivity : Activity() {
                 stateListAnimator = null
                 setPadding(0, 0, 0, 0)
                 setOnClickListener { action() }
-                setButtonIcon(this, iconName, 40)
+                setButtonIcon(this, iconName, 28)
                 tag = false
                 compoundDrawables.getOrNull(1)?.alpha = 128
             }
-            exports.addView(b, LinearLayout.LayoutParams(dp(40), dp(40)).apply {
+            exports.addView(b, LinearLayout.LayoutParams(dp(34), dp(34)).apply {
                 setMargins(0, 0, dp(1), 0)
             })
         }
@@ -793,18 +1125,19 @@ class MainActivity : Activity() {
         sideContent.addView(exports, LinearLayout.LayoutParams(-1, dp(40)))
         sidebar.addView(sideContent, LinearLayout.LayoutParams(0, -1, 1f))
 
-        // Sliders are positioned beside the canvas, matching the annotated layout.
-        val sizeSlider = VerticalSliderView(this, "", 1, 200,
+        val sizeSlider = HorizontalSliderView(this, "", 1, 200,
             drawing.activeBrushSize().toInt()) { value ->
             drawing.setActiveBrushSize(value.toFloat())
             scheduleAutosave()
         }
         brushSizeSlider = sizeSlider
-        val opacitySlider = VerticalSliderView(this, "", 0, 100,
+        val opacitySlider = HorizontalSliderView(this, "", 0, 100,
             drawing.brushOpacity()) { value ->
             drawing.configureBrush(drawing.activeBrushSize(), value * 255 / 100, drawing.pressureEnabled())
             scheduleAutosave()
         }
+        brushOpacitySlider = opacitySlider
+        refreshActiveToolControls()
         fullscreenSidebar = sidebar
         work.addView(sidebar, LinearLayout.LayoutParams(0, -1, 0.12f))
 
@@ -815,23 +1148,30 @@ class MainActivity : Activity() {
         }
         canvasArea.addView(drawing, FrameLayout.LayoutParams(-1, -1))
 
-        val canvasButtons = LinearLayout(this).apply {
+        val historyButtons = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        addCanvasIconButton(canvasButtons, "ic_undo", "Deshacer") { undoGlobal() }
-        addCanvasIconButton(canvasButtons, "ic_redo", "Rehacer") { redoGlobal() }
-        canvasArea.addView(canvasButtons, FrameLayout.LayoutParams(-2, dp(48), Gravity.TOP or Gravity.LEFT).apply {
+        addCanvasIconButton(historyButtons, "ic_undo", "Deshacer") { undoGlobal() }
+        addCanvasIconButton(historyButtons, "ic_redo", "Rehacer") { redoGlobal() }
+        canvasArea.addView(historyButtons, FrameLayout.LayoutParams(-2, dp(48), Gravity.BOTTOM or Gravity.LEFT).apply {
             leftMargin = dp(12)
-            topMargin = dp(12)
+            bottomMargin = dp(12)
         })
         val selectionActions = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             visibility = View.GONE
         }
-        val acceptSelection = addCompactButton(selectionActions, "Aceptar", "Confirmar transformación") {
+        val cutSelection = addCompactButton(selectionActions, "Cortar", "Aplicar corte y mover la selección") {
             drawing.confirmSelection()
+            selectionActionsView?.visibility = View.GONE
+            updateModeToolAlpha(lassoActive = false)
+            recordHistory()
+            scheduleAutosave()
+        }
+        val copySelection = addCompactButton(selectionActions, "Copiar", "Conservar el original y colocar una copia") {
+            drawing.confirmSelection(copySource = true)
             selectionActionsView?.visibility = View.GONE
             updateModeToolAlpha(lassoActive = false)
             recordHistory()
@@ -843,34 +1183,39 @@ class MainActivity : Activity() {
             updateModeToolAlpha(lassoActive = false)
         }
         selectionActionsView = selectionActions
-        acceptSelection.layoutParams = acceptSelection.layoutParams.apply { width = dp(112); height = dp(48) }
-        cancelSelection.layoutParams = cancelSelection.layoutParams.apply { width = dp(112); height = dp(48) }
-        acceptSelection.textSize = 14f
-        cancelSelection.textSize = 14f
+        referenceTransformActions?.let { actions ->
+            canvasArea.addView(actions, FrameLayout.LayoutParams(-2, dp(50), Gravity.TOP or Gravity.RIGHT).apply {
+                rightMargin = dp(12)
+                topMargin = dp(12)
+            })
+        }
+        listOf(cutSelection, copySelection, cancelSelection).forEach { button ->
+            button.layoutParams = button.layoutParams.apply { width = dp(92); height = dp(48) }
+            button.textSize = 13f
+        }
         canvasArea.addView(selectionActions, FrameLayout.LayoutParams(-2, dp(50), Gravity.TOP or Gravity.RIGHT).apply {
             rightMargin = dp(12)
             topMargin = dp(12)
         })
 
+        // Horizontal brush controls sit on the lower edge of the header.
+        // The line itself is drawn 6dp below the rail top, so the rail overlaps
+        // the canvas by 6dp and the track aligns exactly with that boundary.
         val sliderRail = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.TOP or Gravity.CENTER_VERTICAL
             setPadding(0, 0, 0, 0)
             clipChildren = false
             clipToPadding = false
         }
-        sliderRail.addView(sizeSlider, LinearLayout.LayoutParams(dp(32), 0, 1f))
-        sliderRail.addView(opacitySlider, LinearLayout.LayoutParams(dp(32), 0, 1f))
+        sliderRail.addView(sizeSlider, LinearLayout.LayoutParams(dp(396), dp(32)))
+        sliderRail.addView(opacitySlider, LinearLayout.LayoutParams(dp(396), dp(32)))
         fullscreenSliderRail = sliderRail
         canvasArea.addView(
             sliderRail,
-            FrameLayout.LayoutParams(dp(32), -1, Gravity.LEFT or Gravity.TOP).apply {
-                // The slider track is 6dp from its own left edge; offset it so
-                // the track's centerline sits exactly on the canvas boundary.
-                leftMargin = -dp(6)
-                topMargin = 0
-                rightMargin = 0
-                bottomMargin = 0
+            FrameLayout.LayoutParams(dp(792), dp(32), Gravity.LEFT or Gravity.TOP).apply {
+                leftMargin = dp(108)
+                topMargin = -dp(6)
             }
         )
         val centerButton = Button(this).apply {
@@ -887,17 +1232,18 @@ class MainActivity : Activity() {
             setOnClickListener { drawing.resetViewport() }
             setButtonIcon(this, "ic_fit_canvas", 34, transparent = true)
         }
-        canvasArea.addView(centerButton, FrameLayout.LayoutParams(dp(42), dp(42), Gravity.BOTTOM or Gravity.LEFT).apply {
+        canvasArea.addView(centerButton, FrameLayout.LayoutParams(dp(42), dp(42), Gravity.TOP or Gravity.LEFT).apply {
             leftMargin = dp(12)
-            bottomMargin = dp(12)
+            topMargin = dp(8)
         })
         showPanelsButton = CanvasFullscreenControls.createToggleButton(this) {
             setFullscreenMode(!fullscreenMode)
         }
-        canvasArea.addView(showPanelsButton, FrameLayout.LayoutParams(dp(42), dp(42), Gravity.BOTTOM or Gravity.LEFT).apply {
+        canvasArea.addView(showPanelsButton, FrameLayout.LayoutParams(dp(42), dp(42), Gravity.TOP or Gravity.LEFT).apply {
             leftMargin = dp(60)
-            bottomMargin = dp(12)
+            topMargin = dp(8)
         })
+
         work.addView(canvasArea, LinearLayout.LayoutParams(0, -1, 0.83f))
         root.addView(work, LinearLayout.LayoutParams(-1, 0, 2.4f))
 
@@ -968,8 +1314,18 @@ class MainActivity : Activity() {
         timelineZoomSeek = SeekBar(this).apply {
             max = 100
             progress = 35
-            setOnSeekBarChangeListener(simpleSeekListener {
-                timelineView.setZoomProgress(progress)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    if (fromUser) timelineView.setZoomProgress(progress)
+                }
+
+                override fun onStartTrackingTouch(seekBar: SeekBar?) {
+                    timelineView.beginZoomInteraction()
+                }
+
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                    timelineView.endZoomInteraction()
+                }
             })
         }
         zoomGroup.addView(timelineZoomSeek, LinearLayout.LayoutParams(0, dp(24), 1f).apply {
@@ -999,7 +1355,6 @@ class MainActivity : Activity() {
                     child.includeFontPadding = false
                 } else if (child is SeekBar) {
                     child.minimumHeight = dp(24)
-                    child.minHeight = dp(24)
                     child.setPadding(dp(2), 0, dp(2), 0)
                 }
             }
@@ -1038,8 +1393,10 @@ class MainActivity : Activity() {
                 if (idx != currentFrame) {
                     currentFrame = idx
                     drawing.setFrame(currentFrame)
+                    updatePaperColorIndicator()
                     updateFrameStatus()
                     timelineView.setSelectedFrame(currentFrame)
+                    timelineView.notifyViewportChanged()
                 }
                 timelineView.setPlayhead(position)
             }
@@ -1055,6 +1412,9 @@ class MainActivity : Activity() {
         timelineScroll.addView(timelineView, ViewGroup.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT
         ))
+        timelineScroll.setOnScrollChangeListener { _, _, _, _, _ ->
+            timelineView.notifyViewportChanged()
+        }
         val timelineContent = FrameLayout(this)
         timelineContent.addView(timelineScroll, FrameLayout.LayoutParams(-1, -1))
         // Reemplazar audio: mismo tamaño y presentación que el gráfico "Cargar audio",
@@ -1085,6 +1445,32 @@ class MainActivity : Activity() {
         updateTimeline()
     }
 
+    private fun cycleLayerPixelSelection(layer: Int, button: Button?) {
+        val mode = drawing.cyclePixelSelection(layer)
+        updatePixelSelectionButton(layer, button, mode)
+        val state = when (mode) { 1 -> "selección de píxeles"; 2 -> "selección inversa"; else -> "selección desactivada" }
+        setStatus("Capa " + (layer + 1) + ": " + state)
+    }
+
+    private fun updatePixelSelectionButton(layer: Int, button: Button?, mode: Int = drawing.pixelSelectionMode(layer)) {
+        button ?: return
+        // Each alpha-selection state has its own supplied SVG:
+        // off = image transform, normal = fit canvas, inverse = fullscreen.
+        val icon = when (mode) {
+            1 -> "ic_pixel_selection_fit"
+            2 -> "ic_pixel_selection_fullscreen"
+            else -> "ic_pixel_selection_transform"
+        }
+        button.contentDescription = when (mode) {
+            1 -> "Selección de píxeles pintados: limitar trazos al interior de la capa " + (layer + 1)
+            2 -> "Selección inversa: limitar trazos al exterior de la capa " + (layer + 1)
+            else -> "Selección desactivada de la capa " + (layer + 1)
+        }
+        button.tag = mode != 0
+        setButtonIcon(button, icon, 24)
+        button.compoundDrawables.getOrNull(1)?.alpha = if (mode == 0) 128 else 255
+    }
+
     private fun setFullscreenMode(enabled: Boolean) {
         fullscreenMode = enabled
         fullscreenHeader?.visibility = if (enabled) View.GONE else View.VISIBLE
@@ -1092,7 +1478,9 @@ class MainActivity : Activity() {
         fullscreenTimeline?.visibility = if (enabled) View.GONE else View.VISIBLE
         fullscreenSliderRail?.visibility = View.VISIBLE
         (fullscreenSliderRail?.layoutParams as? FrameLayout.LayoutParams)?.let { params ->
-            params.leftMargin = -dp(6)
+            // Canvas begins immediately below the header in normal mode and at
+            // the screen edge in fullscreen; the same 6dp overlap aligns the track.
+            params.topMargin = -dp(6)
             fullscreenSliderRail?.layoutParams = params
         }
         showPanelsButton?.visibility = View.VISIBLE
@@ -1100,12 +1488,66 @@ class MainActivity : Activity() {
         showPanelsButton?.let { CanvasFullscreenControls.updateToggleIcon(this, it, enabled) }
     }
 
+    private val svgIconBitmapCache = mutableMapOf<String, Bitmap>()
+
+    private fun loadSvgIconBitmap(assetName: String, size: Int): Bitmap? {
+        val key = "$assetName@$size"
+        svgIconBitmapCache[key]?.let { return it }
+        return try {
+            val assetPath = if (assetName.startsWith("icons_svg/")) assetName else "tool-icons/$assetName"
+            val svg = SVG.getFromAsset(assets, assetPath)
+            val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bitmap)
+            svg.renderToCanvas(canvas, RectF(0f, 0f, size.toFloat(), size.toFloat()))
+            svgIconBitmapCache[key] = bitmap
+            bitmap
+        } catch (error: Exception) {
+            android.util.Log.e("StoryboardStudio", "Could not render SVG icon $assetName", error)
+            null
+        }
+    }
+
     private fun setButtonIcon(button: Button, drawableName: String, sizeDp: Int = 30, transparent: Boolean = true) {
-        val resourceId = resources.getIdentifier(drawableName, "drawable", packageName)
-        if (resourceId == 0) return
-        val bitmap = BitmapFactory.decodeResource(resources, resourceId) ?: return
-        val drawable = android.graphics.drawable.BitmapDrawable(resources, bitmap)
         val size = dp(sizeDp)
+        val svgAsset = when (drawableName) {
+            "ic_pencil_2" -> "lapiz_2.svg"
+            "ic_eraser_2" -> "goma_2.svg"
+            "ic_pencil_3" -> "lapiz_3.svg"
+            "ic_eraser_3" -> "goma_3.svg"
+            "ic_eyedropper_custom" -> "cuenta_gotas.svg"
+            "ic_visibility_custom" -> "visibilidad.svg"
+            "ic_adjust_image" -> "ajustar.svg"
+            "ic_pixel_selection" -> "icons_svg/herramienta_lazo.svg"
+            "ic_pixel_selection_transform" -> "ajustar.svg"
+            "ic_pixel_selection_fit" -> "icons_svg/encuadrar lienzo.svg"
+            "ic_pixel_selection_fullscreen" -> "pantalla_completa.svg"
+            "ic_fit_canvas" -> "icons_svg/encuadrar lienzo.svg"
+            "ic_fullscreen" -> "pantalla_completa.svg"
+            else -> null
+        }
+        val svgBitmap = svgAsset?.let { loadSvgIconBitmap(it, size) }
+        val resourceId = resources.getIdentifier(drawableName, "drawable", packageName)
+        if (svgBitmap == null && resourceId == 0) return
+        // SVG-backed controls may not have an Android drawable resource ID.
+        // Never call Resources.getDrawable(0): it throws NotFoundException during startup.
+        val bitmap = svgBitmap ?: run {
+            val sourceDrawable = if (Build.VERSION.SDK_INT >= 21) {
+                resources.getDrawable(resourceId, theme)
+            } else {
+                @Suppress("DEPRECATION")
+                resources.getDrawable(resourceId)
+            }
+            if (sourceDrawable is android.graphics.drawable.BitmapDrawable) {
+                Bitmap.createScaledBitmap(sourceDrawable.bitmap, size, size, true)
+            } else {
+                Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888).also { target ->
+                    val iconCanvas = Canvas(target)
+                    sourceDrawable.setBounds(0, 0, size, size)
+                    sourceDrawable.draw(iconCanvas)
+                }
+            }
+        }
+        val drawable = android.graphics.drawable.BitmapDrawable(resources, bitmap)
         drawable.setBounds(0, 0, size, size)
         button.text = ""
         drawable.alpha = if (button.tag == true) 255 else 128
@@ -1245,14 +1687,30 @@ class MainActivity : Activity() {
         refreshRecentColorSwatches()
     }
 
-    private fun updateActiveToolButton(eraserActive: Boolean = drawing.isEraser()) {
-        activeToolButton = if (eraserActive) eraserToolButton else pencilToolButton
-        listOf(pencilToolButton, eraserToolButton).forEach { button ->
+    private fun updateActiveToolButton() {
+        activeToolButton = when {
+            drawing.isEyedropperActive() -> eyedropperToolButton
+            drawing.isBackgroundPencil() -> backgroundPencilToolButton
+            drawing.isBackgroundEraser() -> backgroundEraserToolButton
+            drawing.isThirdPencil() -> thirdPencilToolButton
+            drawing.isThirdEraser() -> thirdEraserToolButton
+            drawing.isEraser() -> eraserToolButton
+            else -> pencilToolButton
+        }
+        listOf(pencilToolButton, eraserToolButton, backgroundPencilToolButton, backgroundEraserToolButton, thirdPencilToolButton, thirdEraserToolButton, eyedropperToolButton).forEach { button ->
             button ?: return@forEach
             val selected = button === activeToolButton
             button.tag = selected
             button.compoundDrawables.getOrNull(1)?.alpha = if (selected) 255 else 128
         }
+    }
+
+    private fun refreshActiveToolControls() {
+        updateActiveToolButton()
+        inlineColorPicker?.setColor(drawing.currentColor())
+        updateSelectedColorIndicator()
+        brushSizeSlider?.setValue(drawing.activeBrushSize().toInt())
+        brushOpacitySlider?.setValue(drawing.brushOpacity())
     }
 
     private fun updateModeToolAlpha(lassoActive: Boolean = false) {
@@ -1276,6 +1734,110 @@ class MainActivity : Activity() {
         indicator.invalidate()
     }
 
+    private fun updatePaperColorIndicator() {
+        val indicator = paperColorIndicator ?: return
+        indicator.background = android.graphics.drawable.GradientDrawable().apply {
+            setColor(drawing.canvasPaperColor())
+            setStroke(dp(1), Color.WHITE)
+            cornerRadius = dp(3).toFloat()
+        }
+        indicator.invalidate()
+    }
+
+    private fun updateReferenceImageControls() {
+        if (!::drawing.isInitialized) return
+        val hasImage = drawing.hasReferenceImage()
+        val visible = drawing.isReferenceImageVisible()
+        referenceImageVisibilityButton?.let { button ->
+            button.isEnabled = hasImage
+            button.tag = hasImage && visible
+            button.contentDescription = if (visible && hasImage) {
+                "Ocultar imagen de referencia"
+            } else {
+                "Mostrar imagen de referencia"
+            }
+            button.compoundDrawables.getOrNull(1)?.alpha = when {
+                !hasImage -> 64
+                visible -> 255
+                else -> 128
+            }
+        }
+        val opacity = drawing.referenceImageOpacity()
+        referenceImageOpacitySlider?.let { slider ->
+            slider.isEnabled = hasImage
+            if (slider.progress != opacity) slider.progress = opacity
+        }
+        referenceImageOpacityLabel?.text = "$opacity%"
+        referenceImageTransformButton?.isEnabled = drawing.hasPendingReferenceImage() && !drawing.isReferenceImageTransformActive()
+        updateLayerVisibilityControls()
+    }
+
+    private fun updateLayerVisibilityControls() {
+        if (!::drawing.isInitialized) return
+        fun update(button: Button?, visible: Boolean, label: String) {
+            button ?: return
+            button.tag = visible
+            button.contentDescription = if (visible) "Ocultar $label" else "Mostrar $label"
+            button.compoundDrawables.getOrNull(1)?.alpha = if (visible) 255 else 105
+        }
+        update(foregroundVisibilityButton, drawing.isForegroundVisible(), "trazo de lápiz")
+        update(backgroundVisibilityButton, drawing.isBackgroundVisible(), "trazo de fondo")
+        update(thirdVisibilityButton, drawing.isThirdVisible(), "tercera capa")
+    }
+
+    private fun showPaperColorDialog() {
+        val initialHsv = FloatArray(3)
+        Color.colorToHSV(drawing.canvasPaperColor(), initialHsv)
+        var selectedColor = drawing.canvasPaperColor()
+        val preview = View(this).apply {
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(selectedColor)
+                setStroke(dp(1), Color.LTGRAY)
+                cornerRadius = dp(4).toFloat()
+            }
+        }
+        val dialogContent = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+        }
+        val previewLabel = TextView(this).apply {
+            text = "Vista previa del papel"
+            setTextColor(Color.WHITE)
+            textSize = 12f
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        dialogContent.addView(previewLabel, LinearLayout.LayoutParams(-1, dp(24)))
+        dialogContent.addView(preview, LinearLayout.LayoutParams(-1, dp(28)).apply {
+            setMargins(0, 0, 0, dp(8))
+        })
+        val paperPicker = HueSatValPickerView(
+            this, initialHsv[0], initialHsv[1], initialHsv[2]
+        ) { h, sat, v ->
+            selectedColor = Color.HSVToColor(floatArrayOf(h, sat, v))
+            preview.background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(selectedColor)
+                setStroke(dp(1), Color.LTGRAY)
+                cornerRadius = dp(4).toFloat()
+            }
+        }
+        dialogContent.addView(paperPicker, LinearLayout.LayoutParams(-1, dp(230)))
+        val dialog = android.app.AlertDialog.Builder(this)
+            .setTitle("Color del fondo del lienzo")
+            .setView(dialogContent)
+            .setNegativeButton("Cancelar", null)
+            .setPositiveButton("Aplicar", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                drawing.setCanvasPaperColor(selectedColor, currentFrame)
+                updatePaperColorIndicator()
+                scheduleAutosave()
+                dialog.dismiss()
+            }
+        }
+        dialog.show()
+    }
+
     private fun refreshRecentColorSwatches() {
         val row = recentColorContainer ?: return
         row.removeAllViews()
@@ -1285,13 +1847,12 @@ class MainActivity : Activity() {
                 setBackgroundColor(color)
                 setOnClickListener {
                     drawing.setColor(color)
-                    updateActiveToolButton(false)
                     inlineColorPicker?.setColor(color)
                     updateSelectedColorIndicator()
                     scheduleAutosave()
                 }
             }
-            row.addView(chip, LinearLayout.LayoutParams(0, dp(24), 1f).apply {
+            row.addView(chip, LinearLayout.LayoutParams(0, dp(16), 1f).apply {
                 setMargins(dp(0), 1, dp(0), 1)
             })
         }
@@ -1392,11 +1953,13 @@ class MainActivity : Activity() {
         if (frameDurations.isEmpty()) return
         currentFrame = index.coerceIn(0, frameDurations.lastIndex)
         drawing.setFrame(currentFrame)
+        updatePaperColorIndicator()
         if (movePlayhead) {
             stopPlayback()
             val start = frameStartTime(currentFrame)
             mediaPlayer?.seekTo(start.coerceIn(0, max(0, audioDurationMs)))
             timelineView.setPlayhead(start)
+            timelineView.notifyViewportChanged()
         }
         updateFrameStatus()
         updateTimeline()
@@ -1405,6 +1968,13 @@ class MainActivity : Activity() {
 
     private fun updateFrameStatus() {
         if (!::status.isInitialized) return
+        if (::drawing.isInitialized) {
+            updatePaperColorIndicator()
+            updateReferenceImageControls()
+            updatePixelSelectionButton(0, foregroundPixelSelectionButton)
+            updatePixelSelectionButton(1, backgroundPixelSelectionButton)
+            updatePixelSelectionButton(2, thirdPixelSelectionButton)
+        }
         val duration = frameDurations.getOrElse(currentFrame) { 3000 }
         if (::projectTitleLabel.isInitialized) projectTitleLabel.text = projectName
         if (::timelineView.isInitialized) timelineView.projectLabel = projectName
@@ -1415,28 +1985,124 @@ class MainActivity : Activity() {
         if (::shotLabel.isInitialized) shotLabel.text = "${projectName}_${currentFrame + 1} · ${formatTime(duration)}"
     }
 
-    // Undo/redo is session-local. Each checkpoint streams PNG assets into a ZIP;
-    // the checkpoint is never persisted as part of the project itself.
+    // One full baseline plus incremental pixel patches. Each completed stroke
+    // creates its own checkpoint; patch compression is kept off the drawing thread.
     private fun resetHistory(reuseAutosave: Boolean = true) {
+        awaitPendingStrokeHistory()
         handler.removeCallbacks(pendingHistoryRunnable)
         historyRecordPending = false
-        clearHistoryFiles(undoHistory)
-        clearHistoryFiles(redoHistory)
-        lastHistoryStateFile?.delete()
+        undoHistory.clear()
+        redoHistory.clear()
+        lastHistoryCheckpoint = null
         historyDirectory.listFiles()?.forEach { it.delete() }
         val baseline = File(historyDirectory, "history_baseline.zip")
         val isArchive = reuseAutosave && if (sessionFile.isFile && sessionFile.length() > 2L) {
             sessionFile.inputStream().use { input -> input.read() == 0x50 && input.read() == 0x4b }
         } else false
-        lastHistoryStateFile = if (isArchive) {
+        val base = if (isArchive) {
             try { sessionFile.copyTo(baseline, overwrite = true) }
             catch (_: Exception) { storeHistoryState() }
         } else storeHistoryState()
+        lastHistoryCheckpoint = HistoryCheckpoint(base, null, null)
+    }
+
+    private fun enqueueStrokeHistory(patch: StrokeHistoryPatch) {
+        if (restoringHistory) {
+            if (!patch.beforeBitmap.isRecycled) patch.beforeBitmap.recycle()
+            if (!patch.afterBitmap.isRecycled) patch.afterBitmap.recycle()
+            return
+        }
+        if (!historyDirectory.exists()) historyDirectory.mkdirs()
+        val id = historyFileCounter++
+        val beforeFile = File(historyDirectory, "stroke_${id}_before.png")
+        val afterFile = File(historyDirectory, "stroke_${id}_after.png")
+        val stored = StoredStrokeHistoryPatch(
+            patch.frame, patch.layer, patch.left, patch.top, beforeFile, afterFile
+        )
+        val future = historyExecutor.submit {
+            val beforeTemp = File(beforeFile.parentFile, beforeFile.name + ".writing")
+            val afterTemp = File(afterFile.parentFile, afterFile.name + ".writing")
+            try {
+                FileOutputStream(beforeTemp).use { output ->
+                    if (!patch.beforeBitmap.compress(Bitmap.CompressFormat.PNG, 100, output)) {
+                        throw java.io.IOException("No se pudo guardar el estado anterior del trazo")
+                    }
+                    output.flush()
+                }
+                FileOutputStream(afterTemp).use { output ->
+                    if (!patch.afterBitmap.compress(Bitmap.CompressFormat.PNG, 100, output)) {
+                        throw java.io.IOException("No se pudo guardar el estado posterior del trazo")
+                    }
+                    output.flush()
+                }
+                if (!beforeTemp.renameTo(beforeFile) || !afterTemp.renameTo(afterFile)) {
+                    throw java.io.IOException("No se pudieron finalizar los datos del trazo")
+                }
+            } catch (error: Exception) {
+                beforeTemp.delete()
+                afterTemp.delete()
+                beforeFile.delete()
+                afterFile.delete()
+                throw error
+            } finally {
+                if (!patch.beforeBitmap.isRecycled) patch.beforeBitmap.recycle()
+                if (!patch.afterBitmap.isRecycled) patch.afterBitmap.recycle()
+                handler.post { commitCompletedStrokeHistory() }
+            }
+        }
+        pendingStrokeHistory.addLast(PendingStrokeHistory(stored, future))
+    }
+
+    private fun commitStoredStrokePatch(patch: StoredStrokeHistoryPatch) {
+        val previous = lastHistoryCheckpoint ?: run {
+            patch.beforeFile.delete()
+            patch.afterFile.delete()
+            return
+        }
+        val discardedRedo = redoHistory.isNotEmpty()
+        undoHistory.addLast(previous)
+        trimHistory(undoHistory)
+        clearHistoryFiles(redoHistory)
+        // Persistent linked nodes make each stroke commit O(1).
+        val node = HistoryPatchNode(patch, previous.patchTail)
+        lastHistoryCheckpoint = HistoryCheckpoint(previous.baseFile, node, patch)
+        if (discardedRedo) cleanupHistoryFiles()
+    }
+
+    private fun commitCompletedStrokeHistory() {
+        while (true) {
+            val pending = pendingStrokeHistory.firstOrNull() ?: break
+            if (!pending.future.isDone) break
+            pendingStrokeHistory.removeFirst()
+            try {
+                pending.future.get()
+                commitStoredStrokePatch(pending.patch)
+            } catch (error: Exception) {
+                pending.patch.beforeFile.delete()
+                pending.patch.afterFile.delete()
+                setStatus("No se pudo registrar un trazo en Deshacer: ${error.cause?.message ?: error.message}")
+            }
+        }
+    }
+
+    private fun awaitPendingStrokeHistory() {
+        while (pendingStrokeHistory.isNotEmpty()) {
+            val pending = pendingStrokeHistory.removeFirst()
+            try {
+                pending.future.get()
+                commitStoredStrokePatch(pending.patch)
+            } catch (error: Exception) {
+                pending.patch.beforeFile.delete()
+                pending.patch.afterFile.delete()
+                setStatus("No se pudo registrar un trazo en Deshacer: ${error.cause?.message ?: error.message}")
+            }
+        }
     }
 
     private fun recordHistory() {
         if (restoringHistory || !::drawing.isInitialized) return
-        val previous = lastHistoryStateFile
+        awaitPendingStrokeHistory()
+        val previous = lastHistoryCheckpoint
         val next = try { storeHistoryState() } catch (e: Exception) {
             setStatus("No se pudo registrar el historial: ${e.message}")
             return
@@ -1446,7 +2112,8 @@ class MainActivity : Activity() {
             trimHistory(undoHistory)
         }
         clearHistoryFiles(redoHistory)
-        lastHistoryStateFile = next
+        lastHistoryCheckpoint = HistoryCheckpoint(next, null, null)
+        cleanupHistoryFiles()
     }
 
     private var historyRecordPending = false
@@ -1465,19 +2132,16 @@ class MainActivity : Activity() {
             historyRecordPending = false
             recordHistory()
         }
+        awaitPendingStrokeHistory()
         return pending
     }
 
-    private fun restoreHistoryState(file: File) {
-        val (snapshot, extracted) = extractArchive(file)
+    private fun restoreHistoryState(checkpoint: HistoryCheckpoint) {
+        val (snapshot, extracted) = extractArchive(checkpoint.baseFile)
         restoringHistory = true
         try {
-            val preservedColor = drawing.currentColor()
-            val preservedPencilSize = drawing.pencilToolSize()
-            val preservedEraserSize = drawing.eraserToolSize()
-            val preservedEraser = drawing.isEraser()
-            val preservedOpacity = drawing.brushOpacity()
-            val preservedPressure = drawing.pressureEnabled()
+            val preservedToolSettings = drawing.toolSettingsSnapshot()
+            val preservedActiveTool = drawing.activeToolId()
             val durations = snapshot.optJSONArray("durations")
             frameDurations.clear()
             if (durations != null && durations.length() > 0) {
@@ -1486,16 +2150,13 @@ class MainActivity : Activity() {
             currentFrame = currentFrame.coerceIn(0, frameDurations.lastIndex)
             drawing.loadJson(snapshot.optJSONObject("drawing") ?: JSONObject(), File(extracted, "frames"), currentFrame)
             adoptSessionAssets(File(extracted, "frames"))
-            drawing.setEraser(false); drawing.setActiveBrushSize(preservedPencilSize)
-            drawing.setEraser(true); drawing.setActiveBrushSize(preservedEraserSize)
-            drawing.setEraser(preservedEraser); drawing.setColor(preservedColor); drawing.setEraser(preservedEraser)
-            updateActiveToolButton(preservedEraser)
-            drawing.configureBrush(if (preservedEraser) preservedEraserSize else preservedPencilSize,
-                preservedOpacity * 255 / 100, preservedPressure)
+            drawing.applyHistoryPatches(historyPatches(checkpoint))
+            drawing.restoreToolSettings(preservedToolSettings)
+            drawing.setActiveTool(preservedActiveTool)
+            refreshActiveToolControls()
             currentFrame = currentFrame.coerceIn(0, frameDurations.lastIndex)
             drawing.setFrame(currentFrame)
-            inlineColorPicker?.setColor(preservedColor)
-            updateSelectedColorIndicator(); updateFrameStatus(); updateTimeline()
+            updatePaperColorIndicator(); updateFrameStatus(); updateTimeline()
             timelineView.setSelectedFrame(currentFrame)
             scheduleAutosave()
         } finally {
@@ -1507,17 +2168,24 @@ class MainActivity : Activity() {
     private fun undoGlobal() {
         flushPendingHistory()
         if (undoHistory.isEmpty()) return
-        val currentFile = try { storeHistoryState() } catch (e: Exception) {
-            setStatus("No se pudo crear el estado de rehacer: ${e.message}"); return
-        }
-        redoHistory.addLast(currentFile); trimHistory(redoHistory)
-        val previousFile = undoHistory.removeLast()
+        val previous = undoHistory.last()
+        val current = lastHistoryCheckpoint ?: return
         try {
-            restoreHistoryState(previousFile)
-            lastHistoryStateFile?.delete()
-            lastHistoryStateFile = previousFile
+            val strokePatch = current.lastStrokePatch
+            val directStrokeStep = strokePatch != null &&
+                current.baseFile == previous.baseFile &&
+                current.patchTail?.previous === previous.patchTail
+            if (directStrokeStep) {
+                drawing.applyHistoryPatch(strokePatch!!, useAfter = false)
+            } else {
+                restoreHistoryState(previous)
+            }
+            undoHistory.removeLast()
+            redoHistory.addLast(current)
+            trimHistory(redoHistory)
+            lastHistoryCheckpoint = previous
+            if (!directStrokeStep) cleanupHistoryFiles()
         } catch (e: Exception) {
-            previousFile.delete()
             setStatus("No se pudo recuperar el historial: ${e.message}")
         }
     }
@@ -1525,17 +2193,24 @@ class MainActivity : Activity() {
     private fun redoGlobal() {
         flushPendingHistory()
         if (redoHistory.isEmpty()) return
-        val currentFile = try { storeHistoryState() } catch (e: Exception) {
-            setStatus("No se pudo crear el estado de deshacer: ${e.message}"); return
-        }
-        undoHistory.addLast(currentFile); trimHistory(undoHistory)
-        val nextFile = redoHistory.removeLast()
+        val next = redoHistory.last()
+        val current = lastHistoryCheckpoint ?: return
         try {
-            restoreHistoryState(nextFile)
-            lastHistoryStateFile?.delete()
-            lastHistoryStateFile = nextFile
+            val strokePatch = next.lastStrokePatch
+            val directStrokeStep = strokePatch != null &&
+                next.baseFile == current.baseFile &&
+                next.patchTail?.previous === current.patchTail
+            if (directStrokeStep) {
+                drawing.applyHistoryPatch(strokePatch!!, useAfter = true)
+            } else {
+                restoreHistoryState(next)
+            }
+            redoHistory.removeLast()
+            undoHistory.addLast(current)
+            trimHistory(undoHistory)
+            lastHistoryCheckpoint = next
+            if (!directStrokeStep) cleanupHistoryFiles()
         } catch (e: Exception) {
-            nextFile.delete()
             setStatus("No se pudo recuperar el historial: ${e.message}")
         }
     }
@@ -1651,7 +2326,7 @@ class MainActivity : Activity() {
     private fun editDuration() {
         val input = EditText(this).apply {
             inputType = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL
-            setText(String.format("%.2f", frameDurations[currentFrame] / 1000f).replace(',', '.'))
+            setText(String.format(java.util.Locale.US, "%.2f", frameDurations[currentFrame] / 1000f))
             hint = "Segundos"
         }
         AlertDialog.Builder(this)
@@ -1798,6 +2473,7 @@ class MainActivity : Activity() {
         frameDurations.addAll(blocks.map { (it.endMs - it.startMs).coerceAtLeast(100) })
         currentFrame = 0
         drawing.clearProject()
+        updatePaperColorIndicator()
         activeSessionAssetDirectory?.deleteRecursively()
         activeSessionAssetDirectory = null
         blocks.forEachIndexed { index, block ->
@@ -1806,6 +2482,7 @@ class MainActivity : Activity() {
         }
         drawing.setFrame(0)
         drawing.resetViewport()
+        refreshActiveToolControls()
         if (::projectTitleLabel.isInitialized) projectTitleLabel.text = projectName
         updateFrameStatus()
         updateTimeline()
@@ -1924,6 +2601,7 @@ class MainActivity : Activity() {
     }
 
     @Deprecated("Legacy callback retained for broad Android compatibility")
+    @android.annotation.SuppressLint("WrongConstant")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (resultCode != RESULT_OK || data?.data == null) return
@@ -1932,10 +2610,10 @@ class MainActivity : Activity() {
             REQUEST_SESSION -> {
                 val staged = File(cacheDir, "selected_session_${SystemClock.uptimeMillis()}.sbd")
                 try {
-                    val grantFlags = data.flags and
-                        (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
-                    if (grantFlags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0) {
-                        try { contentResolver.takePersistableUriPermission(uri, grantFlags) } catch (_: Exception) { }
+                    val persistableFlags = data.flags and
+                        (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                    if (persistableFlags != 0) {
+                        try { contentResolver.takePersistableUriPermission(uri, persistableFlags) } catch (_: Exception) { }
                     }
                     contentResolver.openInputStream(uri)?.use { input -> FileOutputStream(staged).use { input.copyTo(it, 64 * 1024) } }
                         ?: throw IllegalStateException("No se pudo leer el archivo seleccionado")
@@ -2003,9 +2681,14 @@ class MainActivity : Activity() {
                         } ?: throw IllegalArgumentException("Formato de imagen no compatible")
                         runOnUiThread {
                             try {
-                                drawing.addImportedImage(bitmap)
+                                drawing.addReferenceImage(bitmap)
+                                updateReferenceImageControls()
+                                referenceTransformActions?.visibility = View.VISIBLE
+                                referenceImageOpacitySlider?.isEnabled = false
+                                referenceImageTransformButton?.isEnabled = false
+                                referenceImageTransformButton?.let { CanvasFullscreenControls.updateToggleIcon(this@MainActivity, it, true) }
                                 scheduleAutosave()
-                                Toast.makeText(this, "Imagen incorporada al plano", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(this, "Imagen de referencia incorporada al plano", Toast.LENGTH_SHORT).show()
                             } catch (e: Exception) {
                                 bitmap.recycle()
                                 Toast.makeText(this, "No se pudo importar: ${e.message}", Toast.LENGTH_LONG).show()
@@ -2210,12 +2893,19 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun playbackPrefetchIndices(index: Int): List<Int> {
+        if (frameDurations.isEmpty()) return emptyList()
+        val end = min(frameDurations.lastIndex, index + 5)
+        return if (index < end) (index + 1..end).toList() else emptyList()
+    }
+
     private fun toggleAudio() {
         val player = mediaPlayer
         if (player?.isPlaying == true || sequencePlaying) {
             stopPlayback()
             return
         }
+        drawing.startPlaybackPreview(currentFrame, playbackPrefetchIndices(currentFrame))
         if (player != null && audioDurationMs > 0) {
             val start = frameStartTime(currentFrame).coerceAtMost(audioDurationMs)
             if (player.currentPosition < start || player.currentPosition >= player.duration) {
@@ -2239,6 +2929,7 @@ class MainActivity : Activity() {
         mediaPlayer?.takeIf { it.isPlaying }?.pause()
         sequencePlaying = false
         handler.removeCallbacks(playbackUpdater)
+        if (::drawing.isInitialized) drawing.stopPlaybackPreview(currentFrame)
         if (::playPauseButton.isInitialized) setButtonIcon(playPauseButton, "ic_play", 28)
     }
 
@@ -2250,18 +2941,90 @@ class MainActivity : Activity() {
         mediaPlayer?.seekTo(bounded.coerceAtMost(audioDurationMs))
         timelineView.setPlayhead(bounded)
         timelineView.centerOnPlayhead()
+        timelineView.notifyViewportChanged()
     }
 
     private fun scheduleAutosave() {
         if (restoringSession) return
-        handler.removeCallbacks(autosaveRunnable)
-        handler.postDelayed(autosaveRunnable, 8_000)
+        autosaveDirty = true
+        versionAutosaveDirty = true
+        lastAutosaveChangeUptime = SystemClock.uptimeMillis()
+
+        // The 180-second interval starts with the first unsaved change and is not
+        // reset by drawing. When due, saving waits for five continuous idle seconds.
+        if (!autosaveScheduled) {
+            autosaveScheduled = true
+            handler.postDelayed(autosaveRunnable, autosaveIntervalMs)
+        }
+        if (!versionAutosaveScheduled) {
+            versionAutosaveScheduled = true
+            handler.postDelayed(versionAutosaveRunnable, autosaveIntervalMs)
+        }
     }
 
     private val autosaveRunnable = object : Runnable {
         override fun run() {
-            if (!isFinishing && !isDestroyed && !restoringSession && ::drawing.isInitialized) {
-                saveSession(showMessage = false)
+            if (isFinishing || isDestroyed || restoringSession || !::drawing.isInitialized) {
+                autosaveScheduled = false
+                return
+            }
+            if (!autosaveDirty) {
+                autosaveScheduled = false
+                return
+            }
+            val quietTime = SystemClock.uptimeMillis() - lastAutosaveChangeUptime
+            val remainingQuietTime = autosaveIdleDelayMs - quietTime
+            if (drawing.isStrokeInProgress() || remainingQuietTime > 0L) {
+                handler.postDelayed(this, if (drawing.isStrokeInProgress()) 500L else remainingQuietTime.coerceAtLeast(500L))
+                return
+            }
+            saveSession(showMessage = false)
+        }
+    }
+
+    private val versionAutosaveRunnable = object : Runnable {
+        override fun run() {
+            if (isFinishing || isDestroyed || restoringSession || !::drawing.isInitialized) {
+                versionAutosaveScheduled = false
+                return
+            }
+            if (!versionAutosaveDirty) {
+                versionAutosaveScheduled = false
+                return
+            }
+            val quietTime = SystemClock.uptimeMillis() - lastAutosaveChangeUptime
+            val remainingQuietTime = autosaveIdleDelayMs - quietTime
+            if (drawing.isStrokeInProgress() || remainingQuietTime > 0L) {
+                handler.postDelayed(this, if (drawing.isStrokeInProgress()) 500L else remainingQuietTime.coerceAtLeast(500L))
+                return
+            }
+            try {
+                if (!autosaveVersionsDirectory.exists() && !autosaveVersionsDirectory.mkdirs()) {
+                    throw java.io.IOException("No se pudo crear la carpeta de versiones de autoguardado")
+                }
+                if (autosaveDirty) saveSession(showMessage = false)
+                if (autosaveDirty) throw java.io.IOException("No se pudo actualizar el archivo principal antes de crear la versión")
+                if (!sessionFile.isFile || sessionFile.length() <= 0L) {
+                    throw java.io.IOException("No existe un autoguardado principal válido para copiar")
+                }
+                val snapshot = File(autosaveVersionsDirectory, "version_${System.currentTimeMillis()}.sbd")
+                val snapshotTemp = File(autosaveVersionsDirectory, snapshot.name + ".writing")
+                sessionFile.copyTo(snapshotTemp, overwrite = true)
+                if (!snapshotTemp.renameTo(snapshot)) {
+                    snapshotTemp.delete()
+                    throw java.io.IOException("No se pudo finalizar la versión histórica")
+                }
+                versionAutosaveDirty = false
+                versionAutosaveScheduled = false
+                autosaveVersionsDirectory.listFiles()
+                    ?.filter { it.isFile && it.extension.equals("sbd", ignoreCase = true) }
+                    ?.sortedByDescending { it.lastModified() }
+                    ?.drop(5)
+                    ?.forEach { it.delete() }
+            } catch (error: Exception) {
+                android.util.Log.e("StoryboardStudio", "Versioned autosave failed", error)
+                setStatus("Error en versión de autoguardado: ${error.message}")
+                handler.postDelayed(this, 30_000L)
             }
         }
     }
@@ -2319,10 +3082,19 @@ class MainActivity : Activity() {
         if (!::drawing.isInitialized || restoringSession) return
         try {
             writeProjectArchive(sessionFile)
+            autosaveDirty = false
+            autosaveScheduled = false
+            handler.removeCallbacks(autosaveRunnable)
             if (showMessage) Toast.makeText(this, "Sesión guardada", Toast.LENGTH_SHORT).show()
         } catch (e: Exception) {
             setStatus("Error al guardar sesión: ${e.message}")
             android.util.Log.e("StoryboardStudio", "Session save failed", e)
+            autosaveScheduled = false
+            if (autosaveDirty && !isFinishing && !isDestroyed && !restoringSession) {
+                autosaveScheduled = true
+                handler.removeCallbacks(autosaveRunnable)
+                handler.postDelayed(autosaveRunnable, 30_000)
+            }
         }
     }
 
@@ -2365,6 +3137,8 @@ class MainActivity : Activity() {
             }
             updateFrameStatus()
             updateTimeline()
+            refreshActiveToolControls()
+            updatePaperColorIndicator()
             setStatus("Sesión abierta · ${frameDurations.size} planos")
         } finally {
             restoringSession = false
@@ -2515,6 +3289,8 @@ class MainActivity : Activity() {
                 projectName = "Mi storyboard"
                 if (::projectTitleLabel.isInitialized) projectTitleLabel.text = projectName
                 drawing.clearProject()
+                refreshActiveToolControls()
+                updatePaperColorIndicator()
                 activeSessionAssetDirectory?.deleteRecursively()
                 activeSessionAssetDirectory = null
                 drawing.resetViewport()
@@ -2529,6 +3305,7 @@ class MainActivity : Activity() {
     private fun prepareStorageFolders() {
         listOf(
             File(appStorageDirectory, "Autosave"),
+            autosaveVersionsDirectory,
             sessionsDirectory,
             exportsDirectory,
             pdfDirectory
@@ -2669,7 +3446,7 @@ class MainActivity : Activity() {
                 val total = frameDurations.size.coerceAtLeast(1)
                 frameDurations.indices.forEach { index ->
                     val page = pdf.startPage(PdfDocument.PageInfo.Builder(1920, 1080, index + 1).create())
-                    page.canvas.drawColor(Color.WHITE)
+                    page.canvas.drawColor(drawing.canvasPaperColor(index))
                     drawing.drawFrameToCanvas(index, page.canvas)
                     pdf.finishPage(page)
                     progress.update(((index + 1) * 85 / total), "Preparando página ${index + 1} de $total")
@@ -2791,16 +3568,18 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         handler.removeCallbacks(autosaveRunnable)
+        if (::drawing.isInitialized) drawing.shutdownPlaybackPreviews()
         handler.removeCallbacks(pendingHistoryRunnable)
         if (::drawing.isInitialized) drawing.releaseCachedBitmaps(clearUndoHistory = true)
         clearHistoryFiles(undoHistory)
         clearHistoryFiles(redoHistory)
-        lastHistoryStateFile?.delete()
-        lastHistoryStateFile = null
+        lastHistoryCheckpoint = null
+        historyExecutor.shutdownNow()
         activeSessionAssetDirectory?.deleteRecursively()
         activeSessionAssetDirectory = null
         stopPlayback()
         handler.removeCallbacksAndMessages(null)
+        versionAutosaveScheduled = false
         mediaPlayer?.release()
         mediaPlayer = null
         super.onDestroy()
@@ -2822,8 +3601,19 @@ class TimelineView(context: android.content.Context) : View(context) {
     var splitMode: Boolean = false
     var onRequestAudio: (() -> Unit)? = null
     var projectLabel: String = "Mi storyboard"
+        set(value) {
+            if (field != value) {
+                field = value
+                invalidateStaticTimeline()
+                invalidate()
+            }
+        }
 
+    private var staticTimelineBitmap: Bitmap? = null
+    private var staticTimelineStartX = 0
+    private var audioPlaceholderBitmap: Bitmap? = null
     private var durations = listOf(3000)
+    private var frameStartsMs = intArrayOf(0)
     private var selected = 0
     private var waveform = FloatArray(0)
     private val recentColors = mutableListOf<Int>()
@@ -2843,37 +3633,25 @@ class TimelineView(context: android.content.Context) : View(context) {
     private val handleWidth = 13f * density
 
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private var zoomAnchorScreenX: Float? = null
+    private var pendingZoomAnchorScreenX: Float? = null
+    private var zoomPreDrawListener: android.view.ViewTreeObserver.OnPreDrawListener? = null
+
     private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
         override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
             gestureMode = GestureMode.NONE
+            beginZoomInteraction()
             this@TimelineView.parent?.requestDisallowInterceptTouchEvent(true)
             return true
         }
 
         override fun onScale(detector: ScaleGestureDetector): Boolean {
-            val oldScale = pixelsPerSecond
-            val newScale = (oldScale * detector.scaleFactor).coerceIn(22f, 420f)
-            if (newScale != oldScale) {
-                val scroll = this@TimelineView.parent as? HorizontalScrollView
-                val focusX = detector.focusX
-                val oldScrollX = scroll?.scrollX ?: 0
-                val screenFocusX = focusX - oldScrollX
-                val timeUnderFingers = (focusX - leftMargin) / oldScale
-                pixelsPerSecond = newScale
-                this@TimelineView.requestLayout()
-                this@TimelineView.invalidate()
-                if (scroll != null) {
-                    this@TimelineView.post {
-                        val newScrollX = (leftMargin + timeUnderFingers * pixelsPerSecond - screenFocusX)
-                            .toInt().coerceAtLeast(0)
-                        scroll.scrollTo(newScrollX, 0)
-                    }
-                }
-            }
+            applyZoomScale(pixelsPerSecond * detector.scaleFactor)
             return true
         }
 
         override fun onScaleEnd(detector: ScaleGestureDetector) {
+            endZoomInteraction()
             this@TimelineView.parent?.requestDisallowInterceptTouchEvent(false)
         }
     })
@@ -2890,6 +3668,57 @@ class TimelineView(context: android.content.Context) : View(context) {
 
     private enum class GestureMode { NONE, RESIZE, MOVE, SCRUB, AUDIO_PENDING, PAN_AUDIO }
 
+    private fun invalidateStaticTimeline() {
+        staticTimelineBitmap?.let { if (!it.isRecycled) it.recycle() }
+        staticTimelineBitmap = null
+        staticTimelineStartX = 0
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        invalidateStaticTimeline()
+    }
+
+    override fun onDetachedFromWindow() {
+        invalidateStaticTimeline()
+        audioPlaceholderBitmap?.let { if (!it.isRecycled) it.recycle() }
+        audioPlaceholderBitmap = null
+        super.onDetachedFromWindow()
+    }
+
+    private fun ensureStaticTimeline() {
+        if (width <= 0 || height <= 0) return
+        val scroll = parent as? HorizontalScrollView
+        val viewportWidth = (scroll?.width ?: width).coerceAtLeast(1)
+        val scrollX = (scroll?.scrollX ?: 0).coerceAtLeast(0)
+        val existing = staticTimelineBitmap
+        val cachedEnd = staticTimelineStartX + (existing?.width ?: 0)
+        if (existing != null && !existing.isRecycled &&
+            scrollX >= staticTimelineStartX &&
+            scrollX + viewportWidth <= cachedEnd) return
+
+        invalidateStaticTimeline()
+        // Cache only a small region ahead of the visible viewport. A full-length
+        // timeline can be tens of thousands of pixels wide on long projects.
+        val remainingWidth = (width - scrollX).coerceAtLeast(1)
+        val tileWidth = min(viewportWidth * 2, remainingWidth).coerceAtLeast(1)
+        val bitmap = Bitmap.createBitmap(tileWidth, height, Bitmap.Config.ARGB_8888)
+        val staticCanvas = Canvas(bitmap)
+        staticCanvas.drawColor(Color.rgb(25, 29, 35))
+        staticCanvas.save()
+        staticCanvas.translate(-scrollX.toFloat(), 0f)
+        staticCanvas.clipRect(
+            scrollX.toFloat(), 0f,
+            (scrollX + tileWidth).toFloat(), height.toFloat()
+        )
+        drawRuler(staticCanvas)
+        drawCards(staticCanvas)
+        drawWaveform(staticCanvas)
+        staticCanvas.restore()
+        staticTimelineBitmap = bitmap
+        staticTimelineStartX = scrollX
+    }
+
     fun setData(
         newDurations: List<Int>,
         current: Int,
@@ -2898,16 +3727,25 @@ class TimelineView(context: android.content.Context) : View(context) {
         playhead: Int
     ) {
         durations = newDurations
+        frameStartsMs = IntArray(durations.size + 1)
+        var accumulatedDuration = 0
+        durations.forEachIndexed { index, duration ->
+            frameStartsMs[index] = accumulatedDuration
+            accumulatedDuration += duration
+        }
+        frameStartsMs[durations.size] = accumulatedDuration
         selected = current.coerceIn(0, max(0, durations.lastIndex))
         waveform = newWaveform
         audioDurationMs = audioDuration
         playheadMs = playhead
+        invalidateStaticTimeline()
         requestLayout()
         invalidate()
     }
 
     fun setAudioLoading(loading: Boolean) {
         audioLoading = loading
+        invalidateStaticTimeline()
         invalidate()
     }
 
@@ -2918,13 +3756,88 @@ class TimelineView(context: android.content.Context) : View(context) {
 
     fun setSelectedFrame(index: Int) {
         selected = index.coerceIn(0, max(0, durations.lastIndex))
+        // The selected shot is an overlay; cached cards and waveform stay intact.
         invalidate()
     }
 
-    fun changeZoom(factor: Float): Int {
-        pixelsPerSecond = (pixelsPerSecond * factor).coerceIn(8f, 420f)
+    fun beginZoomInteraction() {
+        val scroll = parent as? HorizontalScrollView
+        val scrollX = scroll?.scrollX ?: 0
+        zoomAnchorScreenX = leftMargin + playheadMs / 1000f * pixelsPerSecond - scrollX
+    }
+
+    fun endZoomInteraction() {
+        zoomAnchorScreenX = null
+    }
+
+    private fun applyZoomScale(requestedScale: Float) {
+        val nextScale = requestedScale.coerceIn(8f, 420f)
+        if (abs(nextScale - pixelsPerSecond) < 0.001f) return
+
+        val scroll = parent as? HorizontalScrollView
+        val anchorScreenX = zoomAnchorScreenX ?:
+            (leftMargin + playheadMs / 1000f * pixelsPerSecond - (scroll?.scrollX ?: 0))
+
+        pixelsPerSecond = nextScale
+        // Keep the previous cache until the new width has been measured. The pre-draw
+        // callback then restores the playhead anchor and invalidates the cache exactly once.
         requestLayout()
         invalidate()
+
+        pendingZoomAnchorScreenX = anchorScreenX
+        if (zoomPreDrawListener == null) {
+            val listener = object : android.view.ViewTreeObserver.OnPreDrawListener {
+                override fun onPreDraw(): Boolean {
+                    if (viewTreeObserver.isAlive) {
+                        viewTreeObserver.removeOnPreDrawListener(this)
+                    }
+                    zoomPreDrawListener = null
+
+                    val anchor = pendingZoomAnchorScreenX
+                    pendingZoomAnchorScreenX = null
+                    val currentScroll = parent as? HorizontalScrollView
+                    if (anchor != null && currentScroll != null) {
+                        val headContentX = leftMargin + playheadMs / 1000f * pixelsPerSecond
+                        val maxScrollX = (width - currentScroll.width).coerceAtLeast(0)
+                        val targetScrollX = (headContentX - anchor).roundToInt().coerceIn(0, maxScrollX)
+                        if (currentScroll.scrollX != targetScrollX) {
+                            currentScroll.scrollTo(targetScrollX, 0)
+                        }
+                    }
+                    invalidateStaticTimeline()
+                    postInvalidateOnAnimation()
+                    return true
+                }
+            }
+            zoomPreDrawListener = listener
+            viewTreeObserver.addOnPreDrawListener(listener)
+        }
+    }
+
+    fun followPlayheadDuringPlayback() {
+        val scroll = parent as? HorizontalScrollView ?: return
+        val viewportWidth = scroll.width
+        if (viewportWidth <= 0) return
+
+        val headContentX = leftMargin + playheadMs / 1000f * pixelsPerSecond
+        val headScreenX = headContentX - scroll.scrollX
+        val edgeInset = min(max(24f * density, viewportWidth * 0.08f), viewportWidth / 3f)
+        val rightLimit = viewportWidth - edgeInset
+
+        // Advance by almost one viewport when the head reaches the right edge,
+        // placing it near the left edge so it can travel across the timeline again.
+        if (headScreenX >= rightLimit || (playheadMs > 0 && headScreenX < edgeInset)) {
+            val maxScrollX = (width - viewportWidth).coerceAtLeast(0)
+            val targetScrollX = (headContentX - edgeInset).roundToInt().coerceIn(0, maxScrollX)
+            if (targetScrollX != scroll.scrollX) {
+                scroll.scrollTo(targetScrollX, 0)
+                notifyViewportChanged()
+            }
+        }
+    }
+
+    fun changeZoom(factor: Float): Int {
+        applyZoomScale(pixelsPerSecond * factor)
         return (((pixelsPerSecond - 8f) / (420f - 8f)) * 100f).toInt().coerceIn(0, 100)
     }
 
@@ -2934,6 +3847,7 @@ class TimelineView(context: android.content.Context) : View(context) {
         val totalSeconds = max(durations.sum(), audioDurationMs).coerceAtLeast(1) / 1000f
         pixelsPerSecond = (viewport / totalSeconds).coerceIn(8f, 420f)
         val progress = (((pixelsPerSecond - 8f) / (420f - 8f)) * 100f).toInt().coerceIn(0, 100)
+        invalidateStaticTimeline()
         requestLayout()
         invalidate()
         scroll?.post { scroll.scrollTo(0, 0) }
@@ -2941,22 +3855,30 @@ class TimelineView(context: android.content.Context) : View(context) {
     }
 
     fun setZoomProgress(progress: Int) {
-        pixelsPerSecond = (8f + (progress.coerceIn(0, 100) / 100f) * (420f - 8f))
-            .coerceIn(8f, 420f)
-        requestLayout()
-        invalidate()
+        val nextScale = 8f + (progress.coerceIn(0, 100) / 100f) * (420f - 8f)
+        applyZoomScale(nextScale)
     }
 
     fun setZoomLevel(level: Float) {
-        pixelsPerSecond = (85f * level).coerceIn(8f, 420f)
-        requestLayout()
-        invalidate()
+        applyZoomScale(85f * level)
     }
 
     fun centerOnPlayhead() {
         val parent = parent as? HorizontalScrollView ?: return
         val x = leftMargin + playheadMs / 1000f * pixelsPerSecond
         parent.smoothScrollTo((x - parent.width / 2f).toInt().coerceAtLeast(0), 0)
+        notifyViewportChanged()
+    }
+
+    fun notifyViewportChanged() {
+        val scroll = parent as? HorizontalScrollView ?: return
+        val left = scroll.scrollX.coerceAtLeast(0)
+        val right = left + scroll.width.coerceAtLeast(1)
+        val cachedRight = staticTimelineStartX + (staticTimelineBitmap?.width ?: 0)
+        if (staticTimelineBitmap == null || left < staticTimelineStartX || right > cachedRight) {
+            invalidateStaticTimeline()
+        }
+        postInvalidateOnAnimation()
     }
 
     private fun contentDurationMs(): Int = max(durations.sum(), audioDurationMs)
@@ -2970,10 +3892,10 @@ class TimelineView(context: android.content.Context) : View(context) {
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        canvas.drawColor(Color.rgb(25, 29, 35))
-        drawRuler(canvas)
-        drawCards(canvas)
-        drawWaveform(canvas)
+        ensureStaticTimeline()
+        staticTimelineBitmap?.let { canvas.drawBitmap(it, staticTimelineStartX.toFloat(), 0f, null) }
+        drawSelectedFrameHighlight(canvas)
+        drawWaveformStatus(canvas)
         drawPlayhead(canvas)
     }
 
@@ -3003,7 +3925,7 @@ class TimelineView(context: android.content.Context) : View(context) {
             val x = leftMargin + elapsed / 1000f * pixelsPerSecond
             val w = max(55f * density, duration / 1000f * pixelsPerSecond)
             val rect = RectF(x, cardsTop, x + w, cardsTop + cardHeight)
-            paint.color = if (index == selected) Color.rgb(20, 137, 195) else Color.rgb(112, 112, 112)
+            paint.color = Color.rgb(112, 112, 112)
             canvas.drawRect(rect, paint)
             paint.color = Color.WHITE
             paint.textSize = 12f * density
@@ -3023,19 +3945,38 @@ class TimelineView(context: android.content.Context) : View(context) {
         }
     }
 
+    private fun drawSelectedFrameHighlight(canvas: Canvas) {
+        if (selected !in durations.indices) return
+        val elapsed = frameStartsMs.getOrElse(selected) { 0 }
+        val duration = durations[selected]
+        val x = leftMargin + elapsed / 1000f * pixelsPerSecond
+        val w = max(55f * density, duration / 1000f * pixelsPerSecond)
+        val rect = RectF(x, cardsTop, x + w, cardsTop + cardHeight)
+        paint.style = Paint.Style.FILL
+        paint.color = Color.rgb(20, 137, 195)
+        canvas.drawRect(rect, paint)
+        paint.color = Color.WHITE
+        paint.textSize = 12f * density
+        paint.typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+        canvas.drawText("${projectLabel}_${selected + 1}", x + 7f * density, cardsTop + 17f * density, paint)
+        paint.typeface = Typeface.create("sans-serif", Typeface.BOLD)
+        val durationText = String.format(java.util.Locale.US, "%.2fs", duration / 1000f)
+        val textWidth = paint.measureText(durationText)
+        canvas.drawText(durationText, x + w - textWidth - (handleWidth + 8f * density),
+            cardsTop + cardHeight - 6f * density, paint)
+        paint.color = Color.WHITE
+        canvas.drawRect(x + w - handleWidth, cardsTop, x + w, cardsTop + cardHeight, paint)
+        paint.color = Color.rgb(55, 55, 55)
+        canvas.drawRect(x + w - handleWidth / 2f - density, cardsTop + cardHeight * 0.28f,
+            x + w - handleWidth / 2f + density, cardsTop + cardHeight * 0.72f, paint)
+    }
+
     private fun drawWaveform(canvas: Canvas) {
         val lane = RectF(leftMargin, audioTop,
             max(width - leftMargin, leftMargin + audioDurationMs / 1000f * pixelsPerSecond),
             audioTop + audioHeight)
         paint.color = Color.rgb(43, 83, 47)
         canvas.drawRect(lane, paint)
-
-        // Waveform data scrolls with time; track labels and status graphics stay in the viewport.
-        val scroll = parent as? HorizontalScrollView
-        val viewportLeft = (scroll?.scrollX ?: 0).toFloat()
-        val viewportWidth = (scroll?.width ?: width).toFloat().coerceAtLeast(1f)
-        val viewportCenter = viewportLeft + viewportWidth / 2f
-        val viewportRight = viewportLeft + viewportWidth
 
         if (waveform.isNotEmpty() && audioDurationMs > 0) {
             paint.color = Color.rgb(139, 185, 151)
@@ -3048,6 +3989,14 @@ class TimelineView(context: android.content.Context) : View(context) {
                     x + max(1f, step * 0.68f), center + barHeight / 2f, paint)
             }
         }
+    }
+
+    private fun drawWaveformStatus(canvas: Canvas) {
+        val scroll = parent as? HorizontalScrollView
+        val viewportLeft = (scroll?.scrollX ?: 0).toFloat()
+        val viewportWidth = (scroll?.width ?: width).toFloat().coerceAtLeast(1f)
+        val viewportCenter = viewportLeft + viewportWidth / 2f
+        val viewportRight = viewportLeft + viewportWidth
 
         if (audioLoading) {
             paint.textSize = 11f * density
@@ -3074,19 +4023,18 @@ class TimelineView(context: android.content.Context) : View(context) {
                 audioTop + audioHeight / 2f + 4f * density, paint)
             paint.textAlign = Paint.Align.LEFT
         } else if (audioDurationMs <= 0) {
-            val audioId = resources.getIdentifier("ic_load_audio", "drawable", context.packageName)
-            if (audioId != 0) {
-                val bitmap = BitmapFactory.decodeResource(resources, audioId)
-                if (bitmap != null) {
-                    val targetW = 104f * density
-                    val targetH = targetW * bitmap.height / bitmap.width
-                    val dst = RectF(viewportCenter - targetW / 2f,
-                        audioTop + audioHeight / 2f - targetH / 2f,
-                        viewportCenter + targetW / 2f,
-                        audioTop + audioHeight / 2f + targetH / 2f)
-                    canvas.drawBitmap(bitmap, null, dst, paint)
-                    bitmap.recycle()
-                }
+            if (audioPlaceholderBitmap == null) {
+                val audioId = resources.getIdentifier("ic_load_audio", "drawable", context.packageName)
+                if (audioId != 0) audioPlaceholderBitmap = BitmapFactory.decodeResource(resources, audioId)
+            }
+            audioPlaceholderBitmap?.let { bitmap ->
+                val targetW = 104f * density
+                val targetH = targetW * bitmap.height / bitmap.width
+                val dst = RectF(viewportCenter - targetW / 2f,
+                    audioTop + audioHeight / 2f - targetH / 2f,
+                    viewportCenter + targetW / 2f,
+                    audioTop + audioHeight / 2f + targetH / 2f)
+                canvas.drawBitmap(bitmap, null, dst, paint)
             }
         }
     }
@@ -3282,8 +4230,13 @@ private class HueSatValPickerView(
     private var value = initialValue
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val density = resources.displayMetrics.density
-    private var hueBar = RectF()
-    private var square = RectF()
+    private val hueBar = RectF()
+    private val square = RectF()
+    private var hueGradientWidth = -1f
+    private var hueGradient: Shader? = null
+    private val cachedSquareBounds = RectF()
+    private var squareWhiteGradient: Shader? = null
+    private var squareBlackGradient: Shader? = null
 
     fun setColor(color: Int) {
         val hsv = FloatArray(3)
@@ -3298,13 +4251,17 @@ private class HueSatValPickerView(
         super.onDraw(canvas)
         val inset = 0f
         val barHeight = 24f * density
-        hueBar = RectF(inset, inset, width - inset, inset + barHeight)
+        hueBar.set(inset, inset, width - inset, inset + barHeight)
         paint.style = Paint.Style.FILL
-        paint.shader = LinearGradient(
-            hueBar.left, 0f, hueBar.right, 0f,
-            intArrayOf(Color.RED, Color.YELLOW, Color.GREEN, Color.CYAN, Color.BLUE, Color.MAGENTA, Color.RED),
-            null, Shader.TileMode.CLAMP
-        )
+        if (hueGradient == null || hueGradientWidth != hueBar.width()) {
+            hueGradientWidth = hueBar.width()
+            hueGradient = LinearGradient(
+                0f, 0f, hueGradientWidth, 0f,
+                intArrayOf(Color.RED, Color.YELLOW, Color.GREEN, Color.CYAN, Color.BLUE, Color.MAGENTA, Color.RED),
+                null, Shader.TileMode.CLAMP
+            )
+        }
+        paint.shader = hueGradient
         canvas.drawRect(hueBar, paint)
         paint.shader = null
         val hueX = hueBar.left + (hue / 360f) * hueBar.width()
@@ -3323,16 +4280,21 @@ private class HueSatValPickerView(
         val squareWidth = width.toFloat().coerceAtLeast(1f)
         val squareHeight = min(squareWidth * 2.22f, availableHeight).coerceAtLeast(1f)
         val left = (width - squareWidth) / 2f
-        square = RectF(left, availableTop, left + squareWidth, availableTop + squareHeight)
+        square.set(left, availableTop, left + squareWidth, availableTop + squareHeight)
         paint.color = Color.HSVToColor(floatArrayOf(hue, 1f, 1f))
         canvas.drawRect(square, paint)
-        paint.shader = LinearGradient(square.left, square.top, square.right, square.top,
-            Color.WHITE, Color.TRANSPARENT, Shader.TileMode.CLAMP)
+        if (cachedSquareBounds != square) {
+            cachedSquareBounds.set(square)
+            squareWhiteGradient = LinearGradient(square.left, square.top, square.right, square.top,
+                Color.WHITE, Color.TRANSPARENT, Shader.TileMode.CLAMP)
+            squareBlackGradient = LinearGradient(square.left, square.top, square.left, square.bottom,
+                Color.TRANSPARENT, Color.BLACK, Shader.TileMode.CLAMP)
+        }
+        paint.shader = squareWhiteGradient
+        canvas.drawRect(square, paint)
+        paint.shader = squareBlackGradient
         canvas.drawRect(square, paint)
         paint.shader = null
-        paint.shader = LinearGradient(square.left, square.top, square.left, square.bottom,
-            Color.TRANSPARENT, Color.BLACK, Shader.TileMode.CLAMP)
-        canvas.drawRect(square, paint)
         paint.shader = null
 
         val sx = square.left + saturation * square.width()
@@ -3366,7 +4328,7 @@ private class HueSatValPickerView(
     }
 }
 
-private class VerticalSliderView(
+private class HorizontalSliderView(
     context: android.content.Context,
     private val shortLabel: String,
     private val minimum: Int,
@@ -3385,27 +4347,25 @@ private class VerticalSliderView(
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        val cx = 6f * density
-        val top = 15f * density
-        val bottom = height - 15f * density
+        val left = 15f * density
+        val right = width - 15f * density
+        val centerY = 6f * density
         paint.color = Color.rgb(135, 135, 135)
         paint.strokeWidth = 3f * density
-        canvas.drawLine(cx, top, cx, bottom, paint)
+        canvas.drawLine(left, centerY, right, centerY, paint)
         val fraction = if (maximum == minimum) 0f else (value - minimum).toFloat() / (maximum - minimum)
-        val y = bottom - fraction * (bottom - top)
+        val x = left + fraction * (right - left)
         paint.color = Color.rgb(190, 190, 190)
-        canvas.drawRoundRect(cx - 4f * density, y - 14f * density, cx + 4f * density,
-            y + 14f * density, 4f * density, 4f * density, paint)
-        paint.textAlign = Paint.Align.LEFT
+        canvas.drawRoundRect(x - 14f * density, centerY - 4f * density, x + 14f * density,
+            centerY + 4f * density, 4f * density, 4f * density, paint)
+        paint.textAlign = Paint.Align.CENTER
         paint.textSize = 9f * density
         paint.typeface = Typeface.create("sans-serif", Typeface.BOLD)
-        if (shortLabel.isNotBlank()) canvas.drawText(shortLabel, cx, 11f * density, paint)
+        if (shortLabel.isNotBlank()) canvas.drawText(shortLabel, x, height - 2f * density, paint)
         if (showValue) {
             paint.textSize = 9f * density
             paint.color = Color.WHITE
-            // The value is beside the thumb, not above it.
-            canvas.drawText(value.toString(), cx + thumbRadius + 4f * density,
-                (y + 3f * density).coerceIn(15f * density, height - 15f * density), paint)
+            canvas.drawText(value.toString(), x, (centerY + 20f * density).coerceAtMost(height.toFloat()), paint)
         }
         paint.textAlign = Paint.Align.LEFT
     }
@@ -3413,9 +4373,9 @@ private class VerticalSliderView(
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (event.actionMasked == MotionEvent.ACTION_DOWN || event.actionMasked == MotionEvent.ACTION_MOVE) {
             showValue = true
-            val top = 15f * density
-            val bottom = height - 15f * density
-            val fraction = (1f - ((event.y - top) / (bottom - top).coerceAtLeast(1f))).coerceIn(0f, 1f)
+            val left = 15f * density
+            val right = width - 15f * density
+            val fraction = ((event.x - left) / (right - left).coerceAtLeast(1f)).coerceIn(0f, 1f)
             val next = (minimum + fraction * (maximum - minimum)).toInt().coerceIn(minimum, maximum)
             if (next != value) {
                 value = next
@@ -3445,7 +4405,12 @@ private data class Stroke(
 class DrawingView(context: android.content.Context) : View(context) {
     var onChanged: (() -> Unit)? = null
     var onHistoryAction: (() -> Unit)? = null
+    var onUndoGesture: (() -> Unit)? = null
+    var onRedoGesture: (() -> Unit)? = null
+    var onFullscreenGesture: (() -> Unit)? = null
+    var onStrokeCommitted: ((StrokeHistoryPatch) -> Unit)? = null
     var onColorUsed: ((Int) -> Unit)? = null
+    var onColorPicked: ((Int) -> Unit)? = null
     var onLassoStateChanged: ((Boolean) -> Unit)? = null
     // Legacy data is retained only as an import decoder; active artwork is frameBitmaps.
     private val frames = mutableMapOf<Int, MutableList<Stroke>>()
@@ -3455,9 +4420,279 @@ class DrawingView(context: android.content.Context) : View(context) {
     private val frameBitmapFiles = mutableMapOf<Int, File>()
     private val frameBitmapDirectory = File(context.filesDir, "storyboard_frame_cache").apply { mkdirs() }
 
+    // Experimental background-pencil surface, stored independently from foreground art.
+    private val backgroundFrameBitmaps = mutableMapOf<Int, Bitmap>()
+    private val backgroundFrameBitmapFiles = mutableMapOf<Int, File>()
+    private val backgroundFrameBitmapDirectory = File(context.filesDir, "storyboard_background_cache").apply { mkdirs() }
+    private val thirdFrameBitmaps = mutableMapOf<Int, Bitmap>()
+    private val thirdFrameBitmapFiles = mutableMapOf<Int, File>()
+    private val thirdFrameBitmapDirectory = File(context.filesDir, "storyboard_third_layer_cache").apply { mkdirs() }
+
+    // Imported reference image: a dedicated, non-destructive layer beneath both drawing layers.
+    private val referenceFrameBitmaps = mutableMapOf<Int, Bitmap>()
+    private val referenceFrameBitmapFiles = mutableMapOf<Int, File>()
+    private val referenceFrameBitmapDirectory = File(context.filesDir, "storyboard_reference_cache").apply { mkdirs() }
+    private val referenceCollageBaseBitmaps = mutableMapOf<Int, Bitmap>()
+    private val referenceCollageBaseFiles = mutableMapOf<Int, File>()
+    private val referenceCollageBaseDirectory = File(context.filesDir, "storyboard_reference_collage_cache").apply { mkdirs() }
+    private val referenceImageVisibleByFrame = mutableMapOf<Int, Boolean>()
+    private val referenceImageOpacityByFrame = mutableMapOf<Int, Int>()
+    private val referenceImageTransformXByFrame = mutableMapOf<Int, Float>()
+    private val referenceImageTransformYByFrame = mutableMapOf<Int, Float>()
+    private val referenceImageTransformScaleByFrame = mutableMapOf<Int, Float>()
+    private val referenceImageTransformRotationByFrame = mutableMapOf<Int, Float>()
+    private val foregroundVisibleByFrame = mutableMapOf<Int, Boolean>()
+    private val backgroundVisibleByFrame = mutableMapOf<Int, Boolean>()
+    private val thirdVisibleByFrame = mutableMapOf<Int, Boolean>()
+
+    private data class PlaybackPreviewSource(
+        val foregroundScaled: Bitmap?,
+        val foregroundFile: File?,
+        val backgroundScaled: Bitmap?,
+        val backgroundFile: File?,
+        val thirdScaled: Bitmap?,
+        val thirdFile: File?,
+        val referenceScaled: Bitmap?,
+        val referenceFile: File?,
+        val referenceBaseScaled: Bitmap?,
+        val referenceBaseFile: File?,
+        val referenceVisible: Boolean,
+        val referenceOpacity: Int,
+        val referenceTransformX: Float,
+        val referenceTransformY: Float,
+        val referenceTransformScale: Float,
+        val referenceTransformRotation: Float,
+        val foregroundVisible: Boolean,
+        val backgroundVisible: Boolean,
+        val thirdVisible: Boolean,
+        val paperColor: Int,
+        val note: String?,
+        val noteColor: Int
+    )
+
+    private val previewHandler = Handler(Looper.getMainLooper())
+    private val previewExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "StoryboardPreview").apply {
+            isDaemon = true
+            priority = Thread.MIN_PRIORITY
+        }
+    }
+    private val playbackPreviews = LinkedHashMap<Int, Bitmap>(6, 0.75f, true)
+    private val previewJobs = mutableSetOf<Int>()
+    private var previewGeneration = 0
+    private var playbackPreviewActive = false
+    private var playbackPreviewFrame = -1
+    private var playbackPreviewBitmap: Bitmap? = null
+    private val playbackPreviewWidth = 960
+    private val playbackPreviewHeight = 540
+
     init {
+        // These directories are disposable working caches. Project data is stored
+        // in the .sbd archive; clear stale cache files left by a previous process.
         frameBitmapDirectory.listFiles()?.forEach { it.delete() }
+        backgroundFrameBitmapDirectory.listFiles()?.forEach { it.delete() }
+        thirdFrameBitmapDirectory.listFiles()?.forEach { it.delete() }
+        referenceFrameBitmapDirectory.listFiles()?.forEach { it.delete() }
+        referenceCollageBaseDirectory.listFiles()?.forEach { it.delete() }
         setBackgroundColor(Color.TRANSPARENT)
+    }
+
+    private fun scaledPlaybackLayer(bitmap: Bitmap?): Bitmap? {
+        if (bitmap == null || bitmap.isRecycled) return null
+        return Bitmap.createScaledBitmap(bitmap, playbackPreviewWidth, playbackPreviewHeight, true)
+    }
+
+    private fun buildPlaybackPreviewSource(index: Int): PlaybackPreviewSource {
+        if (frames[index]?.isNotEmpty() == true || importedImages[index] != null) bakeLegacyFrame(index)
+        val foregroundMemory = frameBitmaps[index]?.takeIf { !it.isRecycled }
+        val backgroundMemory = backgroundFrameBitmaps[index]?.takeIf { !it.isRecycled }
+        val referenceMemory = referenceFrameBitmaps[index]?.takeIf { !it.isRecycled }
+        return PlaybackPreviewSource(
+            foregroundScaled = scaledPlaybackLayer(foregroundMemory),
+            foregroundFile = if (foregroundMemory == null) frameBitmapFiles[index] else null,
+            backgroundScaled = scaledPlaybackLayer(backgroundMemory),
+            backgroundFile = if (backgroundMemory == null) backgroundFrameBitmapFiles[index] else null,
+            thirdScaled = scaledPlaybackLayer(thirdFrameBitmaps[index]?.takeIf { !it.isRecycled }),
+            thirdFile = if (thirdFrameBitmaps[index] == null) thirdFrameBitmapFiles[index] else null,
+            referenceScaled = scaledPlaybackLayer(referenceMemory),
+            referenceFile = if (referenceMemory == null) referenceFrameBitmapFiles[index] else null,
+            referenceBaseScaled = scaledPlaybackLayer(referenceCollageBaseBitmaps[index]?.takeIf { !it.isRecycled }),
+            referenceBaseFile = if (referenceCollageBaseBitmaps[index] == null) referenceCollageBaseFiles[index] else null,
+            referenceVisible = referenceImageVisibleByFrame[index] ?: true,
+            referenceOpacity = referenceImageOpacityByFrame[index] ?: 100,
+            referenceTransformX = referenceImageTransformXByFrame[index] ?: 0f,
+            referenceTransformY = referenceImageTransformYByFrame[index] ?: 0f,
+            referenceTransformScale = referenceImageTransformScaleByFrame[index] ?: 1f,
+            referenceTransformRotation = referenceImageTransformRotationByFrame[index] ?: 0f,
+            foregroundVisible = foregroundVisibleByFrame[index] ?: true,
+            backgroundVisible = backgroundVisibleByFrame[index] ?: true,
+            thirdVisible = thirdVisibleByFrame[index] ?: true,
+            paperColor = canvasPaperColor(index),
+            note = notes[index]?.firstOrNull(),
+            noteColor = noteColors[index] ?: Color.RED
+        )
+    }
+
+    private fun decodePlaybackLayer(file: File?): Bitmap? {
+        if (file == null || !file.isFile || file.length() <= 0L) return null
+        val options = BitmapFactory.Options().apply {
+            inSampleSize = 2
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        return BitmapFactory.decodeFile(file.absolutePath, options)
+    }
+
+    private fun renderPlaybackPreview(source: PlaybackPreviewSource): Bitmap {
+        val result = Bitmap.createBitmap(playbackPreviewWidth, playbackPreviewHeight, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(result)
+        canvas.drawColor(source.paperColor)
+        var decodedReference: Bitmap? = null
+        var decodedReferenceBase: Bitmap? = null
+        var decodedBackground: Bitmap? = null
+        var decodedThird: Bitmap? = null
+        var decodedForeground: Bitmap? = null
+        try {
+            val reference = source.referenceScaled ?: decodePlaybackLayer(source.referenceFile).also {
+                decodedReference = it
+            }
+            val referenceBase = source.referenceBaseScaled ?: decodePlaybackLayer(source.referenceBaseFile).also {
+                decodedReferenceBase = it
+            }
+            val background = source.backgroundScaled ?: decodePlaybackLayer(source.backgroundFile).also { decodedBackground = it }
+            val third = source.thirdScaled ?: decodePlaybackLayer(source.thirdFile).also { decodedThird = it }
+            val foreground = source.foregroundScaled ?: decodePlaybackLayer(source.foregroundFile).also {
+                decodedForeground = it
+            }
+            val destination = Rect(0, 0, playbackPreviewWidth, playbackPreviewHeight)
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+            if (source.referenceVisible && source.referenceOpacity > 0) {
+                paint.alpha = (source.referenceOpacity.coerceIn(0, 100) * 255 / 100)
+                referenceBase?.let { canvas.drawBitmap(it, null, destination, paint) }
+                reference?.let {
+                    canvas.save()
+                    canvas.translate(playbackPreviewWidth / 2f + source.referenceTransformX * 0.5f,
+                        playbackPreviewHeight / 2f + source.referenceTransformY * 0.5f)
+                    canvas.rotate(source.referenceTransformRotation)
+                    canvas.scale(source.referenceTransformScale, source.referenceTransformScale)
+                    canvas.translate(-playbackPreviewWidth / 2f, -playbackPreviewHeight / 2f)
+                    canvas.drawBitmap(it, null, destination, paint)
+                    canvas.restore()
+                }
+                paint.alpha = 255
+            }
+            if (source.thirdVisible) third?.let { canvas.drawBitmap(it, null, destination, paint) }
+            if (source.backgroundVisible) background?.let { canvas.drawBitmap(it, null, destination, paint) }
+            if (source.foregroundVisible) foreground?.let { canvas.drawBitmap(it, null, destination, paint) }
+            source.note?.takeIf { it.isNotBlank() }?.let { note ->
+                paint.color = source.noteColor
+                paint.textSize = 17f
+                paint.typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+                canvas.drawText(note, 12f, playbackPreviewHeight - 12f, paint)
+            }
+        } catch (error: Exception) {
+            result.recycle()
+            throw error
+        } finally {
+            source.foregroundScaled?.takeIf { !it.isRecycled }?.recycle()
+            source.backgroundScaled?.takeIf { !it.isRecycled }?.recycle()
+            source.referenceScaled?.takeIf { !it.isRecycled }?.recycle()
+            source.referenceBaseScaled?.takeIf { !it.isRecycled }?.recycle()
+            decodedReference?.takeIf { !it.isRecycled }?.recycle()
+            decodedReferenceBase?.takeIf { !it.isRecycled }?.recycle()
+            decodedBackground?.takeIf { !it.isRecycled }?.recycle()
+            decodedForeground?.takeIf { !it.isRecycled }?.recycle()
+        }
+        return result
+    }
+
+    private fun cachePlaybackPreview(index: Int, bitmap: Bitmap) {
+        playbackPreviews.remove(index)?.let { if (!it.isRecycled) it.recycle() }
+        playbackPreviews[index] = bitmap
+        while (playbackPreviews.size > 6) {
+            val iterator = playbackPreviews.entries.iterator()
+            if (!iterator.hasNext()) break
+            val entry = iterator.next()
+            iterator.remove()
+            if (!entry.value.isRecycled) entry.value.recycle()
+        }
+    }
+
+    private fun requestPlaybackPreview(index: Int) {
+        if (playbackPreviews.containsKey(index) || !previewJobs.add(index)) return
+        val source = try {
+            buildPlaybackPreviewSource(index)
+        } catch (_: Exception) {
+            previewJobs.remove(index)
+            return
+        }
+        val generation = previewGeneration
+        previewExecutor.execute {
+            val preview = try { renderPlaybackPreview(source) } catch (_: Exception) { null }
+            previewHandler.post {
+                previewJobs.remove(index)
+                if (preview == null) return@post
+                if (generation != previewGeneration || !isAttachedToWindow) {
+                    if (!preview.isRecycled) preview.recycle()
+                    return@post
+                }
+                cachePlaybackPreview(index, preview)
+                if (playbackPreviewActive && playbackPreviewFrame == index) {
+                    playbackPreviewBitmap = playbackPreviews[index]
+                    invalidate()
+                }
+            }
+        }
+    }
+
+    fun startPlaybackPreview(index: Int, prefetchIndices: List<Int>) {
+        playbackPreviewActive = true
+        setPlaybackPreviewFrame(index, prefetchIndices)
+    }
+
+    fun setPlaybackPreviewFrame(index: Int, prefetchIndices: List<Int>) {
+        playbackPreviewActive = true
+        playbackPreviewFrame = index
+        playbackPreviews[index]?.let { playbackPreviewBitmap = it }
+            ?: requestPlaybackPreview(index)
+        prefetchIndices.forEach { requestPlaybackPreview(it) }
+        invalidate()
+    }
+
+    fun stopPlaybackPreview(index: Int) {
+        if (!playbackPreviewActive) return
+        playbackPreviewActive = false
+        playbackPreviewFrame = -1
+        playbackPreviewBitmap = null
+        // Pending decodes may race with the selected frame being loaded into the
+        // editable cache. Ignore those results so an incomplete image is never cached.
+        previewGeneration++
+        previewJobs.clear()
+        setFrame(index)
+        invalidate()
+    }
+
+    fun invalidatePlaybackPreview(index: Int) {
+        playbackPreviews.remove(index)?.let { if (!it.isRecycled) it.recycle() }
+        if (playbackPreviewFrame == index) playbackPreviewBitmap = null
+        previewGeneration++
+        previewJobs.clear()
+        invalidate()
+    }
+
+    fun clearPlaybackPreviews() {
+        playbackPreviewActive = false
+        playbackPreviewFrame = -1
+        playbackPreviewBitmap = null
+        previewGeneration++
+        previewJobs.clear()
+        playbackPreviews.values.forEach { if (!it.isRecycled) it.recycle() }
+        playbackPreviews.clear()
+        invalidate()
+    }
+
+    fun shutdownPlaybackPreviews() {
+        clearPlaybackPreviews()
+        previewExecutor.shutdownNow()
     }
 
     private fun frameFile(index: Int): File {
@@ -3548,7 +4783,410 @@ class DrawingView(context: android.content.Context) : View(context) {
         frameBitmapFiles.clear()
         frameBitmapFiles.putAll(moved)
     }
-    private fun rasterizeStroke(target: Bitmap, stroke: Stroke) {
+    private fun backgroundFrameFile(index: Int): File {
+        backgroundFrameBitmapFiles[index]?.let { return it }
+        return File(backgroundFrameBitmapDirectory, "background_" + index + "_" + java.util.UUID.randomUUID() + ".png")
+            .also { backgroundFrameBitmapFiles[index] = it }
+    }
+
+    private fun spillBackgroundFrameBitmap(index: Int) {
+        val bitmap = backgroundFrameBitmaps[index] ?: return
+        if (bitmap.isRecycled) {
+            backgroundFrameBitmaps.remove(index)
+            return
+        }
+        val target = backgroundFrameFile(index)
+        val temp = File(target.parentFile, target.name + ".tmp")
+        val saved = try {
+            FileOutputStream(temp).use { out ->
+                if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                    throw java.io.IOException("No se pudo comprimir el fondo del plano " + (index + 1))
+                }
+                out.flush()
+            }
+            if (target.exists()) target.delete()
+            temp.renameTo(target) || temp.copyTo(target, overwrite = true).let { temp.delete(); true }
+        } catch (_: Exception) {
+            temp.delete()
+            false
+        }
+        if (saved) {
+            backgroundFrameBitmaps.remove(index)
+            bitmap.recycle()
+        } else {
+            throw IllegalStateException("No se pudo liberar la memoria del fondo del plano " + (index + 1))
+        }
+    }
+
+    private fun spillInactiveBackgroundFrameBitmaps(keepIndex: Int) {
+        backgroundFrameBitmaps.keys.toList().filter { it != keepIndex }.forEach { spillBackgroundFrameBitmap(it) }
+    }
+
+    private fun backgroundBitmapFor(index: Int = frame, createIfMissing: Boolean = true): Bitmap? {
+        backgroundFrameBitmaps[index]?.let { if (!it.isRecycled) return it }
+        spillInactiveBackgroundFrameBitmaps(index)
+        val file = backgroundFrameBitmapFiles[index]
+        val loaded = if (file != null && file.isFile && file.length() > 0L) {
+            try { BitmapFactory.decodeFile(file.absolutePath) } catch (_: Exception) { null }
+        } else null
+        val bitmap = if (loaded != null) {
+            val normalized = if (loaded.width == 1920 && loaded.height == 1080 &&
+                loaded.config == Bitmap.Config.ARGB_8888 && loaded.isMutable) {
+                loaded
+            } else {
+                Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888).also { target ->
+                    Canvas(target).drawBitmap(
+                        loaded, null, Rect(0, 0, 1920, 1080),
+                        Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+                    )
+                    if (!loaded.isRecycled) loaded.recycle()
+                }
+            }
+            backgroundFrameBitmapFiles.remove(index)?.let { if (it.exists()) it.delete() }
+            normalized
+        } else {
+            if (file != null && file.exists() && file.length() > 0L) {
+                throw IllegalStateException("No se pudo recuperar el fondo del plano " + (index + 1))
+            }
+            if (!createIfMissing) return null
+            Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888)
+        }
+        backgroundFrameBitmaps[index] = bitmap
+        return bitmap
+    }
+
+    private fun deleteStoredBackgroundFrame(index: Int) {
+        backgroundFrameBitmapFiles.remove(index)?.let { if (it.exists()) it.delete() }
+        backgroundFrameBitmaps.remove(index)?.let { if (!it.isRecycled) it.recycle() }
+    }
+
+    private fun shiftStoredBackgroundFrameFiles(mapIndex: (Int) -> Int?) {
+        val moved = mutableMapOf<Int, File>()
+        backgroundFrameBitmapFiles.forEach { (old, file) ->
+            mapIndex(old)?.let { moved[it] = file } ?: file.delete()
+        }
+        backgroundFrameBitmapFiles.clear()
+        backgroundFrameBitmapFiles.putAll(moved)
+    }
+
+    private fun thirdFrameFile(index: Int): File {
+        thirdFrameBitmapFiles[index]?.let { return it }
+        return File(thirdFrameBitmapDirectory, "third_" + index + "_" + java.util.UUID.randomUUID() + ".png")
+            .also { thirdFrameBitmapFiles[index] = it }
+    }
+
+    private fun spillThirdFrameBitmap(index: Int) {
+        val bitmap = thirdFrameBitmaps[index] ?: return
+        if (bitmap.isRecycled) {
+            thirdFrameBitmaps.remove(index)
+            return
+        }
+        val target = thirdFrameFile(index)
+        val temp = File(target.parentFile, target.name + ".tmp")
+        val saved = try {
+            FileOutputStream(temp).use { out ->
+                if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                    throw java.io.IOException("No se pudo comprimir el tercera capa del plano " + (index + 1))
+                }
+                out.flush()
+            }
+            if (target.exists()) target.delete()
+            temp.renameTo(target) || temp.copyTo(target, overwrite = true).let { temp.delete(); true }
+        } catch (_: Exception) {
+            temp.delete()
+            false
+        }
+        if (saved) {
+            thirdFrameBitmaps.remove(index)
+            bitmap.recycle()
+        } else {
+            throw IllegalStateException("No se pudo liberar la memoria del tercera capa del plano " + (index + 1))
+        }
+    }
+
+    private fun spillInactiveThirdFrameBitmaps(keepIndex: Int) {
+        thirdFrameBitmaps.keys.toList().filter { it != keepIndex }.forEach { spillThirdFrameBitmap(it) }
+    }
+
+    private fun thirdBitmapFor(index: Int = frame, createIfMissing: Boolean = true): Bitmap? {
+        thirdFrameBitmaps[index]?.let { if (!it.isRecycled) return it }
+        spillInactiveThirdFrameBitmaps(index)
+        val file = thirdFrameBitmapFiles[index]
+        val loaded = if (file != null && file.isFile && file.length() > 0L) {
+            try { BitmapFactory.decodeFile(file.absolutePath) } catch (_: Exception) { null }
+        } else null
+        val bitmap = if (loaded != null) {
+            val normalized = if (loaded.width == 1920 && loaded.height == 1080 &&
+                loaded.config == Bitmap.Config.ARGB_8888 && loaded.isMutable) {
+                loaded
+            } else {
+                Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888).also { target ->
+                    Canvas(target).drawBitmap(
+                        loaded, null, Rect(0, 0, 1920, 1080),
+                        Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+                    )
+                    if (!loaded.isRecycled) loaded.recycle()
+                }
+            }
+            thirdFrameBitmapFiles.remove(index)?.let { if (it.exists()) it.delete() }
+            normalized
+        } else {
+            if (file != null && file.exists() && file.length() > 0L) {
+                throw IllegalStateException("No se pudo recuperar el tercera capa del plano " + (index + 1))
+            }
+            if (!createIfMissing) return null
+            Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888)
+        }
+        thirdFrameBitmaps[index] = bitmap
+        return bitmap
+    }
+
+    private fun deleteStoredThirdFrame(index: Int) {
+        thirdFrameBitmapFiles.remove(index)?.let { if (it.exists()) it.delete() }
+        thirdFrameBitmaps.remove(index)?.let { if (!it.isRecycled) it.recycle() }
+    }
+
+    private fun shiftStoredThirdFrameFiles(mapIndex: (Int) -> Int?) {
+        val moved = mutableMapOf<Int, File>()
+        thirdFrameBitmapFiles.forEach { (old, file) ->
+            mapIndex(old)?.let { moved[it] = file } ?: file.delete()
+        }
+        thirdFrameBitmapFiles.clear()
+        thirdFrameBitmapFiles.putAll(moved)
+    }
+
+    private fun referenceImageFile(index: Int): File {
+        referenceFrameBitmapFiles[index]?.let { return it }
+        return File(referenceFrameBitmapDirectory, "reference_" + index + "_" + java.util.UUID.randomUUID() + ".png")
+            .also { referenceFrameBitmapFiles[index] = it }
+    }
+    private fun collageBaseFile(index: Int): File {
+        referenceCollageBaseFiles[index]?.let { return it }
+        return File(referenceCollageBaseDirectory, "collage_" + index + "_" + java.util.UUID.randomUUID() + ".png")
+            .also { referenceCollageBaseFiles[index] = it }
+    }
+    private fun spillCollageBase(index: Int) {
+        val bitmap = referenceCollageBaseBitmaps[index] ?: return
+        if (bitmap.isRecycled) { referenceCollageBaseBitmaps.remove(index); return }
+        val target = collageBaseFile(index)
+        val temp = File(target.parentFile, target.name + ".tmp")
+        val saved = try {
+            FileOutputStream(temp).use { out ->
+                if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) throw java.io.IOException("No se pudo guardar el collage")
+                out.flush()
+            }
+            if (target.exists()) target.delete()
+            temp.renameTo(target) || temp.copyTo(target, overwrite = true).let { temp.delete(); true }
+        } catch (_: Exception) { temp.delete(); false }
+        if (saved) { referenceCollageBaseBitmaps.remove(index); bitmap.recycle() }
+        else throw IllegalStateException("No se pudo guardar el collage del plano " + (index + 1))
+    }
+    private fun spillInactiveCollageBases(keepIndex: Int) {
+        referenceCollageBaseBitmaps.keys.toList()
+            .filter { it != keepIndex }
+            .forEach { spillCollageBase(it) }
+    }
+
+    private fun collageBaseFor(index: Int, create: Boolean = false): Bitmap? {
+        referenceCollageBaseBitmaps[index]?.let { if (!it.isRecycled) return it }
+        spillInactiveCollageBases(index)
+        val file = referenceCollageBaseFiles[index]
+        val loaded = if (file != null && file.isFile) try { BitmapFactory.decodeFile(file.absolutePath) } catch (_: Exception) { null } else null
+        if (loaded != null) {
+            referenceCollageBaseFiles.remove(index)?.let { if (it.exists()) it.delete() }
+            val normalized = if (loaded.width == 1920 && loaded.height == 1080 && loaded.config == Bitmap.Config.ARGB_8888 && loaded.isMutable) loaded
+            else Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888).also { target ->
+                Canvas(target).drawBitmap(loaded, null, Rect(0, 0, 1920, 1080), Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+                if (!loaded.isRecycled) loaded.recycle()
+            }
+            referenceCollageBaseBitmaps[index] = normalized
+            return normalized
+        }
+        return if (create) Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888).also { referenceCollageBaseBitmaps[index] = it } else null
+    }
+    private fun deleteCollageBase(index: Int) {
+        referenceCollageBaseFiles.remove(index)?.let { if (it.exists()) it.delete() }
+        referenceCollageBaseBitmaps.remove(index)?.let { if (!it.isRecycled) it.recycle() }
+    }
+    private fun shiftStoredCollageBaseFiles(mapIndex: (Int) -> Int?) {
+        val moved = mutableMapOf<Int, File>()
+        referenceCollageBaseFiles.forEach { (old, file) ->
+            mapIndex(old)?.let { moved[it] = file } ?: file.delete()
+        }
+        referenceCollageBaseFiles.clear(); referenceCollageBaseFiles.putAll(moved)
+    }
+    private fun commitPendingReferenceImage(index: Int = frame) {
+        val pending = referenceImageFor(index, false) ?: return
+        val base = collageBaseFor(index, true)!!
+        val c = Canvas(base)
+        c.save()
+        c.translate(960f + (referenceImageTransformXByFrame[index] ?: 0f), 540f + (referenceImageTransformYByFrame[index] ?: 0f))
+        c.rotate(referenceImageTransformRotationByFrame[index] ?: 0f)
+        (referenceImageTransformScaleByFrame[index] ?: 1f).coerceIn(0.1f, 8f).let { scale -> c.scale(scale, scale) }
+        c.translate(-960f, -540f)
+        c.clipRect(0f, 0f, 1920f, 1080f)
+        c.drawBitmap(pending, 0f, 0f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+            alpha = (referenceImageOpacityByFrame[index] ?: 100).coerceIn(0, 100) * 255 / 100
+        })
+        c.restore()
+        deleteStoredReferenceImage(index)
+        referenceImageTransformXByFrame.remove(index); referenceImageTransformYByFrame.remove(index)
+        referenceImageTransformScaleByFrame.remove(index); referenceImageTransformRotationByFrame.remove(index)
+        referenceImageOpacityByFrame[index] = 100
+        if (index != frame) spillCollageBase(index)
+    }
+
+    private fun spillReferenceImage(index: Int) {
+        val bitmap = referenceFrameBitmaps[index] ?: return
+        if (bitmap.isRecycled) {
+            referenceFrameBitmaps.remove(index)
+            return
+        }
+        val target = referenceImageFile(index)
+        val temp = File(target.parentFile, target.name + ".tmp")
+        val saved = try {
+            FileOutputStream(temp).use { out ->
+                if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                    throw java.io.IOException("No se pudo comprimir la imagen de referencia del plano " + (index + 1))
+                }
+                out.flush()
+            }
+            if (target.exists()) target.delete()
+            temp.renameTo(target) || temp.copyTo(target, overwrite = true).let { temp.delete(); true }
+        } catch (_: Exception) {
+            temp.delete()
+            false
+        }
+        if (saved) {
+            referenceFrameBitmaps.remove(index)
+            bitmap.recycle()
+        } else {
+            throw IllegalStateException("No se pudo liberar la memoria de la imagen de referencia del plano " + (index + 1))
+        }
+    }
+
+    private fun spillInactiveReferenceImages(keepIndex: Int) {
+        referenceFrameBitmaps.keys.toList().filter { it != keepIndex }.forEach { spillReferenceImage(it) }
+    }
+
+    private fun referenceImageFor(index: Int = frame, createIfMissing: Boolean = false): Bitmap? {
+        referenceFrameBitmaps[index]?.let { if (!it.isRecycled) return it }
+        spillInactiveReferenceImages(index)
+        val file = referenceFrameBitmapFiles[index]
+        val loaded = if (file != null && file.isFile && file.length() > 0L) {
+            try { BitmapFactory.decodeFile(file.absolutePath) } catch (_: Exception) { null }
+        } else null
+        if (loaded == null) {
+            if (file != null && file.exists() && file.length() > 0L) {
+                throw IllegalStateException("No se pudo recuperar la imagen de referencia del plano " + (index + 1))
+            }
+            if (!createIfMissing) return null
+            return Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888).also {
+                referenceFrameBitmaps[index] = it
+            }
+        }
+        referenceFrameBitmapFiles.remove(index)?.let { if (it.exists()) it.delete() }
+        val normalized = if (loaded.width == 1920 && loaded.height == 1080 &&
+            loaded.config == Bitmap.Config.ARGB_8888) {
+            loaded
+        } else {
+            Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888).also { target ->
+                Canvas(target).drawBitmap(
+                    loaded, null, Rect(0, 0, 1920, 1080),
+                    Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+                )
+                if (!loaded.isRecycled) loaded.recycle()
+            }
+        }
+        referenceFrameBitmaps[index] = normalized
+        return normalized
+    }
+
+    private fun deleteStoredReferenceImage(index: Int) {
+        referenceFrameBitmapFiles.remove(index)?.let { if (it.exists()) it.delete() }
+        referenceFrameBitmaps.remove(index)?.let { if (!it.isRecycled) it.recycle() }
+    }
+
+    private fun shiftStoredReferenceImageFiles(mapIndex: (Int) -> Int?) {
+        val moved = mutableMapOf<Int, File>()
+        referenceFrameBitmapFiles.forEach { (old, file) ->
+            mapIndex(old)?.let { moved[it] = file } ?: file.delete()
+        }
+        referenceFrameBitmapFiles.clear()
+        referenceFrameBitmapFiles.putAll(moved)
+    }
+
+    private fun calculateReferenceImageBounds(bitmap: Bitmap?): RectF? {
+        if (bitmap == null || bitmap.isRecycled) return null
+        val row = IntArray(bitmap.width)
+        var minX = bitmap.width
+        var minY = bitmap.height
+        var maxX = -1
+        var maxY = -1
+        for (y in 0 until bitmap.height) {
+            bitmap.getPixels(row, 0, bitmap.width, 0, y, bitmap.width, 1)
+            for (x in 0 until bitmap.width) {
+                if (Color.alpha(row[x]) > 8) {
+                    if (x < minX) minX = x
+                    if (x > maxX) maxX = x
+                    if (y < minY) minY = y
+                    if (y > maxY) maxY = y
+                }
+            }
+        }
+        return if (maxX >= minX && maxY >= minY) RectF(minX.toFloat(), minY.toFloat(), (maxX + 1).toFloat(), (maxY + 1).toFloat()) else null
+    }
+
+    private fun drawReferenceImageLayer(canvas: Canvas, index: Int, showTransformHandles: Boolean = false) {
+        if (!(referenceImageVisibleByFrame[index] ?: true)) return
+        val opacity = (referenceImageOpacityByFrame[index] ?: 100).coerceIn(0, 100)
+        if (opacity <= 0) return
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply { alpha = opacity * 255 / 100 }
+        collageBaseFor(index, false)?.let { base ->
+            canvas.save(); canvas.clipRect(0f, 0f, 1920f, 1080f)
+            canvas.drawBitmap(base, 0f, 0f, paint); canvas.restore()
+        }
+        val image = referenceImageFor(index, false)
+        val imageScale = (referenceImageTransformScaleByFrame[index] ?: 1f).coerceIn(0.1f, 8f)
+        if (image != null) {
+            canvas.save()
+            canvas.clipRect(0f, 0f, 1920f, 1080f)
+            canvas.translate(960f + (referenceImageTransformXByFrame[index] ?: 0f), 540f + (referenceImageTransformYByFrame[index] ?: 0f))
+            canvas.rotate(referenceImageTransformRotationByFrame[index] ?: 0f)
+            canvas.scale(imageScale, imageScale)
+            canvas.translate(-960f, -540f)
+            canvas.drawBitmap(image, 0f, 0f, paint)
+            canvas.restore()
+        }
+        if (showTransformHandles && index == frame && referenceTransformActive && image != null) {
+            canvas.save()
+            canvas.clipRect(0f, 0f, 1920f, 1080f)
+            canvas.translate(960f + (referenceImageTransformXByFrame[index] ?: 0f), 540f + (referenceImageTransformYByFrame[index] ?: 0f))
+            canvas.rotate(referenceImageTransformRotationByFrame[index] ?: 0f)
+            canvas.scale(imageScale, imageScale)
+            canvas.translate(-960f, -540f)
+            val bounds = referenceTransformImageBounds
+            if (bounds != null) {
+                val border = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.rgb(35, 155, 235)
+                    style = Paint.Style.STROKE
+                    strokeWidth = 4f
+                }
+                val handle = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.rgb(35, 155, 235)
+                    style = Paint.Style.FILL
+                }
+                canvas.drawRect(bounds, border)
+                canvas.drawCircle(bounds.right, bounds.top, 18f, handle)
+                canvas.drawCircle(bounds.left, bounds.top, 12f, handle)
+                canvas.drawCircle(bounds.right, bounds.bottom, 12f, handle)
+                canvas.drawCircle(bounds.left, bounds.bottom, 12f, handle)
+            }
+            canvas.restore()
+        }
+    }
+
+        private fun rasterizeStroke(target: Bitmap, stroke: Stroke) {
         if (stroke.points.isEmpty()) return
         val c = Canvas(target)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
@@ -3587,20 +5225,49 @@ class DrawingView(context: android.content.Context) : View(context) {
     private val notes = mutableMapOf<Int, MutableList<String>>()
     private val noteColors = mutableMapOf<Int, Int>()
     private var frame = 0
+    fun currentFrameIndex(): Int = frame
     private var current: Stroke? = null
-    private var color = Color.BLACK
-    private var brush = 4f
-    private var eraserBrush = 20f
+    private data class BrushSettings(var size: Float, var color: Int, var opacity: Int)
+    private val pencilSettings = BrushSettings(4f, Color.BLACK, 255)
+    private val eraserSettings = BrushSettings(20f, Color.BLACK, 255)
+    private val backgroundPencilSettings = BrushSettings(4f, Color.BLACK, 255)
+    private val backgroundEraserSettings = BrushSettings(20f, Color.BLACK, 255)
+    private val thirdPencilSettings = BrushSettings(4f, Color.BLACK, 255)
+    private val thirdEraserSettings = BrushSettings(20f, Color.BLACK, 255)
     private val importedImages = mutableMapOf<Int, Bitmap>()
     // Reusable wet-ink surface. Samples are rasterized once as they arrive; onDraw
     // only composites this bitmap instead of rebuilding the entire stroke every frame.
     private var inProgressBitmap: Bitmap? = null
     private var inProgressCanvas: Canvas? = null
+    // Separate masked preview prevents repeated DST_IN operations from reducing
+    // antialiased edge alpha as each S Pen sample arrives.
+    private var inProgressMaskedBitmap: Bitmap? = null
+    private val inProgressMaskedCopyPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
+        xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC)
+    }
     private val inProgressPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
         isDither = true
+    }
+    // Reused by DrawingView.onDraw to avoid per-frame object allocation.
+    private val bitmapFilterPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val boardBounds = RectF(0f, 0f, 1920f, 1080f)
+    private val boardPaperPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val selectionBitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val selectionOutlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(35, 155, 235)
+        style = Paint.Style.STROKE
+        strokeWidth = 3f
+        pathEffect = android.graphics.DashPathEffect(floatArrayOf(12f, 8f), 0f)
+    }
+    private val lassoPath = Path()
+    private val lassoPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(35, 155, 235)
+        style = Paint.Style.STROKE
+        strokeWidth = 3f
+        pathEffect = android.graphics.DashPathEffect(floatArrayOf(10f, 7f), 0f)
     }
     private val inProgressDisplayPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val inProgressDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
@@ -3616,26 +5283,40 @@ class DrawingView(context: android.content.Context) : View(context) {
     private var inProgressLastPoint: PointF? = null
     private var inProgressLastWidth = 0f
     private var inProgressErase = false
+    private var inProgressBackground = false
+    private var inProgressThirdLayer = false
+    private var inProgressSelectionMask: Bitmap? = null
+    private val pixelSelectionModes = mutableMapOf<Int, Int>()
+    private val pixelSelectionBaseMasks = mutableMapOf<Int, Bitmap>()
+    private val pixelSelectionMasks = mutableMapOf<Int, Bitmap>()
+    private val selectionMaskPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN) }
     private var inProgressColor = Color.BLACK
     private var inProgressAlpha = 255
+    // Pointer indices can change between MotionEvents. Keep the active S Pen by stable pointer ID.
+    private var activeStylusPointerId = MotionEvent.INVALID_POINTER_ID
     private val rasterPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
     }
-    private var hue = 0f
-    private var saturation = 1f
-    private var value = 0f
-    private var brushOpacity = 255
     private var pressureSensitivity = true
     private var eraser = false
+    private var backgroundPencil = false
+    private var backgroundEraser = false
+    private var thirdPencil = false
+    private var thirdEraser = false
+    private var eyedropperActive = false
+    private var eyedropperTouchInProgress = false
+    private var paperColor = Color.WHITE
+    private val framePaperColors = mutableMapOf<Int, Int>()
 
     // Editable lasso selection: original strokes remain vector-like point/pressure data.
     private var lassoEnabled = false
     private val lassoPoints = mutableListOf<PointF>()
     private val selectedStrokes = mutableListOf<Stroke>()
     private var selectedPixels: Bitmap? = null
-    private var selectionOriginalBitmap: Bitmap? = null
+    private var selectedBackgroundPixels: Bitmap? = null
+    private var selectedThirdPixels: Bitmap? = null
     private var selectionPixelBounds = RectF()
     private var selectionCenterX = 0f
     private var selectionCenterY = 0f
@@ -3647,6 +5328,17 @@ class DrawingView(context: android.content.Context) : View(context) {
     private var selectionLastY = 0f
     private var selectionLastSpan = 0f
     private var selectionLastAngle = 0f
+    private var referenceTransformActive = false
+    private var referenceTransformIsNewImage = false
+    private var referenceTransformStartX = 0f
+    private var referenceTransformStartY = 0f
+    private var referenceTransformStartScale = 1f
+    private var referenceTransformStartRotation = 0f
+    private var referenceTransformLastX = 0f
+    private var referenceTransformLastY = 0f
+    private var referenceTransformLastSpan = 0f
+    private var referenceTransformLastAngle = 0f
+    private var referenceTransformImageBounds: RectF? = null
     private var selectionOriginals = mutableListOf<Stroke>()
     private var selectionFrameBackup: MutableList<Stroke>? = null
     private val selectionParts = mutableListOf<Pair<Boolean, Stroke>>()
@@ -3658,6 +5350,16 @@ class DrawingView(context: android.content.Context) : View(context) {
     private var viewportPanY = 0f
     private var lastFingerX = 0f
     private var lastFingerY = 0f
+    private var fingerTapStartX = 0f
+    private var fingerTapStartY = 0f
+    private var fingerTapStartTime = 0L
+    private var previousTapSide = 0
+    private var previousTapTime = 0L
+    private var twoFingerTapStartTime = 0L
+    private var twoFingerTapStartX = 0f
+    private var twoFingerTapStartY = 0f
+    private var twoFingerTapCandidate = false
+    private var previousTwoFingerTapTime = 0L
     private var previousSpan = 0f
     private var previousAngle = 0f
     private var previousMidX = 0f
@@ -3676,19 +5378,34 @@ class DrawingView(context: android.content.Context) : View(context) {
 
     fun releaseCachedBitmaps(clearUndoHistory: Boolean = false, releaseActive: Boolean = true) {
         if (releaseActive) {
+            cancelSelection()
             spillInactiveFrameBitmaps(-1)
             frameBitmaps.keys.toList().forEach { spillFrameBitmap(it) }
+            spillInactiveBackgroundFrameBitmaps(-1)
+            backgroundFrameBitmaps.keys.toList().forEach { spillBackgroundFrameBitmap(it) }
+            spillInactiveThirdFrameBitmaps(-1)
+            thirdFrameBitmaps.keys.toList().forEach { spillThirdFrameBitmap(it) }
+            spillInactiveReferenceImages(-1)
+            referenceFrameBitmaps.keys.toList().forEach { spillReferenceImage(it) }
+            spillInactiveCollageBases(-1)
+            referenceCollageBaseBitmaps.keys.toList().forEach { spillCollageBase(it) }
             releaseInProgressSurface()
         } else {
             spillInactiveFrameBitmaps(frame)
+            spillInactiveBackgroundFrameBitmaps(frame)
+            spillInactiveThirdFrameBitmaps(frame)
+            spillInactiveReferenceImages(frame)
+            spillInactiveCollageBases(frame)
             if (current == null) releaseInProgressSurface()
         }
     }
 
     private fun releaseInProgressSurface() {
         inProgressBitmap?.let { if (!it.isRecycled) it.recycle() }
+        inProgressMaskedBitmap?.let { if (!it.isRecycled) it.recycle() }
         inProgressBitmap = null
         inProgressCanvas = null
+        inProgressMaskedBitmap = null
         inProgressBounds = null
         inProgressLastPoint = null
     }
@@ -3705,7 +5422,7 @@ class DrawingView(context: android.content.Context) : View(context) {
         inProgressErase = stroke.erase
         inProgressColor = Color.rgb(Color.red(stroke.color), Color.green(stroke.color), Color.blue(stroke.color))
         inProgressAlpha = Color.alpha(stroke.color)
-        inProgressPaint.color = if (stroke.erase) Color.WHITE else inProgressColor
+        inProgressPaint.color = if (stroke.erase) Color.argb(inProgressAlpha, 255, 255, 255) else inProgressColor
         inProgressLastPoint = PointF(point.x, point.y)
         // Widths are already expressed in 1920x1080 drawing coordinates. Do not
         // multiply them again: preview and committed pixels must have identical size.
@@ -3714,6 +5431,35 @@ class DrawingView(context: android.content.Context) : View(context) {
         inProgressDotPaint.color = inProgressPaint.color
         inProgressCanvas?.drawCircle(point.x, point.y, inProgressLastWidth * 0.5f, inProgressDotPaint)
         expandInProgressBounds(point, inProgressLastWidth)
+    }
+
+    private fun inProgressDisplayBitmap(): Bitmap? =
+        if (inProgressSelectionMask != null) inProgressMaskedBitmap else inProgressBitmap
+
+    private fun applyInProgressSelectionMask(region: RectF? = inProgressBounds) {
+        val mask = inProgressSelectionMask ?: return
+        val source = inProgressBitmap ?: return
+        if (mask.isRecycled || source.isRecycled) return
+        val bounds = region ?: return
+        var masked = inProgressMaskedBitmap
+        if (masked == null || masked.isRecycled) {
+            masked = Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888)
+            inProgressMaskedBitmap = masked
+        }
+        val left = kotlin.math.floor(bounds.left).toInt().coerceIn(0, source.width)
+        val top = kotlin.math.floor(bounds.top).toInt().coerceIn(0, source.height)
+        val right = kotlin.math.ceil(bounds.right).toInt().coerceIn(0, source.width)
+        val bottom = kotlin.math.ceil(bounds.bottom).toInt().coerceIn(0, source.height)
+        if (right <= left || bottom <= top) return
+        val dirty = Rect(left, top, right, bottom)
+        val maskedCanvas = Canvas(masked)
+        maskedCanvas.save()
+        maskedCanvas.clipRect(dirty)
+        // Only refresh the pixels touched by the newest segment. SRC replaces even
+        // transparent pixels in that rectangle, then DST_IN applies the alpha mask.
+        maskedCanvas.drawBitmap(source, 0f, 0f, inProgressMaskedCopyPaint)
+        maskedCanvas.drawBitmap(mask, 0f, 0f, selectionMaskPaint)
+        maskedCanvas.restore()
     }
 
     private fun expandInProgressBounds(point: PointF, width: Float) {
@@ -3731,7 +5477,7 @@ class DrawingView(context: android.content.Context) : View(context) {
         if (distance < 0.65f) return
         val nextWidth = width.coerceAtLeast(0.5f)
         inProgressPaint.strokeWidth = ((inProgressLastWidth + nextWidth) * 0.5f).coerceAtLeast(1f)
-        inProgressPaint.color = if (inProgressErase) Color.WHITE else inProgressColor
+        inProgressPaint.color = if (inProgressErase) Color.argb(inProgressAlpha, 255, 255, 255) else inProgressColor
         // Round joins/caps overlap adjacent samples, preventing visible gaps while
         // keeping the live bitmap as the exact committed result (no end-of-stroke redraw).
         inProgressPaint.strokeCap = Paint.Cap.ROUND
@@ -3741,12 +5487,23 @@ class DrawingView(context: android.content.Context) : View(context) {
         inProgressLastWidth = nextWidth
         expandInProgressBounds(previous, inProgressPaint.strokeWidth)
         expandInProgressBounds(point, nextWidth)
+        val segmentPad = max(inProgressPaint.strokeWidth, nextWidth) * 0.5f + 3f
+        val segmentBounds = RectF(
+            min(previous.x, point.x) - segmentPad,
+            min(previous.y, point.y) - segmentPad,
+            max(previous.x, point.x) + segmentPad,
+            max(previous.y, point.y) + segmentPad
+        )
+        applyInProgressSelectionMask(segmentBounds)
     }
 
     private fun clearInProgressDirtyRegion() {
         val bounds = inProgressBounds
         if (bounds != null) {
             inProgressCanvas?.drawRect(bounds, clearDirtyPaint)
+            inProgressMaskedBitmap?.takeIf { !it.isRecycled }?.let {
+                Canvas(it).drawRect(bounds, clearDirtyPaint)
+            }
         }
         inProgressBounds = null
         inProgressLastPoint = null
@@ -3758,7 +5515,7 @@ class DrawingView(context: android.content.Context) : View(context) {
      * the pen is lifted. It also makes eraser preview and final erasure identical.
      */
     private fun commitInProgressBitmap(target: Bitmap) {
-        val source = inProgressBitmap ?: return
+        val source = inProgressDisplayBitmap() ?: return
         val bounds = inProgressBounds ?: return
         val left = kotlin.math.floor(bounds.left).toInt().coerceIn(0, target.width)
         val top = kotlin.math.floor(bounds.top).toInt().coerceIn(0, target.height)
@@ -3777,6 +5534,7 @@ class DrawingView(context: android.content.Context) : View(context) {
         commitPaint.xfermode = null
     }
 
+    @android.annotation.SuppressLint("WrongConstant")
     private fun drawNote(canvas: Canvas, index: Int) {
         notes[index]?.firstOrNull()?.takeIf { it.isNotBlank() }?.let { note ->
             // Render the note as a framed caption entirely inside the 1920x1080 board.
@@ -3823,21 +5581,77 @@ class DrawingView(context: android.content.Context) : View(context) {
     }
 
     private fun strokes() = frames.getOrPut(frame) { mutableListOf() }
+
     fun setFrame(index: Int) {
+        if (index != frame) clearPixelSelectionMasks()
         if (index == frame) { bitmapFor(index); invalidate(); return }
         cancelSelection()
         spillFrameBitmap(frame)
+        spillBackgroundFrameBitmap(frame)
+        spillThirdFrameBitmap(frame)
+        spillReferenceImage(frame)
         frame = index
         bitmapFor(frame)
         invalidate()
     }
     fun clearProject() {
+        clearPlaybackPreviews()
+        clearPixelSelectionMasks()
+        // Restore/dispose any floating lasso selection before deleting the source frame.
+        cancelSelection()
         frames.clear()
         frameBitmaps.values.forEach { if (!it.isRecycled) it.recycle() }
         frameBitmaps.clear()
         frameBitmapFiles.values.forEach { if (it.exists()) it.delete() }
         frameBitmapFiles.clear()
         frameBitmapDirectory.listFiles()?.forEach { it.delete() }
+        backgroundFrameBitmaps.values.forEach { if (!it.isRecycled) it.recycle() }
+        backgroundFrameBitmaps.clear()
+        thirdFrameBitmaps.values.forEach { if (!it.isRecycled) it.recycle() }
+        thirdFrameBitmaps.clear()
+        backgroundFrameBitmapFiles.values.forEach { if (it.exists()) it.delete() }
+        backgroundFrameBitmapFiles.clear()
+        thirdFrameBitmapFiles.values.forEach { if (it.exists()) it.delete() }
+        thirdFrameBitmapFiles.clear()
+        backgroundFrameBitmapDirectory.listFiles()?.forEach { it.delete() }
+        thirdFrameBitmapDirectory.listFiles()?.forEach { it.delete() }
+        thirdVisibleByFrame.clear()
+        referenceFrameBitmaps.values.forEach { if (!it.isRecycled) it.recycle() }
+        referenceFrameBitmaps.clear()
+        referenceFrameBitmapFiles.values.forEach { if (it.exists()) it.delete() }
+        referenceFrameBitmapFiles.clear()
+        referenceFrameBitmapDirectory.listFiles()?.forEach { it.delete() }
+        referenceCollageBaseBitmaps.values.forEach { if (!it.isRecycled) it.recycle() }
+        referenceCollageBaseBitmaps.clear()
+        referenceCollageBaseFiles.values.forEach { if (it.exists()) it.delete() }
+        referenceCollageBaseFiles.clear()
+        referenceCollageBaseDirectory.listFiles()?.forEach { it.delete() }
+        referenceImageVisibleByFrame.clear()
+        referenceImageOpacityByFrame.clear()
+        referenceImageTransformXByFrame.clear()
+        referenceImageTransformYByFrame.clear()
+        referenceImageTransformScaleByFrame.clear()
+        referenceImageTransformRotationByFrame.clear()
+        foregroundVisibleByFrame.clear()
+        backgroundVisibleByFrame.clear()
+        backgroundPencil = false
+        backgroundEraser = false
+        thirdPencil = false
+        thirdEraser = false
+        thirdFrameBitmaps.values.forEach { if (!it.isRecycled) it.recycle() }
+        thirdFrameBitmaps.clear()
+        thirdFrameBitmapFiles.values.forEach { if (it.exists()) it.delete() }
+        thirdFrameBitmapFiles.clear()
+        thirdFrameBitmapDirectory.listFiles()?.forEach { it.delete() }
+        thirdVisibleByFrame.clear()
+        paperColor = Color.WHITE
+        framePaperColors.clear()
+        eyedropperActive = false
+        eyedropperTouchInProgress = false
+        inProgressBackground = false
+        inProgressThirdLayer = false
+        inProgressSelectionMask = null
+        activeStylusPointerId = MotionEvent.INVALID_POINTER_ID
         notes.clear()
         noteColors.clear()
         importedImages.values.distinct().forEach { if (!it.isRecycled) it.recycle() }
@@ -3846,59 +5660,490 @@ class DrawingView(context: android.content.Context) : View(context) {
         inProgressBounds = null
         inProgressLastPoint = null
         inProgressCanvas?.drawColor(Color.TRANSPARENT, android.graphics.PorterDuff.Mode.CLEAR)
-        cancelSelection()
         invalidate()
         onChanged?.invoke()
     }
-    fun setEraser(value: Boolean) { eraser = value }
+    private fun activeSettings(): BrushSettings = when {
+        thirdPencil -> thirdPencilSettings
+        thirdEraser -> thirdEraserSettings
+        backgroundPencil -> backgroundPencilSettings
+        backgroundEraser -> backgroundEraserSettings
+        eraser -> eraserSettings
+        else -> pencilSettings
+    }
+
+    private fun compositeSourceOver(source: Int, destination: Int): Int {
+        val sourceAlpha = Color.alpha(source) / 255f
+        if (sourceAlpha <= 0f) return destination
+        if (sourceAlpha >= 1f) return source
+        val destinationAlpha = Color.alpha(destination) / 255f
+        val outputAlpha = sourceAlpha + destinationAlpha * (1f - sourceAlpha)
+        if (outputAlpha <= 0f) return Color.TRANSPARENT
+        val destinationWeight = destinationAlpha * (1f - sourceAlpha)
+        val red = ((Color.red(source) * sourceAlpha + Color.red(destination) * destinationWeight) / outputAlpha).roundToInt()
+        val green = ((Color.green(source) * sourceAlpha + Color.green(destination) * destinationWeight) / outputAlpha).roundToInt()
+        val blue = ((Color.blue(source) * sourceAlpha + Color.blue(destination) * destinationWeight) / outputAlpha).roundToInt()
+        return Color.argb(
+            (outputAlpha * 255f).roundToInt().coerceIn(0, 255),
+            red.coerceIn(0, 255), green.coerceIn(0, 255), blue.coerceIn(0, 255)
+        )
+    }
+
+    private fun sampleCompositeColor(point: PointF): Int? {
+        if (point.x !in 0f..1920f || point.y !in 0f..1080f) return null
+        val pixelX = kotlin.math.floor(point.x).toInt().coerceIn(0, 1919)
+        val pixelY = kotlin.math.floor(point.y).toInt().coerceIn(0, 1079)
+        bakeLegacyFrame(frame)
+        var result = canvasPaperColor(frame)
+        val reference = referenceImageFor(frame, createIfMissing = false)
+        if (reference != null && isReferenceImageVisible(frame)) {
+            val pixel = reference.getPixel(pixelX, pixelY)
+            val alpha = (Color.alpha(pixel) * referenceImageOpacity(frame) / 100f).roundToInt().coerceIn(0, 255)
+            result = compositeSourceOver(Color.argb(alpha, Color.red(pixel), Color.green(pixel), Color.blue(pixel)), result)
+        }
+        thirdBitmapFor(frame, false)?.takeIf { isThirdVisible(frame) }?.let { result = compositeSourceOver(it.getPixel(pixelX, pixelY), result) }
+        backgroundBitmapFor(frame, createIfMissing = false)?.let { layer ->
+            result = compositeSourceOver(layer.getPixel(pixelX, pixelY), result)
+        }
+        result = compositeSourceOver(bitmapFor(frame).getPixel(pixelX, pixelY), result)
+        return result
+    }
+
+    private fun pickColorAt(point: PointF): Boolean {
+        val picked = sampleCompositeColor(point) ?: return false
+        activeSettings().color = picked
+        eyedropperActive = false
+        eyedropperTouchInProgress = true
+        invalidate()
+        onColorPicked?.invoke(picked)
+        return true
+    }
+
+    // Exactly one of the six layer tools is active at a time. Each layer keeps
+    // its own pencil/eraser pair; the S Pen side button switches only that pair.
+    private fun selectLayerTool(toolId: Int) {
+        eraser = toolId == 1
+        backgroundPencil = toolId == 2
+        backgroundEraser = toolId == 3
+        thirdPencil = toolId == 4
+        thirdEraser = toolId == 5
+        eyedropperActive = false
+        invalidate()
+    }
+    fun setEraser(value: Boolean) {
+        selectLayerTool(if (value) 1 else 0)
+    }
+    fun pixelSelectionMode(layer: Int): Int = pixelSelectionModes[layer] ?: 0
+
+    private fun clearPixelSelectionMasks() {
+        pixelSelectionBaseMasks.values.forEach { if (!it.isRecycled) it.recycle() }
+        pixelSelectionMasks.values.filter { mask -> pixelSelectionBaseMasks.values.none { it === mask } }
+            .forEach { if (!it.isRecycled) it.recycle() }
+        pixelSelectionBaseMasks.clear()
+        pixelSelectionMasks.clear()
+        pixelSelectionModes.clear()
+        inProgressSelectionMask = null
+    }
+
+    private fun selectionSourceForLayer(layer: Int): Bitmap? = when (layer) {
+        2 -> thirdBitmapFor(frame, false)
+        1 -> backgroundBitmapFor(frame, false)
+        else -> bitmapFor(frame)
+    }
+
+    fun clearPixelSelection(layer: Int) {
+        val base = pixelSelectionBaseMasks.remove(layer)
+        val active = pixelSelectionMasks.remove(layer)
+        if (active != null && active !== base && !active.isRecycled) active.recycle()
+        if (base != null && !base.isRecycled) base.recycle()
+        pixelSelectionModes.remove(layer)
+        invalidate()
+    }
+
+    fun cyclePixelSelection(layer: Int): Int {
+        require(layer in 0..2)
+        // Materialize legacy/vector strokes before reading alpha. Otherwise the
+        // foreground bitmap can still be empty even though the layer visibly has ink.
+        bakeLegacyFrame(frame)
+        val nextMode = ((pixelSelectionModes[layer] ?: 0) + 1) % 3
+        when (nextMode) {
+            1 -> {
+                val source = selectionSourceForLayer(layer)
+                // Use a dedicated ARGB alpha-bearing mask for consistent PorterDuff compositing.
+                // Alpha-only masks use one byte per pixel instead of four.
+                val base = source?.extractAlpha()
+                    ?: Bitmap.createBitmap(1920, 1080, Bitmap.Config.ALPHA_8)
+                pixelSelectionBaseMasks[layer] = base
+                pixelSelectionMasks[layer] = base
+            }
+            2 -> {
+                val base = pixelSelectionBaseMasks[layer] ?: Bitmap.createBitmap(1920, 1080, Bitmap.Config.ALPHA_8)
+                    .also { pixelSelectionBaseMasks[layer] = it }
+                val inverse = Bitmap.createBitmap(1920, 1080, Bitmap.Config.ALPHA_8)
+                val inverseCanvas = Canvas(inverse)
+                inverseCanvas.drawColor(Color.WHITE)
+                val erasePaint = Paint(Paint.FILTER_BITMAP_FLAG).apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT) }
+                inverseCanvas.drawBitmap(base, 0f, 0f, erasePaint)
+                erasePaint.xfermode = null
+                pixelSelectionMasks[layer]?.takeIf { it !== base }?.let { if (!it.isRecycled) it.recycle() }
+                pixelSelectionMasks[layer] = inverse
+            }
+            else -> {
+                pixelSelectionMasks[layer]?.takeIf { it !== pixelSelectionBaseMasks[layer] }?.let { if (!it.isRecycled) it.recycle() }
+                pixelSelectionBaseMasks.remove(layer)?.let { if (!it.isRecycled) it.recycle() }
+                pixelSelectionMasks.remove(layer)
+            }
+        }
+        pixelSelectionModes[layer] = nextMode
+        invalidate()
+        return nextMode
+    }
+
+    fun setThirdPencil(value: Boolean) {
+        if (value) selectLayerTool(4) else if (thirdPencil) { thirdPencil = false; invalidate() }
+    }
+    fun setThirdEraser(value: Boolean) {
+        if (value) selectLayerTool(5) else if (thirdEraser) { thirdEraser = false; invalidate() }
+    }
+    fun setBackgroundPencil(value: Boolean) {
+        if (value) selectLayerTool(2) else if (backgroundPencil) { backgroundPencil = false; invalidate() }
+    }
+    fun setBackgroundEraser(value: Boolean) {
+        if (value) selectLayerTool(3) else if (backgroundEraser) { backgroundEraser = false; invalidate() }
+    }
+    fun activateEyedropper() {
+        cancelSelection()
+        eyedropperActive = true
+        invalidate()
+    }
+    fun isEyedropperActive(): Boolean = eyedropperActive
+
+    fun togglePencilEraser() {
+        when {
+            thirdPencil -> setThirdEraser(true)
+            thirdEraser -> setThirdPencil(true)
+            backgroundPencil -> setBackgroundEraser(true)
+            backgroundEraser -> setBackgroundPencil(true)
+            eraser -> setEraser(false)
+            else -> setEraser(true)
+        }
+    }
+    fun activeToolId(): Int = when {
+        thirdPencil -> 4
+        thirdEraser -> 5
+        backgroundPencil -> 2
+        backgroundEraser -> 3
+        eraser -> 1
+        else -> 0
+    }
+    fun setActiveTool(id: Int) {
+        selectLayerTool(id.coerceIn(0, 5))
+    }
+    fun isBackgroundPencil(): Boolean = backgroundPencil
+    fun isBackgroundEraser(): Boolean = backgroundEraser
     fun isEraser(): Boolean = eraser
-    fun activeBrushSize(): Float = if (eraser) eraserBrush else brush
-    fun pencilToolSize(): Float = brush
-    fun eraserToolSize(): Float = eraserBrush
-    fun setActiveBrushSize(size: Float) { if (eraser) eraserBrush = size.coerceIn(1f,200f) else brush = size.coerceIn(1f,200f) }
-    fun setColor(value: Int) { color = value; eraser = false; val hsv=FloatArray(3); Color.colorToHSV(value,hsv); hue=hsv[0]; saturation=hsv[1]; this.value=hsv[2] }
-    fun currentColor(): Int = Color.HSVToColor(floatArrayOf(hue,saturation,value))
-    fun currentHue() = hue
-    fun currentSaturation() = saturation*100f
-    fun currentValue() = value*100f
-    fun setColorFromHsv(h:Float,s:Float,v:Float) { hue=h.coerceIn(0f,359f); saturation=s.coerceIn(0f,1f); value=v.coerceIn(0f,1f); color=currentColor(); eraser=false; invalidate() }
-    fun changeBrush(delta: Float) { setActiveBrushSize(activeBrushSize() + delta) }
-    fun brushSize(): Float = activeBrushSize()
-    fun addImportedImage(bitmap: Bitmap) {
-        if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) {
-            throw IllegalArgumentException("La imagen no contiene datos válidos")
-        }
-        var fitted: Bitmap? = null
-        try {
-            val maxW = 1920
-            val maxH = 1080
-            val scale = min(maxW.toFloat() / bitmap.width, maxH.toFloat() / bitmap.height)
-            val w = max(1, (bitmap.width * scale).toInt())
-            val h = max(1, (bitmap.height * scale).toInt())
-            fitted = Bitmap.createScaledBitmap(bitmap, w, h, true)
-            val left = (maxW - w) / 2f
-            val top = (maxH - h) / 2f
-            // bitmapFor() guarantees a mutable ARGB_8888 target before Canvas wraps it.
-            Canvas(bitmapFor()).drawBitmap(
-                fitted, null, RectF(left, top, left + w, top + h),
-                Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-            )
-        } finally {
-            fitted?.let { if (it !== bitmap && !it.isRecycled) it.recycle() }
-            if (!bitmap.isRecycled) bitmap.recycle()
-        }
+    fun activeBrushSize(): Float = activeSettings().size
+    fun pencilToolSize(): Float = pencilSettings.size
+    fun eraserToolSize(): Float = eraserSettings.size
+    fun setActiveBrushSize(size: Float) {
+        activeSettings().size = size.coerceIn(1f, 200f)
+    }
+    fun setColor(value: Int) {
+        activeSettings().color = value
+        invalidate()
+    }
+    fun currentColor(): Int = activeSettings().color
+    fun canvasPaperColor(index: Int = frame): Int = framePaperColors[index] ?: paperColor
+    fun setCanvasPaperColor(value: Int, index: Int = frame) {
+        if (canvasPaperColor(index) == value) return
+        if (value == paperColor) framePaperColors.remove(index) else framePaperColors[index] = value
+        invalidatePlaybackPreview(index)
         invalidate()
         onChanged?.invoke()
         onHistoryAction?.invoke()
     }
-    fun brushOpacity(): Int = (brushOpacity * 100f / 255f).roundToInt().coerceIn(0, 100)
+    fun currentHue(): Float {
+        val hsv = FloatArray(3)
+        Color.colorToHSV(currentColor(), hsv)
+        return hsv[0]
+    }
+    fun currentSaturation(): Float {
+        val hsv = FloatArray(3)
+        Color.colorToHSV(currentColor(), hsv)
+        return hsv[1] * 100f
+    }
+    fun currentValue(): Float {
+        val hsv = FloatArray(3)
+        Color.colorToHSV(currentColor(), hsv)
+        return hsv[2] * 100f
+    }
+    fun setColorFromHsv(h: Float, s: Float, v: Float) {
+        activeSettings().color = Color.HSVToColor(floatArrayOf(
+            h.coerceIn(0f, 359f), s.coerceIn(0f, 1f), v.coerceIn(0f, 1f)
+        ))
+        invalidate()
+    }
+    fun changeBrush(delta: Float) { setActiveBrushSize(activeBrushSize() + delta) }
+    fun brushSize(): Float = activeBrushSize()
+    fun isForegroundVisible(index: Int = frame): Boolean = foregroundVisibleByFrame[index] ?: true
+
+    fun isBackgroundVisible(index: Int = frame): Boolean = backgroundVisibleByFrame[index] ?: true
+    fun isThirdPencil(): Boolean = thirdPencil
+    fun isThirdEraser(): Boolean = thirdEraser
+    fun isThirdVisible(index: Int = frame): Boolean = thirdVisibleByFrame[index] ?: true
+
+    fun toggleForegroundVisibility(): Boolean {
+        val next = !isForegroundVisible(frame)
+        foregroundVisibleByFrame[frame] = next
+        invalidatePlaybackPreview(frame)
+        invalidate()
+        onChanged?.invoke()
+        onHistoryAction?.invoke()
+        return next
+    }
+
+    fun toggleThirdVisibility(): Boolean {
+        val next = !isThirdVisible(frame); thirdVisibleByFrame[frame] = next
+        invalidatePlaybackPreview(frame); invalidate(); onChanged?.invoke(); onHistoryAction?.invoke(); return next
+    }
+
+    fun toggleBackgroundVisibility(): Boolean {
+        val next = !isBackgroundVisible(frame)
+        backgroundVisibleByFrame[frame] = next
+        invalidatePlaybackPreview(frame)
+        invalidate()
+        onChanged?.invoke()
+        onHistoryAction?.invoke()
+        return next
+    }
+
+    fun hasPendingReferenceImage(index: Int = frame): Boolean {
+        val resident = referenceFrameBitmaps[index]
+        val stored = referenceFrameBitmapFiles[index]
+        return (resident != null && !resident.isRecycled) || (stored != null && stored.isFile && stored.length() > 0L)
+    }
+    fun hasReferenceImage(index: Int = frame): Boolean {
+        val baseResident = referenceCollageBaseBitmaps[index]
+        val baseStored = referenceCollageBaseFiles[index]
+        return hasPendingReferenceImage(index) ||
+            (baseResident != null && !baseResident.isRecycled) ||
+            (baseStored != null && baseStored.isFile && baseStored.length() > 0L)
+    }
+
+    fun isReferenceImageVisible(index: Int = frame): Boolean =
+        hasReferenceImage(index) && (referenceImageVisibleByFrame[index] ?: true)
+
+    fun referenceImageOpacity(index: Int = frame): Int =
+        (referenceImageOpacityByFrame[index] ?: 100).coerceIn(0, 100)
+
+    fun beginReferenceImageTransform(): Boolean {
+        if (!hasReferenceImage() || referenceImageFor(frame, false) == null) return false
+        if (referenceTransformActive) return true
+        referenceTransformImageBounds = calculateReferenceImageBounds(referenceImageFor(frame, false))
+        referenceTransformStartX = referenceImageTransformXByFrame[frame] ?: 0f
+        referenceTransformStartY = referenceImageTransformYByFrame[frame] ?: 0f
+        referenceTransformStartScale = referenceImageTransformScaleByFrame[frame] ?: 1f
+        referenceTransformStartRotation = referenceImageTransformRotationByFrame[frame] ?: 0f
+        referenceTransformIsNewImage = false
+        referenceTransformActive = true; invalidate(); return true
+    }
+    fun confirmReferenceImageTransform() {
+        if (!referenceTransformActive) return
+        val source = referenceImageFor(frame, false)
+        if (source != null) {
+            // Keep the imported image as one independent layer; do not merge it
+            // into a collage/background bitmap when applying the transform.
+            val scale = (referenceImageTransformScaleByFrame[frame] ?: 1f).coerceIn(0.1f, 8f)
+            val transformed = Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888)
+            try {
+                val canvas = Canvas(transformed)
+                canvas.save()
+                canvas.translate(960f + (referenceImageTransformXByFrame[frame] ?: 0f),
+                    540f + (referenceImageTransformYByFrame[frame] ?: 0f))
+                canvas.rotate(referenceImageTransformRotationByFrame[frame] ?: 0f)
+                canvas.scale(scale, scale)
+                canvas.translate(-960f, -540f)
+                canvas.drawBitmap(source, 0f, 0f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+                    alpha = (referenceImageOpacityByFrame[frame] ?: 100).coerceIn(0, 100) * 255 / 100
+                })
+                canvas.restore()
+            } catch (error: Exception) {
+                transformed.recycle()
+                throw error
+            }
+            deleteStoredReferenceImage(frame)
+            deleteCollageBase(frame)
+            referenceFrameBitmaps[frame] = transformed
+            referenceImageOpacityByFrame[frame] = 100
+            referenceImageTransformXByFrame[frame] = 0f
+            referenceImageTransformYByFrame[frame] = 0f
+            referenceImageTransformScaleByFrame[frame] = 1f
+            referenceImageTransformRotationByFrame[frame] = 0f
+        }
+        referenceTransformActive = false
+        referenceTransformIsNewImage = false
+        referenceTransformImageBounds = null
+        invalidatePlaybackPreview(frame); invalidate(); onChanged?.invoke(); onHistoryAction?.invoke()
+    }
+    fun cancelReferenceImageTransform() {
+        if (!referenceTransformActive) return
+        if (referenceTransformIsNewImage) {
+            deleteStoredReferenceImage(frame)
+            referenceImageTransformXByFrame.remove(frame); referenceImageTransformYByFrame.remove(frame)
+            referenceImageTransformScaleByFrame.remove(frame); referenceImageTransformRotationByFrame.remove(frame)
+        } else {
+            referenceImageTransformXByFrame[frame] = referenceTransformStartX
+            referenceImageTransformYByFrame[frame] = referenceTransformStartY
+            referenceImageTransformScaleByFrame[frame] = referenceTransformStartScale
+            referenceImageTransformRotationByFrame[frame] = referenceTransformStartRotation
+        }
+        referenceTransformActive = false; referenceTransformIsNewImage = false
+        referenceTransformImageBounds = null
+        invalidatePlaybackPreview(frame); invalidate()
+    }
+    fun isReferenceImageTransformActive() = referenceTransformActive
+
+    fun toggleReferenceImageVisibility(): Boolean {
+        if (!hasReferenceImage(frame)) return false
+        val next = !isReferenceImageVisible(frame)
+        referenceImageVisibleByFrame[frame] = next
+        invalidatePlaybackPreview(frame)
+        invalidate()
+        onChanged?.invoke()
+        onHistoryAction?.invoke()
+        return next
+    }
+
+    fun setReferenceImageOpacity(percent: Int) {
+        if (!hasReferenceImage(frame)) return
+        val next = percent.coerceIn(0, 100)
+        if (referenceImageOpacity(frame) == next) return
+        referenceImageOpacityByFrame[frame] = next
+        invalidatePlaybackPreview(frame)
+        invalidate()
+        onChanged?.invoke()
+    }
+
+    fun addReferenceImage(bitmap: Bitmap) {
+        if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) {
+            throw IllegalArgumentException("La imagen no contiene datos válidos")
+        }
+        val maxW = 1920
+        val maxH = 1080
+        val scale = min(maxW.toFloat() / bitmap.width, maxH.toFloat() / bitmap.height)
+        val imageWidth = max(1, (bitmap.width * scale).toInt())
+        val imageHeight = max(1, (bitmap.height * scale).toInt())
+        val left = (maxW - imageWidth) / 2f
+        val top = (maxH - imageHeight) / 2f
+        val replacement = Bitmap.createBitmap(maxW, maxH, Bitmap.Config.ARGB_8888)
+        try {
+            Canvas(replacement).drawBitmap(
+                bitmap, null, RectF(left, top, left + imageWidth, top + imageHeight),
+                Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+            )
+        } catch (error: Exception) {
+            replacement.recycle()
+            throw error
+        } finally {
+            if (!bitmap.isRecycled) bitmap.recycle()
+        }
+
+        if (referenceTransformActive) cancelReferenceImageTransform()
+        deleteStoredReferenceImage(frame)
+        deleteCollageBase(frame)
+        referenceFrameBitmaps[frame] = replacement
+        referenceImageVisibleByFrame[frame] = true
+        referenceImageOpacityByFrame[frame] = 100
+        referenceImageTransformXByFrame[frame] = 0f; referenceImageTransformYByFrame[frame] = 0f
+        referenceImageTransformScaleByFrame[frame] = 1f; referenceImageTransformRotationByFrame[frame] = 0f
+        referenceTransformStartX = 0f; referenceTransformStartY = 0f
+        referenceTransformStartScale = 1f; referenceTransformStartRotation = 0f
+        referenceTransformImageBounds = calculateReferenceImageBounds(replacement)
+        referenceTransformIsNewImage = true; referenceTransformActive = true
+        spillInactiveReferenceImages(frame)
+        invalidatePlaybackPreview(frame); invalidate(); onChanged?.invoke(); onHistoryAction?.invoke()
+    }
+    fun brushOpacity(): Int = (activeSettings().opacity * 100f / 255f).roundToInt().coerceIn(0, 100)
     fun pressureEnabled(): Boolean = pressureSensitivity
     fun configureBrush(size: Float, opacity: Int, pressure: Boolean) {
         setActiveBrushSize(size)
-        // Opacity is strictly the alpha channel (0..255); it never changes
-        // stylus sampling density, point spacing, or pressure interpolation.
-        brushOpacity = opacity.coerceIn(0, 255)
+        // Opacity belongs to the selected tool, independently from the other three.
+        activeSettings().opacity = opacity.coerceIn(0, 255)
         pressureSensitivity = pressure
+    }
+
+    private fun writeToolSetting(key: String, settings: BrushSettings, target: JSONObject) {
+        target.put(key, JSONObject().apply {
+            put("size", settings.size.toDouble())
+            put("color", settings.color)
+            put("opacity", settings.opacity)
+        })
+    }
+
+    fun toolSettingsSnapshot(): JSONObject = JSONObject().apply {
+        writeToolSetting("pencil", pencilSettings, this)
+        writeToolSetting("eraser", eraserSettings, this)
+        writeToolSetting("backgroundPencil", backgroundPencilSettings, this)
+        writeToolSetting("backgroundEraser", backgroundEraserSettings, this)
+        writeToolSetting("thirdPencil", thirdPencilSettings, this)
+        writeToolSetting("thirdEraser", thirdEraserSettings, this)
+        put("pressureSensitivity", pressureSensitivity)
+    }
+
+    fun restoreToolSettings(snapshot: JSONObject) {
+        fun readSetting(key: String, settings: BrushSettings) {
+            val saved = snapshot.optJSONObject(key) ?: return
+            settings.size = saved.optDouble("size", settings.size.toDouble()).toFloat().coerceIn(1f, 200f)
+            settings.color = saved.optInt("color", settings.color)
+            settings.opacity = saved.optInt("opacity", settings.opacity).coerceIn(0, 255)
+        }
+        readSetting("pencil", pencilSettings)
+        readSetting("eraser", eraserSettings)
+        readSetting("backgroundPencil", backgroundPencilSettings)
+        readSetting("backgroundEraser", backgroundEraserSettings)
+        readSetting("thirdPencil", thirdPencilSettings)
+        readSetting("thirdEraser", thirdEraserSettings)
+        pressureSensitivity = snapshot.optBoolean("pressureSensitivity", pressureSensitivity)
+    }
+
+    fun clearForegroundLayer() {
+        bakeLegacyFrame(frame)
+        deleteStoredFrame(frame)
+        frames.remove(frame)
+        importedImages.remove(frame)?.let { if (!it.isRecycled) it.recycle() }
+        invalidatePlaybackPreview(frame)
+        invalidate()
+        onChanged?.invoke()
+        onHistoryAction?.invoke()
+    }
+
+    fun clearThirdLayer() {
+        deleteStoredThirdFrame(frame)
+        invalidatePlaybackPreview(frame); invalidate(); onChanged?.invoke(); onHistoryAction?.invoke()
+    }
+
+    fun clearBackgroundLayer() {
+        deleteStoredBackgroundFrame(frame)
+        invalidatePlaybackPreview(frame)
+        invalidate()
+        onChanged?.invoke()
+        onHistoryAction?.invoke()
+    }
+
+    fun clearReferenceImage() {
+        deleteStoredReferenceImage(frame)
+        deleteCollageBase(frame)
+        referenceTransformActive = false; referenceTransformIsNewImage = false; referenceTransformImageBounds = null
+        referenceImageVisibleByFrame.remove(frame)
+        referenceImageOpacityByFrame.remove(frame)
+        referenceImageTransformXByFrame.remove(frame)
+        referenceImageTransformYByFrame.remove(frame)
+        referenceImageTransformScaleByFrame.remove(frame)
+        referenceImageTransformRotationByFrame.remove(frame)
+        invalidatePlaybackPreview(frame)
+        invalidate()
+        onChanged?.invoke()
+        onHistoryAction?.invoke()
     }
 
     fun clear() {
@@ -3906,6 +6151,20 @@ class DrawingView(context: android.content.Context) : View(context) {
         deleteStoredFrame(frame)
         frames.remove(frame)
         importedImages.remove(frame)?.let { if (!it.isRecycled) it.recycle() }
+        deleteStoredBackgroundFrame(frame)
+        deleteStoredThirdFrame(frame)
+        deleteStoredReferenceImage(frame)
+        deleteCollageBase(frame)
+        referenceTransformActive = false
+        referenceTransformIsNewImage = false
+        referenceTransformImageBounds = null
+        referenceImageVisibleByFrame.remove(frame)
+        referenceImageOpacityByFrame.remove(frame)
+        referenceImageTransformXByFrame.remove(frame)
+        referenceImageTransformYByFrame.remove(frame)
+        referenceImageTransformScaleByFrame.remove(frame)
+        referenceImageTransformRotationByFrame.remove(frame)
+        invalidatePlaybackPreview(frame)
         invalidate()
         onChanged?.invoke()
         onHistoryAction?.invoke()
@@ -3927,16 +6186,55 @@ class DrawingView(context: android.content.Context) : View(context) {
     }
 
     fun duplicateFrame(source: Int, target: Int) {
+        // Frame indices change: discard previews cached under the previous ordering.
+        clearPlaybackPreviews()
         bakeLegacyFrame(source)
         val sourceBitmap = bitmapFor(source).copy(Bitmap.Config.ARGB_8888, true)
+        val sourceBackgroundBitmap = backgroundFrameBitmaps[source]?.takeIf { !it.isRecycled }?.copy(Bitmap.Config.ARGB_8888, true)
+        val sourceThirdBitmap = thirdBitmapFor(source, createIfMissing = false)?.copy(Bitmap.Config.ARGB_8888, true)
+        val sourceThirdVisible = thirdVisibleByFrame[source] ?: true
+        val sourceBackgroundFile = backgroundFrameBitmapFiles[source]?.takeIf { it.isFile }?.let { sourceFile ->
+            File(backgroundFrameBitmapDirectory, "background_duplicate_" + java.util.UUID.randomUUID() + ".png").also {
+                sourceFile.copyTo(it, overwrite = true)
+            }
+        }
+        val sourceReferenceBitmap = referenceImageFor(source, createIfMissing = false)
+            ?.copy(Bitmap.Config.ARGB_8888, true)
+        val sourceCollageBase = collageBaseFor(source, false)?.copy(Bitmap.Config.ARGB_8888, true)
+        val sourceReferenceVisible = isReferenceImageVisible(source)
+        val sourceReferenceOpacity = referenceImageOpacity(source)
+        val sourceTransformX = referenceImageTransformXByFrame[source] ?: 0f
+        val sourceTransformY = referenceImageTransformYByFrame[source] ?: 0f
+        val sourceTransformScale = referenceImageTransformScaleByFrame[source] ?: 1f
+        val sourceTransformRotation = referenceImageTransformRotationByFrame[source] ?: 0f
+        val sourceForegroundVisible = isForegroundVisible(source)
+        val sourceBackgroundVisible = isBackgroundVisible(source)
         val sourceStrokes = frames[source]?.let { cloneStrokes(it) }
         val sourceNotes = notes[source]?.take(1)?.toMutableList()
         val sourceNoteColor = noteColors[source]
+        val sourcePaperColor = canvasPaperColor(source)
         shiftFramesForInsert(target)
         if (sourceStrokes != null) frames[target] = sourceStrokes
         sourceBitmap?.let { frameBitmaps[target] = it }
+        sourceBackgroundBitmap?.let { backgroundFrameBitmaps[target] = it }
+        sourceBackgroundFile?.let { backgroundFrameBitmapFiles[target] = it }
+        sourceThirdBitmap?.let { thirdFrameBitmaps[target] = it }
+        thirdVisibleByFrame[target] = sourceThirdVisible
+        sourceCollageBase?.let { referenceCollageBaseBitmaps[target] = it }
+        sourceReferenceBitmap?.let {
+            referenceFrameBitmaps[target] = it
+            referenceImageVisibleByFrame[target] = sourceReferenceVisible
+            referenceImageOpacityByFrame[target] = sourceReferenceOpacity
+            referenceImageTransformXByFrame[target] = sourceTransformX
+            referenceImageTransformYByFrame[target] = sourceTransformY
+            referenceImageTransformScaleByFrame[target] = sourceTransformScale
+            referenceImageTransformRotationByFrame[target] = sourceTransformRotation
+        }
+        foregroundVisibleByFrame[target] = sourceForegroundVisible
+        backgroundVisibleByFrame[target] = sourceBackgroundVisible
         if (sourceNotes != null) notes[target] = sourceNotes
         sourceNoteColor?.let { noteColors[target] = it }
+        if (sourcePaperColor != paperColor) framePaperColors[target] = sourcePaperColor
         importedImages[source]?.let { importedImages[target] = it.copy(it.config ?: Bitmap.Config.ARGB_8888, true) }
     }
 
@@ -3956,6 +6254,46 @@ class DrawingView(context: android.content.Context) : View(context) {
         frames.putAll(newFrames)
         val shiftedBitmaps = mutableMapOf<Int, Bitmap>(); frameBitmaps.forEach { (k,v) -> shiftedBitmaps[if(k>=at) k+1 else k]=v }; frameBitmaps.clear(); frameBitmaps.putAll(shiftedBitmaps)
         shiftStoredFrameFiles { old -> if (old >= at) old + 1 else old }
+        val shiftedBackgroundBitmaps = mutableMapOf<Int, Bitmap>()
+        backgroundFrameBitmaps.forEach { (k, v) -> shiftedBackgroundBitmaps[if (k >= at) k + 1 else k] = v }
+        backgroundFrameBitmaps.clear(); backgroundFrameBitmaps.putAll(shiftedBackgroundBitmaps)
+        shiftStoredBackgroundFrameFiles { old -> if (old >= at) old + 1 else old }
+        val shiftedThirdBitmaps = mutableMapOf<Int, Bitmap>()
+        thirdFrameBitmaps.forEach { (k, v) -> shiftedThirdBitmaps[if (k >= at) k + 1 else k] = v }
+        thirdFrameBitmaps.clear(); thirdFrameBitmaps.putAll(shiftedThirdBitmaps)
+        shiftStoredThirdFrameFiles { old -> if (old >= at) old + 1 else old }
+        val shiftedThirdVisibility = mutableMapOf<Int, Boolean>()
+        thirdVisibleByFrame.forEach { (k, v) -> shiftedThirdVisibility[if (k >= at) k + 1 else k] = v }
+        thirdVisibleByFrame.clear(); thirdVisibleByFrame.putAll(shiftedThirdVisibility)
+        val shiftedReferenceBitmaps = mutableMapOf<Int, Bitmap>()
+        referenceFrameBitmaps.forEach { (k, v) -> shiftedReferenceBitmaps[if (k >= at) k + 1 else k] = v }
+        referenceFrameBitmaps.clear(); referenceFrameBitmaps.putAll(shiftedReferenceBitmaps)
+        shiftStoredReferenceImageFiles { old -> if (old >= at) old + 1 else old }
+        val shiftedCollageBases = mutableMapOf<Int, Bitmap>()
+        referenceCollageBaseBitmaps.forEach { (k, v) -> shiftedCollageBases[if (k >= at) k + 1 else k] = v }
+        referenceCollageBaseBitmaps.clear(); referenceCollageBaseBitmaps.putAll(shiftedCollageBases)
+        shiftStoredCollageBaseFiles { old -> if (old >= at) old + 1 else old }
+        val shiftedReferenceVisibility = mutableMapOf<Int, Boolean>()
+        referenceImageVisibleByFrame.forEach { (k, v) -> shiftedReferenceVisibility[if (k >= at) k + 1 else k] = v }
+        referenceImageVisibleByFrame.clear(); referenceImageVisibleByFrame.putAll(shiftedReferenceVisibility)
+        val shiftedReferenceOpacity = mutableMapOf<Int, Int>()
+        referenceImageOpacityByFrame.forEach { (k, v) -> shiftedReferenceOpacity[if (k >= at) k + 1 else k] = v }
+        referenceImageOpacityByFrame.clear(); referenceImageOpacityByFrame.putAll(shiftedReferenceOpacity)
+        fun shiftTransformMap(source: MutableMap<Int, Float>, mapper: (Int) -> Int?) {
+            val shifted = mutableMapOf<Int, Float>()
+            source.forEach { (k,v) -> mapper(k)?.let { shifted[it] = v } }
+            source.clear(); source.putAll(shifted)
+        }
+        shiftTransformMap(referenceImageTransformXByFrame) { if (it >= at) it + 1 else it }
+        shiftTransformMap(referenceImageTransformYByFrame) { if (it >= at) it + 1 else it }
+        shiftTransformMap(referenceImageTransformScaleByFrame) { if (it >= at) it + 1 else it }
+        shiftTransformMap(referenceImageTransformRotationByFrame) { if (it >= at) it + 1 else it }
+        val shiftedForegroundVisibility = mutableMapOf<Int, Boolean>()
+        foregroundVisibleByFrame.forEach { (k, v) -> shiftedForegroundVisibility[if (k >= at) k + 1 else k] = v }
+        foregroundVisibleByFrame.clear(); foregroundVisibleByFrame.putAll(shiftedForegroundVisibility)
+        val shiftedBackgroundVisibility = mutableMapOf<Int, Boolean>()
+        backgroundVisibleByFrame.forEach { (k, v) -> shiftedBackgroundVisibility[if (k >= at) k + 1 else k] = v }
+        backgroundVisibleByFrame.clear(); backgroundVisibleByFrame.putAll(shiftedBackgroundVisibility)
         val shiftedImages = mutableMapOf<Int, Bitmap>(); importedImages.forEach { (k,v) -> shiftedImages[if(k>=at) k+1 else k]=v }; importedImages.clear(); importedImages.putAll(shiftedImages)
         val newNotes = mutableMapOf<Int, MutableList<String>>()
         notes.forEach { (key, value) -> newNotes[if (key >= at) key + 1 else key] = value }
@@ -3965,16 +6303,75 @@ class DrawingView(context: android.content.Context) : View(context) {
         noteColors.forEach { (key, value) -> shiftedNoteColors[if (key >= at) key + 1 else key] = value }
         noteColors.clear()
         noteColors.putAll(shiftedNoteColors)
+        val shiftedPaperColors = mutableMapOf<Int, Int>()
+        framePaperColors.forEach { (key, value) -> shiftedPaperColors[if (key >= at) key + 1 else key] = value }
+        framePaperColors.clear()
+        framePaperColors.putAll(shiftedPaperColors)
     }
 
     fun removeFrame(index: Int) {
+        // Frame indices change: discard previews cached under the previous ordering.
+        clearPlaybackPreviews()
         val newFrames = mutableMapOf<Int, MutableList<Stroke>>()
         frames.forEach { (key, value) -> if (key != index) newFrames[if (key > index) key - 1 else key] = value }
         frames.clear()
         frames.putAll(newFrames)
         deleteStoredFrame(index)
+        deleteStoredBackgroundFrame(index)
+        deleteStoredThirdFrame(index)
+        deleteStoredReferenceImage(index)
+        deleteCollageBase(index)
+        referenceImageVisibleByFrame.remove(index)
+        referenceImageOpacityByFrame.remove(index)
+        referenceImageTransformXByFrame.remove(index)
+        referenceImageTransformYByFrame.remove(index)
+        referenceImageTransformScaleByFrame.remove(index)
+        referenceImageTransformRotationByFrame.remove(index)
+        foregroundVisibleByFrame.remove(index)
+        backgroundVisibleByFrame.remove(index)
+        thirdVisibleByFrame.remove(index)
         val shiftedBitmaps = mutableMapOf<Int, Bitmap>(); frameBitmaps.forEach { (k,v) -> shiftedBitmaps[if(k>index) k-1 else k]=v }; frameBitmaps.clear(); frameBitmaps.putAll(shiftedBitmaps)
         shiftStoredFrameFiles { old -> if (old == index) null else if (old > index) old - 1 else old }
+        val shiftedBackgroundBitmaps = mutableMapOf<Int, Bitmap>()
+        backgroundFrameBitmaps.forEach { (k, v) -> shiftedBackgroundBitmaps[if (k > index) k - 1 else k] = v }
+        backgroundFrameBitmaps.clear(); backgroundFrameBitmaps.putAll(shiftedBackgroundBitmaps)
+        shiftStoredBackgroundFrameFiles { old -> if (old == index) null else if (old > index) old - 1 else old }
+        val shiftedThirdBitmaps = mutableMapOf<Int, Bitmap>()
+        thirdFrameBitmaps.forEach { (k, v) -> if (k != index) shiftedThirdBitmaps[if (k > index) k - 1 else k] = v }
+        thirdFrameBitmaps.clear(); thirdFrameBitmaps.putAll(shiftedThirdBitmaps)
+        shiftStoredThirdFrameFiles { old -> if (old == index) null else if (old > index) old - 1 else old }
+        val shiftedThirdVisibility = mutableMapOf<Int, Boolean>()
+        thirdVisibleByFrame.forEach { (k, v) -> if (k != index) shiftedThirdVisibility[if (k > index) k - 1 else k] = v }
+        thirdVisibleByFrame.clear(); thirdVisibleByFrame.putAll(shiftedThirdVisibility)
+        val shiftedReferenceBitmaps = mutableMapOf<Int, Bitmap>()
+        referenceFrameBitmaps.forEach { (k, v) -> if (k != index) shiftedReferenceBitmaps[if (k > index) k - 1 else k] = v }
+        referenceFrameBitmaps.clear(); referenceFrameBitmaps.putAll(shiftedReferenceBitmaps)
+        shiftStoredReferenceImageFiles { old -> if (old == index) null else if (old > index) old - 1 else old }
+        val shiftedCollageBases = mutableMapOf<Int, Bitmap>()
+        referenceCollageBaseBitmaps.forEach { (k, v) -> if (k != index) shiftedCollageBases[if (k > index) k - 1 else k] = v }
+        referenceCollageBaseBitmaps.clear(); referenceCollageBaseBitmaps.putAll(shiftedCollageBases)
+        shiftStoredCollageBaseFiles { old -> if (old == index) null else if (old > index) old - 1 else old }
+        val shiftedReferenceVisibility = mutableMapOf<Int, Boolean>()
+        referenceImageVisibleByFrame.forEach { (k, v) -> if (k != index) shiftedReferenceVisibility[if (k > index) k - 1 else k] = v }
+        referenceImageVisibleByFrame.clear(); referenceImageVisibleByFrame.putAll(shiftedReferenceVisibility)
+        val shiftedReferenceOpacity = mutableMapOf<Int, Int>()
+        referenceImageOpacityByFrame.forEach { (k, v) -> if (k != index) shiftedReferenceOpacity[if (k > index) k - 1 else k] = v }
+        referenceImageOpacityByFrame.clear(); referenceImageOpacityByFrame.putAll(shiftedReferenceOpacity)
+        fun removeShiftTransformMap(source: MutableMap<Int, Float>) {
+            val shifted = mutableMapOf<Int, Float>()
+            source.forEach { (k,v) -> if (k != index) shifted[if (k > index) k - 1 else k] = v }
+            source.clear(); source.putAll(shifted)
+        }
+        removeShiftTransformMap(referenceImageTransformXByFrame)
+        removeShiftTransformMap(referenceImageTransformYByFrame)
+        removeShiftTransformMap(referenceImageTransformScaleByFrame)
+        removeShiftTransformMap(referenceImageTransformRotationByFrame)
+        val shiftedForegroundVisibility = mutableMapOf<Int, Boolean>()
+        foregroundVisibleByFrame.forEach { (k, v) -> if (k != index) shiftedForegroundVisibility[if (k > index) k - 1 else k] = v }
+        foregroundVisibleByFrame.clear(); foregroundVisibleByFrame.putAll(shiftedForegroundVisibility)
+        val shiftedBackgroundVisibility = mutableMapOf<Int, Boolean>()
+        backgroundVisibleByFrame.forEach { (k, v) -> if (k != index) shiftedBackgroundVisibility[if (k > index) k - 1 else k] = v }
+        backgroundVisibleByFrame.clear(); backgroundVisibleByFrame.putAll(shiftedBackgroundVisibility)
         val shiftedImages = mutableMapOf<Int, Bitmap>(); importedImages.forEach { (k,v) -> if(k!=index) shiftedImages[if(k>index) k-1 else k]=v }; importedImages.clear(); importedImages.putAll(shiftedImages)
         val newNotes = mutableMapOf<Int, MutableList<String>>()
         notes.forEach { (key, value) -> if (key != index) newNotes[if (key > index) key - 1 else key] = value }
@@ -3984,12 +6381,26 @@ class DrawingView(context: android.content.Context) : View(context) {
         noteColors.forEach { (key, value) -> if (key != index) shiftedNoteColors[if (key > index) key - 1 else key] = value }
         noteColors.clear()
         noteColors.putAll(shiftedNoteColors)
+        val shiftedPaperColors = mutableMapOf<Int, Int>()
+        framePaperColors.forEach { (key, value) ->
+            if (key != index) shiftedPaperColors[if (key > index) key - 1 else key] = value
+        }
+        framePaperColors.clear()
+        framePaperColors.putAll(shiftedPaperColors)
         invalidate()
     }
 
     fun moveFrame(from: Int, to: Int) {
+        // Frame indices change: discard previews cached under the previous ordering.
+        clearPlaybackPreviews()
         if (from == to) return
-        val allKeys = (frames.keys + frameBitmaps.keys + frameBitmapFiles.keys + notes.keys + importedImages.keys).toSet()
+        val allKeys = (frames.keys + frameBitmaps.keys + frameBitmapFiles.keys + backgroundFrameBitmaps.keys +
+            backgroundFrameBitmapFiles.keys + thirdFrameBitmaps.keys + thirdFrameBitmapFiles.keys + thirdVisibleByFrame.keys + referenceFrameBitmaps.keys + referenceFrameBitmapFiles.keys +
+            referenceCollageBaseBitmaps.keys + referenceCollageBaseFiles.keys + referenceImageVisibleByFrame.keys + referenceImageOpacityByFrame.keys +
+            referenceImageTransformXByFrame.keys + referenceImageTransformYByFrame.keys +
+            referenceImageTransformScaleByFrame.keys + referenceImageTransformRotationByFrame.keys + foregroundVisibleByFrame.keys +
+            backgroundVisibleByFrame.keys + notes.keys +
+            importedImages.keys + framePaperColors.keys).toSet()
         val newFrames = mutableMapOf<Int, MutableList<Stroke>>()
         val newNotes = mutableMapOf<Int, MutableList<String>>()
         allKeys.forEach { old ->
@@ -4005,6 +6416,76 @@ class DrawingView(context: android.content.Context) : View(context) {
         frames.clear(); frames.putAll(newFrames)
         val movedBitmaps = mutableMapOf<Int, Bitmap>(); frameBitmaps.forEach { (old,bmp) -> val new = when { old==from -> to; from<to && old in (from+1)..to -> old-1; from>to && old in to until from -> old+1; else -> old }; movedBitmaps[new]=bmp }; frameBitmaps.clear(); frameBitmaps.putAll(movedBitmaps)
         shiftStoredFrameFiles { old -> when { old == from -> to; from < to && old in (from + 1)..to -> old - 1; from > to && old in to until from -> old + 1; else -> old } }
+        val movedBackgroundBitmaps = mutableMapOf<Int, Bitmap>()
+        backgroundFrameBitmaps.forEach { (old, bmp) ->
+            val new = when { old == from -> to; from < to && old in (from + 1)..to -> old - 1; from > to && old in to until from -> old + 1; else -> old }
+            movedBackgroundBitmaps[new] = bmp
+        }
+        backgroundFrameBitmaps.clear(); backgroundFrameBitmaps.putAll(movedBackgroundBitmaps)
+        shiftStoredBackgroundFrameFiles { old -> when { old == from -> to; from < to && old in (from + 1)..to -> old - 1; from > to && old in to until from -> old + 1; else -> old } }
+        val movedThirdBitmaps = mutableMapOf<Int, Bitmap>()
+        thirdFrameBitmaps.forEach { (old, bmp) ->
+            val new = when { old == from -> to; from < to && old in (from + 1)..to -> old - 1; from > to && old in to until from -> old + 1; else -> old }
+            movedThirdBitmaps[new] = bmp
+        }
+        thirdFrameBitmaps.clear(); thirdFrameBitmaps.putAll(movedThirdBitmaps)
+        shiftStoredThirdFrameFiles { old -> when { old == from -> to; from < to && old in (from + 1)..to -> old - 1; from > to && old in to until from -> old + 1; else -> old } }
+        val movedThirdVisibility = mutableMapOf<Int, Boolean>()
+        thirdVisibleByFrame.forEach { (old, value) ->
+            val new = when { old == from -> to; from < to && old in (from + 1)..to -> old - 1; from > to && old in to until from -> old + 1; else -> old }
+            movedThirdVisibility[new] = value
+        }
+        thirdVisibleByFrame.clear(); thirdVisibleByFrame.putAll(movedThirdVisibility)
+        val movedReferenceBitmaps = mutableMapOf<Int, Bitmap>()
+        referenceFrameBitmaps.forEach { (old, bmp) ->
+            val new = when { old == from -> to; from < to && old in (from + 1)..to -> old - 1; from > to && old in to until from -> old + 1; else -> old }
+            movedReferenceBitmaps[new] = bmp
+        }
+        referenceFrameBitmaps.clear(); referenceFrameBitmaps.putAll(movedReferenceBitmaps)
+        shiftStoredReferenceImageFiles { old -> when { old == from -> to; from < to && old in (from + 1)..to -> old - 1; from > to && old in to until from -> old + 1; else -> old } }
+        val movedCollageBases = mutableMapOf<Int, Bitmap>()
+        referenceCollageBaseBitmaps.forEach { (old, bmp) ->
+            val new = when { old == from -> to; from < to && old in (from + 1)..to -> old - 1; from > to && old in to until from -> old + 1; else -> old }
+            movedCollageBases[new] = bmp
+        }
+        referenceCollageBaseBitmaps.clear(); referenceCollageBaseBitmaps.putAll(movedCollageBases)
+        shiftStoredCollageBaseFiles { old -> when { old == from -> to; from < to && old in (from + 1)..to -> old - 1; from > to && old in to until from -> old + 1; else -> old } }
+        val movedReferenceVisibility = mutableMapOf<Int, Boolean>()
+        referenceImageVisibleByFrame.forEach { (old, value) ->
+            val new = when { old == from -> to; from < to && old in (from + 1)..to -> old - 1; from > to && old in to until from -> old + 1; else -> old }
+            movedReferenceVisibility[new] = value
+        }
+        referenceImageVisibleByFrame.clear(); referenceImageVisibleByFrame.putAll(movedReferenceVisibility)
+        val movedReferenceOpacity = mutableMapOf<Int, Int>()
+        referenceImageOpacityByFrame.forEach { (old, value) ->
+            val new = when { old == from -> to; from < to && old in (from + 1)..to -> old - 1; from > to && old in to until from -> old + 1; else -> old }
+            movedReferenceOpacity[new] = value
+        }
+        referenceImageOpacityByFrame.clear(); referenceImageOpacityByFrame.putAll(movedReferenceOpacity)
+        fun moveTransformMap(source: MutableMap<Int, Float>) {
+            val moved = mutableMapOf<Int, Float>()
+            source.forEach { (old,value) ->
+                val new = when { old == from -> to; from < to && old in (from + 1)..to -> old - 1; from > to && old in to until from -> old + 1; else -> old }
+                moved[new] = value
+            }
+            source.clear(); source.putAll(moved)
+        }
+        moveTransformMap(referenceImageTransformXByFrame)
+        moveTransformMap(referenceImageTransformYByFrame)
+        moveTransformMap(referenceImageTransformScaleByFrame)
+        moveTransformMap(referenceImageTransformRotationByFrame)
+        val movedForegroundVisibility = mutableMapOf<Int, Boolean>()
+        foregroundVisibleByFrame.forEach { (old, value) ->
+            val new = when { old == from -> to; from < to && old in (from + 1)..to -> old - 1; from > to && old in to until from -> old + 1; else -> old }
+            movedForegroundVisibility[new] = value
+        }
+        foregroundVisibleByFrame.clear(); foregroundVisibleByFrame.putAll(movedForegroundVisibility)
+        val movedBackgroundVisibility = mutableMapOf<Int, Boolean>()
+        backgroundVisibleByFrame.forEach { (old, value) ->
+            val new = when { old == from -> to; from < to && old in (from + 1)..to -> old - 1; from > to && old in to until from -> old + 1; else -> old }
+            movedBackgroundVisibility[new] = value
+        }
+        backgroundVisibleByFrame.clear(); backgroundVisibleByFrame.putAll(movedBackgroundVisibility)
         val movedImages = mutableMapOf<Int, Bitmap>(); importedImages.forEach { (old, bmp) -> val new = when { old==from -> to; from<to && old in (from+1)..to -> old-1; from>to && old in to until from -> old+1; else -> old }; movedImages[new]=bmp }; importedImages.clear(); importedImages.putAll(movedImages)
         notes.clear(); notes.putAll(newNotes)
         val movedNoteColors = mutableMapOf<Int, Int>()
@@ -4018,6 +6499,18 @@ class DrawingView(context: android.content.Context) : View(context) {
             movedNoteColors[new] = value
         }
         noteColors.clear(); noteColors.putAll(movedNoteColors)
+        val movedPaperColors = mutableMapOf<Int, Int>()
+        framePaperColors.forEach { (old, value) ->
+            val new = when {
+                old == from -> to
+                from < to && old in (from + 1)..to -> old - 1
+                from > to && old in to until from -> old + 1
+                else -> old
+            }
+            movedPaperColors[new] = value
+        }
+        framePaperColors.clear()
+        framePaperColors.putAll(movedPaperColors)
         invalidate()
     }
 
@@ -4041,47 +6534,113 @@ class DrawingView(context: android.content.Context) : View(context) {
         canvas.save()
         canvas.translate(left, top)
         canvas.scale(boardScale / 120f, boardScale / 120f)
-        val boardBounds = RectF(0f, 0f, 1920f, 1080f)
-        // The editable bitmap remains RGBA/transparent, but the visible storyboard
-        // paper is white. Erased pixels therefore reveal white instead of the dark UI.
-        canvas.drawRect(boardBounds, Paint().apply { color = Color.WHITE; style = Paint.Style.FILL })
-        // One RGBA bitmap is the complete artwork for this frame; transparency is preserved.
-        val unifiedBitmap = bitmapFor(frame)
-        val inkBitmap = unifiedBitmap
-        val wetBitmap = inProgressBitmap
-        val wetBounds = inProgressBounds
-        if (current != null && inProgressErase && wetBitmap != null && wetBounds != null) {
-            val inkLayer = canvas.saveLayer(boardBounds, null)
-            canvas.drawBitmap(inkBitmap, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
-            canvas.save()
-            canvas.clipRect(wetBounds)
-            canvas.drawBitmap(wetBitmap, 0f, 0f, inProgressErasePaint)
+        // Playback uses a reduced composite; editable bitmaps remain untouched until stop.
+        val playbackImage = playbackPreviewBitmap
+        if (playbackPreviewActive && playbackImage != null && !playbackImage.isRecycled) {
+            canvas.drawBitmap(
+                playbackImage, null, boardBounds,
+                bitmapFilterPaint
+            )
             canvas.restore()
-            canvas.restoreToCount(inkLayer)
-        } else {
-            canvas.drawBitmap(inkBitmap, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
-            if (current != null && wetBitmap != null && wetBounds != null) {
+            canvas.restore()
+            return
+        }
+        // The editable bitmap stays transparent; the paper color is composited underneath.
+        boardPaperPaint.color = canvasPaperColor(frame)
+        canvas.drawRect(boardBounds, boardPaperPaint)
+        // Reference image is always behind the background-pencil and foreground-pencil layers.
+        drawReferenceImageLayer(canvas, frame, showTransformHandles = true)
+        // One RGBA bitmap is the complete artwork for this frame; transparency is preserved.
+        val thirdBitmap = thirdBitmapFor(frame, createIfMissing = false)
+        val backgroundBitmap = backgroundBitmapFor(frame, createIfMissing = false)
+        val unifiedBitmap = bitmapFor(frame)
+        val wetBitmap = inProgressDisplayBitmap()
+        val wetBounds = inProgressBounds
+
+        val showThird = isThirdVisible(frame)
+        val showBackground = isBackgroundVisible(frame)
+        val showForeground = isForegroundVisible(frame)
+        if (showThird) {
+            if (current != null && inProgressThirdLayer && wetBitmap != null && wetBounds != null && inProgressErase) {
+                // Preview erasing on layer 3 with the same destination-out compositing
+                // used by the other layer erasers; do not show the mask as white ink.
+                val thirdLayer = canvas.saveLayer(boardBounds, null)
+                thirdBitmap?.let { canvas.drawBitmap(it, 0f, 0f, bitmapFilterPaint) }
                 canvas.save()
                 canvas.clipRect(wetBounds)
-                inProgressDisplayPaint.alpha = inProgressAlpha
-                canvas.drawBitmap(wetBitmap, 0f, 0f, inProgressDisplayPaint)
-                inProgressDisplayPaint.alpha = 255
+                canvas.drawBitmap(wetBitmap, 0f, 0f, inProgressErasePaint)
                 canvas.restore()
+                canvas.restoreToCount(thirdLayer)
+            } else {
+                thirdBitmap?.let { canvas.drawBitmap(it, 0f, 0f, bitmapFilterPaint) }
+                if (current != null && inProgressThirdLayer && wetBitmap != null && wetBounds != null) {
+                    canvas.save()
+                    canvas.clipRect(wetBounds)
+                    inProgressDisplayPaint.alpha = inProgressAlpha
+                    canvas.drawBitmap(wetBitmap, 0f, 0f, inProgressDisplayPaint)
+                    inProgressDisplayPaint.alpha = 255
+                    canvas.restore()
+                }
+            }
+        }
+
+        if (showBackground) {
+            if (current != null && inProgressBackground && wetBitmap != null && wetBounds != null) {
+                if (inProgressErase) {
+                    val bgLayer = canvas.saveLayer(boardBounds, null)
+                    backgroundBitmap?.let { canvas.drawBitmap(it, 0f, 0f, bitmapFilterPaint) }
+                    canvas.save()
+                    canvas.clipRect(wetBounds)
+                    canvas.drawBitmap(wetBitmap, 0f, 0f, inProgressErasePaint)
+                    canvas.restore()
+                    canvas.restoreToCount(bgLayer)
+                } else {
+                    backgroundBitmap?.let { canvas.drawBitmap(it, 0f, 0f, bitmapFilterPaint) }
+                    canvas.save()
+                    canvas.clipRect(wetBounds)
+                    inProgressDisplayPaint.alpha = inProgressAlpha
+                    canvas.drawBitmap(wetBitmap, 0f, 0f, inProgressDisplayPaint)
+                    inProgressDisplayPaint.alpha = 255
+                    canvas.restore()
+                }
+            } else {
+                backgroundBitmap?.let { canvas.drawBitmap(it, 0f, 0f, bitmapFilterPaint) }
+            }
+        }
+
+        if (showForeground) {
+            if (current != null && inProgressErase && !inProgressBackground && !inProgressThirdLayer && wetBitmap != null && wetBounds != null) {
+                val inkLayer = canvas.saveLayer(boardBounds, null)
+                canvas.drawBitmap(unifiedBitmap, 0f, 0f, bitmapFilterPaint)
+                canvas.save()
+                canvas.clipRect(wetBounds)
+                canvas.drawBitmap(wetBitmap, 0f, 0f, inProgressErasePaint)
+                canvas.restore()
+                canvas.restoreToCount(inkLayer)
+            } else {
+                canvas.drawBitmap(unifiedBitmap, 0f, 0f, bitmapFilterPaint)
+                if (current != null && !inProgressBackground && !inProgressThirdLayer && wetBitmap != null && wetBounds != null) {
+                    canvas.save()
+                    canvas.clipRect(wetBounds)
+                    inProgressDisplayPaint.alpha = inProgressAlpha
+                    canvas.drawBitmap(wetBitmap, 0f, 0f, inProgressDisplayPaint)
+                    inProgressDisplayPaint.alpha = 255
+                    canvas.restore()
+                }
             }
         }
         drawNote(canvas, frame)
         val layer = canvas.save()
-        if (selectedPixels != null) {
+        if (hasSelection() && (selectedPixels != null || selectedBackgroundPixels != null || selectedThirdPixels != null)) {
             canvas.save()
             canvas.translate(selectionTranslateX, selectionTranslateY)
             canvas.rotate(selectionRotation, selectionCenterX, selectionCenterY)
             canvas.scale(selectionScale, selectionScale, selectionCenterX, selectionCenterY)
-            canvas.drawBitmap(selectedPixels!!, selectionPixelBounds.left, selectionPixelBounds.top, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
-            val selectionPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.rgb(35, 155, 235); style = Paint.Style.STROKE; strokeWidth = 3f
-                pathEffect = android.graphics.DashPathEffect(floatArrayOf(12f, 8f), 0f)
-            }
-            canvas.drawRect(selectionPixelBounds, selectionPaint)
+            // Preserve the original layer order while the selection floats.
+            selectedThirdPixels?.let { canvas.drawBitmap(it, selectionPixelBounds.left, selectionPixelBounds.top, selectionBitmapPaint) }
+            selectedBackgroundPixels?.let { canvas.drawBitmap(it, selectionPixelBounds.left, selectionPixelBounds.top, selectionBitmapPaint) }
+            selectedPixels?.let { canvas.drawBitmap(it, selectionPixelBounds.left, selectionPixelBounds.top, selectionBitmapPaint) }
+            canvas.drawRect(selectionPixelBounds, selectionOutlinePaint)
             canvas.restore()
         } else if (hasSelection()) {
             canvas.save()
@@ -4090,26 +6649,14 @@ class DrawingView(context: android.content.Context) : View(context) {
             canvas.scale(selectionScale, selectionScale, selectionCenterX, selectionCenterY)
             selectedStrokes.forEach { drawStroke(canvas, it) }
             val bounds = selectionBounds()
-            val selectionPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.rgb(35, 155, 235)
-                style = Paint.Style.STROKE
-                strokeWidth = 3f
-                pathEffect = android.graphics.DashPathEffect(floatArrayOf(12f, 8f), 0f)
-            }
-            canvas.drawRect(bounds, selectionPaint)
+            canvas.drawRect(bounds, selectionOutlinePaint)
             canvas.restore()
         }
         if (lassoEnabled && lassoPoints.size > 1) {
-            val path = Path().apply {
-                moveTo(lassoPoints[0].x, lassoPoints[0].y)
-                for (i in 1 until lassoPoints.size) lineTo(lassoPoints[i].x, lassoPoints[i].y)
-            }
-            canvas.drawPath(path, Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.rgb(35, 155, 235)
-                style = Paint.Style.STROKE
-                strokeWidth = 3f
-                pathEffect = android.graphics.DashPathEffect(floatArrayOf(10f, 7f), 0f)
-            })
+            lassoPath.reset()
+            lassoPath.moveTo(lassoPoints[0].x, lassoPoints[0].y)
+            for (i in 1 until lassoPoints.size) lassoPath.lineTo(lassoPoints[i].x, lassoPoints[i].y)
+            canvas.drawPath(lassoPath, lassoPaint)
         }
         canvas.restoreToCount(layer)
         canvas.restore()
@@ -4122,7 +6669,8 @@ class DrawingView(context: android.content.Context) : View(context) {
         lassoPoints.clear()
         selectedStrokes.clear()
         selectedPixels?.recycle(); selectedPixels = null
-        selectionOriginalBitmap?.recycle(); selectionOriginalBitmap = null
+        selectedBackgroundPixels?.recycle(); selectedBackgroundPixels = null
+        selectedThirdPixels?.recycle(); selectedThirdPixels = null
         selectionOriginals.clear()
         selectionFrameBackup = null
         selectionParts.clear()
@@ -4130,25 +6678,42 @@ class DrawingView(context: android.content.Context) : View(context) {
         selectionTranslateY = 0f
         selectionRotation = 0f
         selectionScale = 1f
-                invalidate()
+        invalidate()
     }
 
-    fun hasSelection(): Boolean = selectedPixels != null || selectedStrokes.isNotEmpty()
+    fun hasSelection(): Boolean = selectedPixels != null || selectedBackgroundPixels != null || selectedThirdPixels != null || selectedStrokes.isNotEmpty()
 
-    fun confirmSelection() {
-        val pixels = selectedPixels
-        if (pixels != null) {
-            val target = bitmapFor(frame)
-            val c = Canvas(target)
-            c.save()
-            c.translate(selectionTranslateX, selectionTranslateY)
-            c.rotate(selectionRotation, selectionCenterX, selectionCenterY)
-            c.scale(selectionScale, selectionScale, selectionCenterX, selectionCenterY)
-            c.drawBitmap(pixels, selectionPixelBounds.left, selectionPixelBounds.top, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
-            c.restore()
+    fun confirmSelection(copySource: Boolean = false) {
+        if (selectedPixels != null || selectedBackgroundPixels != null || selectedThirdPixels != null) {
+            val transformChanged = kotlin.math.abs(selectionTranslateX) > 0.01f ||
+                kotlin.math.abs(selectionTranslateY) > 0.01f ||
+                kotlin.math.abs(selectionRotation) > 0.01f ||
+                kotlin.math.abs(selectionScale - 1f) > 0.001f
+            fun applyLayerSelection(selection: Bitmap?, target: Bitmap?) {
+                if (selection == null || target == null) return
+                val targetCanvas = Canvas(target)
+                if (copySource) {
+                    val restorePaint = Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC) }
+                    targetCanvas.drawBitmap(selection, selectionPixelBounds.left, selectionPixelBounds.top, restorePaint)
+                    restorePaint.xfermode = null
+                }
+                if (!copySource || transformChanged) {
+                    targetCanvas.save()
+                    targetCanvas.translate(selectionTranslateX, selectionTranslateY)
+                    targetCanvas.rotate(selectionRotation, selectionCenterX, selectionCenterY)
+                    targetCanvas.scale(selectionScale, selectionScale, selectionCenterX, selectionCenterY)
+                    targetCanvas.drawBitmap(selection, selectionPixelBounds.left, selectionPixelBounds.top,
+                        Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+                    targetCanvas.restore()
+                }
+                if (!selection.isRecycled) selection.recycle()
+            }
+            applyLayerSelection(selectedThirdPixels, if (selectedThirdPixels != null) thirdBitmapFor(frame, true) else null)
+            applyLayerSelection(selectedBackgroundPixels, if (selectedBackgroundPixels != null) backgroundBitmapFor(frame, true) else null)
+            applyLayerSelection(selectedPixels, if (selectedPixels != null) bitmapFor(frame) else null)
             selectedPixels = null
-            pixels.recycle()
-            selectionOriginalBitmap?.recycle(); selectionOriginalBitmap = null
+            selectedBackgroundPixels = null
+            selectedThirdPixels = null
             resetPixelSelectionTransform()
             invalidate(); onChanged?.invoke(); onHistoryAction?.invoke()
             return
@@ -4196,12 +6761,21 @@ class DrawingView(context: android.content.Context) : View(context) {
     }
 
     fun cancelSelection() {
-        selectedPixels?.let { pixels ->
-            val original = bitmapFor(frame)
-            Canvas(original).drawBitmap(pixels, selectionPixelBounds.left, selectionPixelBounds.top, Paint(Paint.FILTER_BITMAP_FLAG))
-            pixels.recycle(); selectedPixels = null
+        fun restoreLayerSelection(selection: Bitmap?, target: Bitmap?) {
+            if (selection == null) return
+            if (target != null) {
+                val restorePaint = Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC) }
+                Canvas(target).drawBitmap(selection, selectionPixelBounds.left, selectionPixelBounds.top, restorePaint)
+                restorePaint.xfermode = null
+            }
+            if (!selection.isRecycled) selection.recycle()
         }
-        selectionOriginalBitmap?.recycle(); selectionOriginalBitmap = null
+        restoreLayerSelection(selectedThirdPixels, if (selectedThirdPixels != null) thirdBitmapFor(frame, true) else null)
+        restoreLayerSelection(selectedBackgroundPixels, if (selectedBackgroundPixels != null) backgroundBitmapFor(frame, true) else null)
+        restoreLayerSelection(selectedPixels, if (selectedPixels != null) bitmapFor(frame) else null)
+        selectedPixels = null
+        selectedBackgroundPixels = null
+        selectedThirdPixels = null
         resetPixelSelectionTransform()
         selectionFrameBackup?.let { backup -> frames[frame] = cloneStrokes(backup) }
         selectedStrokes.clear()
@@ -4215,7 +6789,7 @@ class DrawingView(context: android.content.Context) : View(context) {
         selectionTranslateY = 0f
         selectionRotation = 0f
         selectionScale = 1f
-                invalidate()
+        invalidate()
     }
 
     private fun resetPixelSelectionTransform() {
@@ -4248,7 +6822,9 @@ class DrawingView(context: android.content.Context) : View(context) {
         onLassoStateChanged?.invoke(false)
         if (lassoPoints.size < 3) { lassoPoints.clear(); releaseInProgressSurface(); invalidate(); return }
         bakeLegacyFrame(frame)
-        val source = bitmapFor(frame)
+        val foregroundSource = bitmapFor(frame)
+        val backgroundSource = backgroundBitmapFor(frame, false)
+        val thirdSource = thirdBitmapFor(frame, false)
         val bounds = RectF(
             (lassoPoints.minOf { it.x } - 2f).coerceAtLeast(0f),
             (lassoPoints.minOf { it.y } - 2f).coerceAtLeast(0f),
@@ -4259,32 +6835,48 @@ class DrawingView(context: android.content.Context) : View(context) {
         val right = bounds.right.toInt(); val bottom = bounds.bottom.toInt()
         if (right <= left || bottom <= top) { lassoPoints.clear(); releaseInProgressSurface(); invalidate(); return }
         releaseInProgressSurface()
-        val selection = Bitmap.createBitmap(right-left, bottom-top, Bitmap.Config.ARGB_8888)
         val maskPath = Path().apply {
             moveTo(lassoPoints[0].x-left, lassoPoints[0].y-top)
             for (i in 1 until lassoPoints.size) lineTo(lassoPoints[i].x-left, lassoPoints[i].y-top)
             close()
         }
-        val selectionCanvas = Canvas(selection)
-        selectionCanvas.save()
-        selectionCanvas.clipPath(maskPath)
-        selectionCanvas.drawBitmap(source, -left.toFloat(), -top.toFloat(), Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
-        selectionCanvas.restore()
-        if (selection.width == 0 || selection.height == 0 || !selectionHasPixels(selection)) {
-            selection.recycle(); lassoPoints.clear(); releaseInProgressSurface(); invalidate(); return
+        fun extractLayer(source: Bitmap?): Bitmap? {
+            if (source == null) return null
+            val crop = Bitmap.createBitmap(right-left, bottom-top, Bitmap.Config.ARGB_8888)
+            val cropCanvas = Canvas(crop)
+            cropCanvas.save()
+            cropCanvas.clipPath(maskPath)
+            cropCanvas.drawBitmap(source, -left.toFloat(), -top.toFloat(),
+                Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+            cropCanvas.restore()
+            if (!selectionHasPixels(crop)) { crop.recycle(); return null }
+            return crop
         }
-        val eraseCanvas = Canvas(source)
-        val clearPaint = Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR) }
-        eraseCanvas.save()
-        eraseCanvas.clipPath(Path().apply {
+        val foregroundSelection = extractLayer(foregroundSource)
+        val backgroundSelection = extractLayer(backgroundSource)
+        val thirdSelection = extractLayer(thirdSource)
+        if (foregroundSelection == null && backgroundSelection == null && thirdSelection == null) {
+            lassoPoints.clear(); releaseInProgressSurface(); invalidate(); return
+        }
+        val absoluteMaskPath = Path().apply {
             moveTo(lassoPoints[0].x, lassoPoints[0].y)
             for (i in 1 until lassoPoints.size) lineTo(lassoPoints[i].x, lassoPoints[i].y)
             close()
-        })
-        eraseCanvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
-        eraseCanvas.restore()
-        clearPaint.xfermode = null
-        selectedPixels = selection
+        }
+        fun clearSelectedArea(source: Bitmap?) {
+            if (source == null) return
+            val eraseCanvas = Canvas(source)
+            eraseCanvas.save()
+            eraseCanvas.clipPath(absoluteMaskPath)
+            eraseCanvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+            eraseCanvas.restore()
+        }
+        clearSelectedArea(foregroundSource)
+        clearSelectedArea(backgroundSource)
+        clearSelectedArea(thirdSource)
+        selectedPixels = foregroundSelection
+        selectedBackgroundPixels = backgroundSelection
+        selectedThirdPixels = thirdSelection
         releaseInProgressSurface()
         selectionPixelBounds = RectF(left.toFloat(), top.toFloat(), right.toFloat(), bottom.toFloat())
         selectionCenterX = selectionPixelBounds.centerX(); selectionCenterY = selectionPixelBounds.centerY()
@@ -4497,16 +7089,197 @@ class DrawingView(context: android.content.Context) : View(context) {
         previousPoint?.let { canvas.drawCircle(it.x, it.y, previousWidth * 0.5f, fillPaint) }
     }
 
+    private fun isStylusTool(toolType: Int): Boolean =
+        toolType == MotionEvent.TOOL_TYPE_STYLUS || toolType == MotionEvent.TOOL_TYPE_ERASER
+
+    private fun beginStylusStroke(
+        event: MotionEvent,
+        pointerIndex: Int,
+        left: Float,
+        top: Float,
+        boardScale: Float
+    ): Boolean {
+        if (pointerIndex !in 0 until event.pointerCount || !isStylusTool(event.getToolType(pointerIndex))) return false
+        val point = viewToDrawingPoint(event.getX(pointerIndex), event.getY(pointerIndex), left, top, boardScale)
+        if (point.x !in 0f..1920f || point.y !in 0f..1080f) return false
+
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) requestUnbufferedDispatch(event)
+        parent?.requestDisallowInterceptTouchEvent(true)
+        activeStylusPointerId = event.getPointerId(pointerIndex)
+
+        val eraseStroke = eraser || backgroundEraser || thirdEraser || event.getToolType(pointerIndex) == MotionEvent.TOOL_TYPE_ERASER
+        inProgressThirdLayer = thirdPencil || thirdEraser
+        inProgressBackground = backgroundPencil || backgroundEraser
+        val activeSettings = activeSettings()
+        if (!eraseStroke) onColorUsed?.invoke(activeSettings.color)
+        val strokeColor = Color.argb(
+            activeSettings.opacity,
+            Color.red(activeSettings.color),
+            Color.green(activeSettings.color),
+            Color.blue(activeSettings.color)
+        )
+        val pressure = event.getPressure(pointerIndex).coerceIn(0.05f, 1f)
+        val initialWidth = if (pressureSensitivity) {
+            activeSettings.size * (0.18f + pressure * pressure * 1.12f)
+        } else activeSettings.size
+        val stroke = Stroke(mutableListOf(point), mutableListOf(initialWidth), strokeColor, eraseStroke)
+        val activeLayer = if (inProgressThirdLayer) 2 else if (inProgressBackground) 1 else 0
+        inProgressSelectionMask = pixelSelectionMasks[activeLayer]
+        current = stroke
+        beginInProgressStroke(point, initialWidth, stroke)
+        applyInProgressSelectionMask()
+        invalidate()
+        return true
+    }
+
+    fun isStrokeInProgress(): Boolean = current != null
+
+    private fun finishStylusStroke() {
+        val completed = current
+        if (completed != null) {
+            val targetLayer = if (inProgressThirdLayer) 2 else if (inProgressBackground) 1 else 0
+            val targetBitmap = when (targetLayer) { 2 -> thirdBitmapFor(frame, true)!!; 1 -> backgroundBitmapFor(frame, true)!!; else -> bitmapFor(frame) }
+            // Keep the exact pixels before and after the committed stroke.
+            // The two small regions are compressed asynchronously off the UI thread.
+            val bounds = inProgressBounds
+            if (bounds != null) {
+                val left = kotlin.math.floor(bounds.left).toInt().coerceIn(0, targetBitmap.width)
+                val top = kotlin.math.floor(bounds.top).toInt().coerceIn(0, targetBitmap.height)
+                val right = kotlin.math.ceil(bounds.right).toInt().coerceIn(0, targetBitmap.width)
+                val bottom = kotlin.math.ceil(bounds.bottom).toInt().coerceIn(0, targetBitmap.height)
+                if (right > left && bottom > top) {
+                    val patchWidth = right - left
+                    val patchHeight = bottom - top
+                    val beforeBitmap = Bitmap.createBitmap(targetBitmap, left, top, patchWidth, patchHeight)
+                    try {
+                        commitInProgressBitmap(targetBitmap)
+                        val afterBitmap = Bitmap.createBitmap(targetBitmap, left, top, patchWidth, patchHeight)
+                        val historyPatch = StrokeHistoryPatch(
+                            frame, targetLayer, left, top, beforeBitmap, afterBitmap
+                        )
+                        val callback = onStrokeCommitted
+                        if (callback != null) callback(historyPatch) else {
+                            beforeBitmap.recycle()
+                            afterBitmap.recycle()
+                        }
+                    } catch (error: Exception) {
+                        if (!beforeBitmap.isRecycled) beforeBitmap.recycle()
+                        throw error
+                    }
+                } else {
+                    commitInProgressBitmap(targetBitmap)
+                }
+            } else {
+                commitInProgressBitmap(targetBitmap)
+            }
+            clearInProgressDirtyRegion()
+            frames.remove(frame)
+        }
+        current = null
+        inProgressBackground = false
+        activeStylusPointerId = MotionEvent.INVALID_POINTER_ID
+        invalidate()
+        parent?.requestDisallowInterceptTouchEvent(false)
+        if (completed != null) onChanged?.invoke()
+    }
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (playbackPreviewActive) return true
         val actionIndex = event.actionIndex.coerceIn(0, event.pointerCount - 1)
-        val tool = event.getToolType(actionIndex)
-        val stylus = tool == MotionEvent.TOOL_TYPE_STYLUS || tool == MotionEvent.TOOL_TYPE_ERASER
+        val actionTool = event.getToolType(actionIndex)
+        // Never assume pointer index 0 is the S Pen. Android can reorder pointer indices
+        // between events; the pointer ID is the stable identity for the active stylus.
+        val stylusPointerIndex = (0 until event.pointerCount).firstOrNull {
+            isStylusTool(event.getToolType(it))
+        } ?: -1
+        val hasStylusPointer = stylusPointerIndex >= 0
 
         val boardScale = min((width * 0.94f) / 16f, (height * 0.90f) / 9f)
         val boardW = 16f * boardScale
         val boardH = 9f * boardScale
         val left = (width - boardW) / 2f
         val top = (height - boardH) / 2f
+
+        if (referenceTransformActive) {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    referenceTransformLastX = event.x; referenceTransformLastY = event.y
+                    referenceTransformLastSpan = 0f
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                    return true
+                }
+                MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_MOVE -> {
+                    if (event.pointerCount >= 2) {
+                        val p0 = viewToDrawingPoint(event.getX(0), event.getY(0), left, top, boardScale)
+                        val p1 = viewToDrawingPoint(event.getX(1), event.getY(1), left, top, boardScale)
+                        val cx = (p0.x+p1.x)/2f; val cy = (p0.y+p1.y)/2f
+                        val dx = p1.x-p0.x; val dy = p1.y-p0.y
+                        val span = kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
+                        val angle = Math.toDegrees(kotlin.math.atan2(dy.toDouble(), dx.toDouble())).toFloat()
+                        if (referenceTransformLastSpan > 0f && span > 0f) {
+                            referenceImageTransformScaleByFrame[frame] = ((referenceImageTransformScaleByFrame[frame] ?: 1f)*span/referenceTransformLastSpan).coerceIn(0.1f,8f)
+                            var da = angle-referenceTransformLastAngle
+                            while (da > 180f) da -= 360f
+                            while (da < -180f) da += 360f
+                            referenceImageTransformRotationByFrame[frame] = (referenceImageTransformRotationByFrame[frame] ?: 0f)+da
+                            referenceImageTransformXByFrame[frame] = (referenceImageTransformXByFrame[frame] ?: 0f)+cx-referenceTransformLastX
+                            referenceImageTransformYByFrame[frame] = (referenceImageTransformYByFrame[frame] ?: 0f)+cy-referenceTransformLastY
+                        }
+                        referenceTransformLastX=cx; referenceTransformLastY=cy
+                        referenceTransformLastSpan=span; referenceTransformLastAngle=angle
+                    } else if (event.actionMasked == MotionEvent.ACTION_MOVE) {
+                        val point=viewToDrawingPoint(event.x,event.y,left,top,boardScale)
+                        val prev=viewToDrawingPoint(referenceTransformLastX,referenceTransformLastY,left,top,boardScale)
+                        referenceImageTransformXByFrame[frame]=(referenceImageTransformXByFrame[frame] ?: 0f)+point.x-prev.x
+                        referenceImageTransformYByFrame[frame]=(referenceImageTransformYByFrame[frame] ?: 0f)+point.y-prev.y
+                        referenceTransformLastX=event.x; referenceTransformLastY=event.y
+                    }
+                    invalidate(); return true
+                }
+                MotionEvent.ACTION_POINTER_UP -> {
+                    referenceTransformLastSpan=0f
+                    val remaining=if(event.actionIndex==0) 1 else 0
+                    if(remaining<event.pointerCount){referenceTransformLastX=event.getX(remaining);referenceTransformLastY=event.getY(remaining)}
+                    return true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    referenceTransformLastSpan=0f
+                    parent?.requestDisallowInterceptTouchEvent(false); return true
+                }
+            }
+            return true
+        }
+
+        if (eyedropperTouchInProgress) {
+            if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
+                eyedropperTouchInProgress = false
+                parent?.requestDisallowInterceptTouchEvent(false)
+            }
+            return true
+        }
+
+        if (eyedropperActive) {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    val point = viewToDrawingPoint(event.x, event.y, left, top, boardScale)
+                    if (pickColorAt(point)) {
+                        parent?.requestDisallowInterceptTouchEvent(false)
+                    }
+                    return true
+                }
+                MotionEvent.ACTION_MOVE -> return true
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    parent?.requestDisallowInterceptTouchEvent(false)
+                    return true
+                }
+            }
+            return true
+        }
+
+        if (event.actionMasked == MotionEvent.ACTION_CANCEL && current != null) {
+            finishStylusStroke()
+            return true
+        }
 
         if (lassoEnabled || hasSelection()) {
             when (event.actionMasked) {
@@ -4571,29 +7344,51 @@ class DrawingView(context: android.content.Context) : View(context) {
             }
         }
 
-        if (!stylus) {
+        if (!hasStylusPointer) {
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-            current = null
+                    current = null
                     lastFingerX = event.x
                     lastFingerY = event.y
+                    fingerTapStartX = event.x
+                    fingerTapStartY = event.y
+                    fingerTapStartTime = SystemClock.uptimeMillis()
                     previousSpan = 0f
                     return true
                 }
                 MotionEvent.ACTION_POINTER_DOWN -> {
-                    if (event.pointerCount >= 2) {
+                    if (event.pointerCount == 2) {
+                        fingerTapStartTime = 0L
+                        previousTapSide = 0
+                        previousTapTime = 0L
+                        twoFingerTapStartTime = SystemClock.uptimeMillis()
+                        twoFingerTapStartX = (event.getX(0) + event.getX(1)) * 0.5f
+                        twoFingerTapStartY = (event.getY(0) + event.getY(1)) * 0.5f
+                        twoFingerTapCandidate = true
                         parent?.requestDisallowInterceptTouchEvent(true)
                         previousSpan = 0f
                         updateTwoFingerTransform(event)
+                    } else {
+                        twoFingerTapCandidate = false
                     }
                     return true
                 }
                 MotionEvent.ACTION_MOVE -> {
                     if (event.pointerCount >= 2) {
+                        if (twoFingerTapCandidate) {
+                            val cx = (event.getX(0) + event.getX(1)) * 0.5f
+                            val cy = (event.getY(0) + event.getY(1)) * 0.5f
+                            val limit = 18f * resources.displayMetrics.density
+                            if (kotlin.math.hypot((cx-twoFingerTapStartX).toDouble(), (cy-twoFingerTapStartY).toDouble()) > limit) {
+                                twoFingerTapCandidate = false
+                            }
+                        }
                         updateTwoFingerTransform(event)
                     } else {
-                        viewportPanX += event.x - lastFingerX
-                        viewportPanY += event.y - lastFingerY
+                        val panDeltaX = event.x - lastFingerX
+                        val panDeltaY = event.y - lastFingerY
+                        viewportPanX += panDeltaX
+                        viewportPanY += panDeltaY
                         lastFingerX = event.x
                         lastFingerY = event.y
                         invalidate()
@@ -4601,6 +7396,16 @@ class DrawingView(context: android.content.Context) : View(context) {
                     return true
                 }
                 MotionEvent.ACTION_POINTER_UP -> {
+                    if (event.pointerCount == 2 && twoFingerTapCandidate) {
+                        val elapsed = SystemClock.uptimeMillis() - twoFingerTapStartTime
+                        val remainingIndex = if (event.actionIndex == 0) 1 else 0
+                        val rx = event.getX(remainingIndex)
+                        val ry = event.getY(remainingIndex)
+                        val limit = 18f * resources.displayMetrics.density
+                        if (kotlin.math.hypot((rx-twoFingerTapStartX).toDouble(), (ry-twoFingerTapStartY).toDouble()) > limit || elapsed !in 1L..280L) {
+                            twoFingerTapCandidate = false
+                        }
+                    } else if (event.pointerCount > 2) twoFingerTapCandidate = false
                     previousSpan = 0f
                     val remaining = if (event.actionIndex == 0) 1 else 0
                     if (remaining < event.pointerCount) {
@@ -4609,8 +7414,52 @@ class DrawingView(context: android.content.Context) : View(context) {
                     }
                     return true
                 }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                MotionEvent.ACTION_UP -> {
                     previousSpan = 0f
+                    if (twoFingerTapCandidate) {
+                        val now = SystemClock.uptimeMillis()
+                        val elapsed = now - twoFingerTapStartTime
+                        val dx = event.x - twoFingerTapStartX
+                        val dy = event.y - twoFingerTapStartY
+                        val limit = 18f * resources.displayMetrics.density
+                        if (elapsed in 1L..350L && kotlin.math.hypot(dx.toDouble(), dy.toDouble()) <= limit) {
+                            if (previousTwoFingerTapTime > 0L && now - previousTwoFingerTapTime in 1L..450L) {
+                                onFullscreenGesture?.invoke()
+                                previousTwoFingerTapTime = 0L
+                            } else previousTwoFingerTapTime = now
+                        } else previousTwoFingerTapTime = 0L
+                    }
+                    twoFingerTapCandidate = false
+                    val dx = event.x - fingerTapStartX
+                    val dy = event.y - fingerTapStartY
+                    val elapsed = SystemClock.uptimeMillis() - fingerTapStartTime
+                    val isTap = abs(dx) <= 24f * resources.displayMetrics.density &&
+                        abs(dy) <= 24f * resources.displayMetrics.density &&
+                        elapsed in 1L..250L
+                    if (isTap) {
+                        val side = if (fingerTapStartX < width / 2f) -1 else 1
+                        val now = SystemClock.uptimeMillis()
+                        if (side == previousTapSide && now - previousTapTime in 1L..350L) {
+                            if (side < 0) onUndoGesture?.invoke() else onRedoGesture?.invoke()
+                            previousTapSide = 0
+                            previousTapTime = 0L
+                        } else {
+                            previousTapSide = side
+                            previousTapTime = now
+                        }
+                    } else {
+                        previousTapSide = 0
+                        previousTapTime = 0L
+                    }
+                    parent?.requestDisallowInterceptTouchEvent(false)
+                    return true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    previousSpan = 0f
+                    twoFingerTapCandidate = false
+                    previousTwoFingerTapTime = 0L
+                    previousTapSide = 0
+                    previousTapTime = 0L
                     parent?.requestDisallowInterceptTouchEvent(false)
                     return true
                 }
@@ -4620,98 +7469,195 @@ class DrawingView(context: android.content.Context) : View(context) {
 
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                val point = viewToDrawingPoint(event.x, event.y, left, top, boardScale)
-                if (point.x !in 0f..1920f || point.y !in 0f..1080f) return true
-                // Ask Android for unbuffered stylus delivery while inking. Historical
-                // samples are still consumed below as a safety net for batched devices.
-                requestUnbufferedDispatch(event)
-                parent?.requestDisallowInterceptTouchEvent(true)
-                val eraseStroke = eraser || tool == MotionEvent.TOOL_TYPE_ERASER
-                if (!eraseStroke) onColorUsed?.invoke(color)
-                val strokeColor = Color.argb(
-                    brushOpacity,
-                    Color.red(color),
-                    Color.green(color),
-                    Color.blue(color)
-                )
-                val initialPressure = event.pressure.coerceIn(0.05f, 1f)
-                val initialWidth = if (pressureSensitivity) activeBrushSize() * (0.18f + initialPressure * initialPressure * 1.12f) else activeBrushSize()
-                val stroke = Stroke(mutableListOf(point), mutableListOf(initialWidth), strokeColor, eraseStroke)
-                current = stroke
-                beginInProgressStroke(point, initialWidth, stroke)
-                invalidate()
+                if (hasStylusPointer) beginStylusStroke(event, stylusPointerIndex, left, top, boardScale)
+                return true
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                // The S Pen may be introduced after a finger/palm contact. Start it from
+                // the action pointer, not from pointer index zero.
+                if (isStylusTool(actionTool)) beginStylusStroke(event, actionIndex, left, top, boardScale)
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
+                val pointerIndex = if (activeStylusPointerId != MotionEvent.INVALID_POINTER_ID) {
+                    event.findPointerIndex(activeStylusPointerId)
+                } else {
+                    stylusPointerIndex
+                }
+                if (pointerIndex < 0 || !isStylusTool(event.getToolType(pointerIndex))) return true
                 val stroke = current ?: return true
-                for (pointer in 0 until event.pointerCount) {
-                    val pointerTool = event.getToolType(pointer)
-                    if (pointerTool != MotionEvent.TOOL_TYPE_STYLUS && pointerTool != MotionEvent.TOOL_TYPE_ERASER) continue
-                    fun appendSample(x: Float, y: Float, rawPressure: Float) {
-                        val pressure = rawPressure.coerceIn(0.05f, 1f)
-                        val point = viewToDrawingPoint(x, y, left, top, boardScale)
-                        if (point.x in 0f..1920f && point.y in 0f..1080f) {
-                            val prior = stroke.points.lastOrNull()
-                            val distance = if (prior == null) 999f else kotlin.math.hypot((point.x - prior.x).toDouble(), (point.y - prior.y).toDouble()).toFloat()
-                            if (distance >= 0.65f) {
-                                val pressureFactor = if (pressureSensitivity) {
-                                    val curved = pressure * pressure
-                                    0.18f + curved * 1.12f
-                                } else 1f
-                                val nextWidth = (activeBrushSize() * pressureFactor).coerceAtLeast(0.5f)
-                                stroke.points.add(point)
-                                stroke.widths.add(nextWidth)
-                                appendInProgressSample(point, nextWidth)
-                            }
+
+                fun appendSample(x: Float, y: Float, rawPressure: Float) {
+                    val pressure = rawPressure.coerceIn(0.05f, 1f)
+                    val point = viewToDrawingPoint(x, y, left, top, boardScale)
+                    if (point.x in 0f..1920f && point.y in 0f..1080f) {
+                        val prior = stroke.points.lastOrNull()
+                        val distance = if (prior == null) 999f else kotlin.math.hypot(
+                            (point.x - prior.x).toDouble(), (point.y - prior.y).toDouble()
+                        ).toFloat()
+                        if (distance >= 0.65f) {
+                            val pressureFactor = if (pressureSensitivity) {
+                                val curved = pressure * pressure
+                                0.18f + curved * 1.12f
+                            } else 1f
+                            val nextWidth = (activeBrushSize() * pressureFactor).coerceAtLeast(0.5f)
+                            stroke.points.add(point)
+                            stroke.widths.add(nextWidth)
+                            appendInProgressSample(point, nextWidth)
                         }
                     }
-                    for (history in 0 until event.historySize) {
-                        appendSample(
-                            event.getHistoricalX(pointer, history),
-                            event.getHistoricalY(pointer, history),
-                            event.getHistoricalPressure(pointer, history)
-                        )
-                    }
-                    appendSample(event.getX(pointer), event.getY(pointer), event.getPressure(pointer))
                 }
+
+                // MotionEvent batches are chronological: consume all earlier samples
+                // before the current coordinates for this exact stylus pointer ID.
+                for (history in 0 until event.historySize) {
+                    appendSample(
+                        event.getHistoricalX(pointerIndex, history),
+                        event.getHistoricalY(pointerIndex, history),
+                        event.getHistoricalPressure(pointerIndex, history)
+                    )
+                }
+                appendSample(
+                    event.getX(pointerIndex),
+                    event.getY(pointerIndex),
+                    event.getPressure(pointerIndex)
+                )
                 postInvalidateOnAnimation()
                 return true
             }
+            MotionEvent.ACTION_POINTER_UP -> {
+                // A finger/palm leaving must not finish the pen stroke. Only finish when
+                // the pointer being lifted is the active S Pen.
+                if (isStylusTool(actionTool) &&
+                    event.getPointerId(actionIndex) == activeStylusPointerId) {
+                    finishStylusStroke()
+                    // If a finger/palm remains on the screen, resume panning from its
+                    // current location rather than from a stale pre-ink coordinate.
+                    val remainingFinger = (0 until event.pointerCount).firstOrNull {
+                        it != actionIndex && !isStylusTool(event.getToolType(it))
+                    }
+                    if (remainingFinger != null) {
+                        lastFingerX = event.getX(remainingFinger)
+                        lastFingerY = event.getY(remainingFinger)
+                        previousSpan = 0f
+                    }
+                }
+                return true
+            }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                val completed = current
-                if (completed != null) {
-                    val targetBitmap = bitmapFor(frame)
-                    // Commit the exact bitmap used for the live preview.
-                    // Re-rasterizing the point list here caused a visible shape/width jump
-                    // and a long pause on dense stylus strokes.
-                    commitInProgressBitmap(targetBitmap)
-                    clearInProgressDirtyRegion()
-                    frames.remove(frame)
-                                    }
-        current = null
-                invalidate()
-                parent?.requestDisallowInterceptTouchEvent(false)
-                onChanged?.invoke()
-                onHistoryAction?.invoke()
+                finishStylusStroke()
                 return true
             }
         }
         return true
     }
 
+    private fun applyStoredPatchImage(patch: StoredStrokeHistoryPatch, file: File) {
+        val target = when (patch.layer) { 2 -> thirdBitmapFor(patch.frame, true)!!; 1 -> backgroundBitmapFor(patch.frame, true)!!; else -> bitmapFor(patch.frame) }
+        val image = BitmapFactory.decodeFile(file.absolutePath)
+            ?: throw IllegalStateException("No se pudo recuperar un trazo del historial")
+        val paint = Paint().apply {
+            xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.SRC)
+        }
+        try {
+            Canvas(target).drawBitmap(image, patch.left.toFloat(), patch.top.toFloat(), paint)
+        } finally {
+            paint.xfermode = null
+            image.recycle()
+        }
+    }
+
+    fun applyHistoryPatch(patch: StoredStrokeHistoryPatch, useAfter: Boolean) {
+        applyStoredPatchImage(patch, if (useAfter) patch.afterFile else patch.beforeFile)
+        if (patch.layer == 2) { if (patch.frame != frame) spillThirdFrameBitmap(patch.frame) }
+        else if (patch.layer == 1) { if (patch.frame != frame) spillBackgroundFrameBitmap(patch.frame) }
+        else if (patch.frame != frame) {
+            spillFrameBitmap(patch.frame)
+        }
+        invalidatePlaybackPreview(patch.frame)
+        invalidate()
+    }
+
+    fun applyHistoryPatches(patches: List<StoredStrokeHistoryPatch>) {
+        if (patches.isEmpty()) return
+        patches.groupBy { it.frame }.forEach { (frameIndex, framePatches) ->
+            val foregroundPatches = framePatches.filter { it.layer == 0 }
+            if (foregroundPatches.isNotEmpty()) {
+                val target = bitmapFor(frameIndex)
+                val paint = Paint().apply {
+                    xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.SRC)
+                }
+                foregroundPatches.forEach { patch ->
+                    val image = BitmapFactory.decodeFile(patch.afterFile.absolutePath)
+                        ?: throw IllegalStateException("No se pudo recuperar un trazo del historial")
+                    try {
+                        Canvas(target).drawBitmap(image, patch.left.toFloat(), patch.top.toFloat(), paint)
+                    } finally {
+                        image.recycle()
+                    }
+                }
+                paint.xfermode = null
+                if (frameIndex != frame) spillFrameBitmap(frameIndex)
+            }
+
+            val thirdPatches = framePatches.filter { it.layer == 2 }
+            if (thirdPatches.isNotEmpty()) {
+                val target = thirdBitmapFor(frameIndex, true)!!
+                val paint = Paint().apply { xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.SRC) }
+                thirdPatches.forEach { patch ->
+                    val image = BitmapFactory.decodeFile(patch.afterFile.absolutePath) ?: throw IllegalStateException("No se pudo recuperar un trazo de la tercera capa")
+                    try { Canvas(target).drawBitmap(image, patch.left.toFloat(), patch.top.toFloat(), paint) } finally { image.recycle() }
+                }
+                paint.xfermode = null
+                if (frameIndex != frame) spillThirdFrameBitmap(frameIndex)
+            }
+            val backgroundPatches = framePatches.filter { it.layer == 1 }
+            if (backgroundPatches.isNotEmpty()) {
+                val target = backgroundBitmapFor(frameIndex, createIfMissing = true)!!
+                val paint = Paint().apply {
+                    xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.SRC)
+                }
+                backgroundPatches.forEach { patch ->
+                    val image = BitmapFactory.decodeFile(patch.afterFile.absolutePath)
+                        ?: throw IllegalStateException("No se pudo recuperar un trazo del historial de fondo")
+                    try {
+                        Canvas(target).drawBitmap(image, patch.left.toFloat(), patch.top.toFloat(), paint)
+                    } finally {
+                        image.recycle()
+                    }
+                }
+                paint.xfermode = null
+                if (frameIndex != frame) spillBackgroundFrameBitmap(frameIndex)
+            }
+        }
+        clearPlaybackPreviews()
+        invalidate()
+    }
+
     fun toJson(includeBitmapData: Boolean = true): JSONObject {
         val root = JSONObject()
-        root.put("brushSize", brush.toDouble())
-        root.put("eraserSize", eraserBrush.toDouble())
-        root.put("hue", hue.toDouble()); root.put("saturation", saturation.toDouble()); root.put("value", value.toDouble())
-        root.put("brushColor", color)
-        root.put("brushOpacity", brushOpacity)
+        root.put("brushSize", pencilSettings.size.toDouble())
+        root.put("eraserSize", eraserSettings.size.toDouble())
+        val legacyHsv = FloatArray(3)
+        Color.colorToHSV(pencilSettings.color, legacyHsv)
+        root.put("hue", legacyHsv[0].toDouble()); root.put("saturation", legacyHsv[1].toDouble()); root.put("value", legacyHsv[2].toDouble())
+        root.put("brushColor", pencilSettings.color)
+        root.put("brushOpacity", pencilSettings.opacity)
         root.put("pressureSensitivity", pressureSensitivity)
+        root.put("toolSettings", toolSettingsSnapshot())
+        root.put("paperColor", paperColor)
         val frameArray = JSONArray()
-        val indices = (frameBitmaps.keys + frameBitmapFiles.keys + frames.keys + notes.keys + importedImages.keys).toSet().sorted()
+        val indices = (frameBitmaps.keys + frameBitmapFiles.keys + frames.keys + notes.keys + importedImages.keys +
+            backgroundFrameBitmaps.keys + backgroundFrameBitmapFiles.keys + thirdFrameBitmaps.keys + thirdFrameBitmapFiles.keys + thirdVisibleByFrame.keys + referenceFrameBitmaps.keys +
+            referenceFrameBitmapFiles.keys + referenceCollageBaseBitmaps.keys + referenceCollageBaseFiles.keys + referenceImageVisibleByFrame.keys + referenceImageOpacityByFrame.keys +
+            foregroundVisibleByFrame.keys + backgroundVisibleByFrame.keys + framePaperColors.keys).toSet().sorted()
         indices.forEach { index ->
             val frameObject = JSONObject()
             frameObject.put("index", index)
+            frameObject.put("paperColor", canvasPaperColor(index))
+            frameObject.put("foregroundVisible", foregroundVisibleByFrame[index] ?: true)
+            frameObject.put("backgroundVisible", backgroundVisibleByFrame[index] ?: true)
+            frameObject.put("thirdVisible", thirdVisibleByFrame[index] ?: true)
             bakeLegacyFrame(index)
 
             if (includeBitmapData) {
@@ -4719,28 +7665,108 @@ class DrawingView(context: android.content.Context) : View(context) {
                 val storedFile = frameBitmapFiles[index]
                 val pngBytes = when {
                     resident != null && !resident.isRecycled -> java.io.ByteArrayOutputStream().use { out ->
-                        if (!resident.compress(Bitmap.CompressFormat.PNG, 100, out)) throw java.io.IOException("No se pudo guardar el plano ${index + 1}")
+                        if (!resident.compress(Bitmap.CompressFormat.PNG, 100, out)) throw java.io.IOException("No se pudo guardar el plano " + (index + 1))
                         out.toByteArray()
                     }
                     storedFile != null && storedFile.isFile && storedFile.length() > 0L -> storedFile.readBytes()
                     else -> {
                         val bitmap = bitmapFor(index)
                         java.io.ByteArrayOutputStream().use { out ->
-                            if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) throw java.io.IOException("No se pudo guardar el plano ${index + 1}")
+                            if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) throw java.io.IOException("No se pudo guardar el plano " + (index + 1))
                             out.toByteArray()
                         }.also { if (index != frame) spillFrameBitmap(index) }
                     }
                 }
                 frameObject.put("bitmap", Base64.encodeToString(pngBytes, Base64.NO_WRAP))
             } else {
-                frameObject.put("bitmapEntry", "frames/frame_${index}.png")
+                frameObject.put("bitmapEntry", "frames/frame_" + index + ".png")
             }
+
+            val backgroundResident = backgroundFrameBitmaps[index]
+            val backgroundStored = backgroundFrameBitmapFiles[index]
+            val hasBackground = (backgroundResident != null && !backgroundResident.isRecycled) ||
+                (backgroundStored != null && backgroundStored.isFile && backgroundStored.length() > 0L)
+            if (hasBackground) {
+                if (includeBitmapData) {
+                    val backgroundBytes = when {
+                        backgroundResident != null && !backgroundResident.isRecycled ->
+                            java.io.ByteArrayOutputStream().use { out ->
+                                if (!backgroundResident.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                                    throw java.io.IOException("No se pudo guardar el fondo del plano " + (index + 1))
+                                }
+                                out.toByteArray()
+                            }
+                        backgroundStored != null -> backgroundStored.readBytes()
+                        else -> ByteArray(0)
+                    }
+                    frameObject.put("backgroundBitmap", Base64.encodeToString(backgroundBytes, Base64.NO_WRAP))
+                } else {
+                    frameObject.put("backgroundBitmapEntry", "background/frame_" + index + ".png")
+                }
+            }
+
+            val thirdResident = thirdFrameBitmaps[index]?.takeIf { !it.isRecycled }
+            val thirdStored = thirdFrameBitmapFiles[index]
+            val hasThird = thirdResident != null || (thirdStored != null && thirdStored.isFile && thirdStored.length() > 0L)
+            if (hasThird) {
+                if (includeBitmapData) {
+                    val bytes = if (thirdResident != null) java.io.ByteArrayOutputStream().use { out -> thirdResident.compress(Bitmap.CompressFormat.PNG, 100, out); out.toByteArray() } else thirdStored!!.readBytes()
+                    frameObject.put("thirdLayerBitmap", Base64.encodeToString(bytes, Base64.NO_WRAP))
+                } else frameObject.put("thirdLayerBitmapEntry", "third_layer/frame_" + index + ".png")
+            }
+            val referenceResident = referenceFrameBitmaps[index]?.takeIf { !it.isRecycled }
+            val referenceStored = referenceFrameBitmapFiles[index]
+            val hasReference = referenceResident != null ||
+                (referenceStored != null && referenceStored.isFile && referenceStored.length() > 0L)
+            val collageBase = collageBaseFor(index, false)
+            val collageBaseStored = referenceCollageBaseFiles[index]
+            val hasCollageBase = collageBase != null || (collageBaseStored != null && collageBaseStored.isFile && collageBaseStored.length() > 0L)
+            if (hasCollageBase) {
+                if (includeBitmapData) {
+                    val baseBytes = if (collageBase != null) java.io.ByteArrayOutputStream().use { out ->
+                        if (!collageBase.compress(Bitmap.CompressFormat.PNG, 100, out)) throw java.io.IOException("No se pudo guardar el collage")
+                        out.toByteArray()
+                    } else collageBaseStored!!.readBytes()
+                    frameObject.put("referenceCollageBase", Base64.encodeToString(baseBytes, Base64.NO_WRAP))
+                } else frameObject.put("referenceCollageBaseEntry", "reference_collage/frame_" + index + ".png")
+            }
+            if (hasReference || hasCollageBase) {
+                frameObject.put("referenceImageVisible", referenceImageVisibleByFrame[index] ?: true)
+                frameObject.put("referenceImageOpacity", (referenceImageOpacityByFrame[index] ?: 100).coerceIn(0, 100))
+            }
+            if (hasReference) {
+                frameObject.put("referenceTransformX", referenceImageTransformXByFrame[index] ?: 0f)
+                frameObject.put("referenceTransformY", referenceImageTransformYByFrame[index] ?: 0f)
+                frameObject.put("referenceTransformScale", referenceImageTransformScaleByFrame[index] ?: 1f)
+                frameObject.put("referenceTransformRotation", referenceImageTransformRotationByFrame[index] ?: 0f)
+                if (includeBitmapData) {
+                    val referenceBytes = when {
+                        referenceResident != null -> java.io.ByteArrayOutputStream().use { out ->
+                            if (!referenceResident.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                                throw java.io.IOException("No se pudo guardar la imagen de referencia del plano " + (index + 1))
+                            }
+                            out.toByteArray()
+                        }
+                        referenceStored != null -> referenceStored.readBytes()
+                        else -> throw java.io.IOException("No se pudo recuperar la imagen de referencia del plano " + (index + 1))
+                    }
+                    frameObject.put("referenceImage", Base64.encodeToString(referenceBytes, Base64.NO_WRAP))
+                } else {
+                    frameObject.put("referenceImageEntry", "reference/frame_" + index + ".png")
+                }
+            }
+
             val noteArray = JSONArray()
             notes[index]?.firstOrNull()?.let { noteArray.put(it) }
             frameObject.put("notes", noteArray)
             noteColors[index]?.let { frameObject.put("noteColor", it) }
             frameArray.put(frameObject)
-            if (!includeBitmapData && index != frame) spillFrameBitmap(index)
+            if (!includeBitmapData && index != frame) {
+                spillFrameBitmap(index)
+                spillBackgroundFrameBitmap(index)
+                spillReferenceImage(index)
+                spillCollageBase(index)
+            }
         }
         root.put("frames", frameArray)
         bitmapFor(frame)
@@ -4748,53 +7774,182 @@ class DrawingView(context: android.content.Context) : View(context) {
     }
 
     fun writeFramePngEntries(zip: ZipOutputStream) {
-        val indices = (frameBitmaps.keys + frameBitmapFiles.keys + frames.keys + notes.keys + importedImages.keys).toSet().sorted()
+        val indices = (frameBitmaps.keys + frameBitmapFiles.keys + frames.keys + notes.keys + importedImages.keys +
+            backgroundFrameBitmaps.keys + backgroundFrameBitmapFiles.keys + thirdFrameBitmaps.keys + thirdFrameBitmapFiles.keys + thirdVisibleByFrame.keys + referenceFrameBitmaps.keys +
+            referenceFrameBitmapFiles.keys + referenceCollageBaseBitmaps.keys + referenceCollageBaseFiles.keys + referenceImageVisibleByFrame.keys + referenceImageOpacityByFrame.keys +
+            foregroundVisibleByFrame.keys + backgroundVisibleByFrame.keys + framePaperColors.keys).toSet().sorted()
         indices.forEach { index ->
             bakeLegacyFrame(index)
-            zip.putNextEntry(ZipEntry("frames/frame_${index}.png"))
+            zip.putNextEntry(ZipEntry("frames/frame_" + index + ".png"))
             val resident = frameBitmaps[index]
             val stored = frameBitmapFiles[index]
             when {
                 resident != null && !resident.isRecycled -> {
-                    if (!resident.compress(Bitmap.CompressFormat.PNG, 100, zip)) throw java.io.IOException("No se pudo guardar el plano ${index + 1}")
+                    if (!resident.compress(Bitmap.CompressFormat.PNG, 100, zip)) throw java.io.IOException("No se pudo guardar el plano " + (index + 1))
                 }
                 stored != null && stored.isFile && stored.length() > 0L -> stored.inputStream().buffered().use { it.copyTo(zip, 64 * 1024) }
                 else -> {
                     val bitmap = bitmapFor(index)
-                    if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, zip)) throw java.io.IOException("No se pudo guardar el plano ${index + 1}")
+                    if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, zip)) throw java.io.IOException("No se pudo guardar el plano " + (index + 1))
                     if (index != frame) spillFrameBitmap(index)
                 }
             }
             zip.closeEntry()
+
+            val backgroundResident = backgroundFrameBitmaps[index]
+            val backgroundStored = backgroundFrameBitmapFiles[index]
+            val hasBackground = (backgroundResident != null && !backgroundResident.isRecycled) ||
+                (backgroundStored != null && backgroundStored.isFile && backgroundStored.length() > 0L)
+            if (hasBackground) {
+                zip.putNextEntry(ZipEntry("frames/background/frame_" + index + ".png"))
+                when {
+                    backgroundResident != null && !backgroundResident.isRecycled -> {
+                        if (!backgroundResident.compress(Bitmap.CompressFormat.PNG, 100, zip)) {
+                            throw java.io.IOException("No se pudo guardar el fondo del plano " + (index + 1))
+                        }
+                    }
+                    backgroundStored != null && backgroundStored.isFile -> backgroundStored.inputStream().buffered().use {
+                        it.copyTo(zip, 64 * 1024)
+                    }
+                }
+                zip.closeEntry()
+                if (index != frame) spillBackgroundFrameBitmap(index)
+            }
+
+            val thirdResident = thirdFrameBitmaps[index]?.takeIf { !it.isRecycled }
+            val thirdStored = thirdFrameBitmapFiles[index]
+            if (thirdResident != null || (thirdStored != null && thirdStored.isFile && thirdStored.length() > 0L)) {
+                zip.putNextEntry(ZipEntry("frames/third_layer/frame_" + index + ".png"))
+                if (thirdResident != null) thirdResident.compress(Bitmap.CompressFormat.PNG, 100, zip)
+                else thirdStored!!.inputStream().buffered().use { it.copyTo(zip, 64 * 1024) }
+                zip.closeEntry()
+                if (index != frame) spillThirdFrameBitmap(index)
+            }
+
+            val referenceResident = referenceFrameBitmaps[index]?.takeIf { !it.isRecycled }
+            val referenceStored = referenceFrameBitmapFiles[index]
+            val hasReference = referenceResident != null ||
+                (referenceStored != null && referenceStored.isFile && referenceStored.length() > 0L)
+            val collageBase = collageBaseFor(index, false)
+            val collageBaseStored = referenceCollageBaseFiles[index]
+            val hasCollageBase = collageBase != null || (collageBaseStored != null && collageBaseStored.isFile && collageBaseStored.length() > 0L)
+            if (hasCollageBase) {
+                zip.putNextEntry(ZipEntry("frames/reference_collage/frame_" + index + ".png"))
+                if (collageBase != null) collageBase.compress(Bitmap.CompressFormat.PNG, 100, zip)
+                else collageBaseStored!!.inputStream().buffered().use { it.copyTo(zip, 64 * 1024) }
+                zip.closeEntry()
+                if (index != frame) spillCollageBase(index)
+            }
+            if (hasReference) {
+                zip.putNextEntry(ZipEntry("frames/reference/frame_" + index + ".png"))
+                when {
+                    referenceResident != null -> {
+                        if (!referenceResident.compress(Bitmap.CompressFormat.PNG, 100, zip)) {
+                            throw java.io.IOException("No se pudo guardar la imagen de referencia del plano " + (index + 1))
+                        }
+                    }
+                    referenceStored != null && referenceStored.isFile -> referenceStored.inputStream().buffered().use {
+                        it.copyTo(zip, 64 * 1024)
+                    }
+                }
+                zip.closeEntry()
+                if (index != frame) spillReferenceImage(index)
+            }
+
         }
     }
 
     fun loadJson(root: JSONObject, assetDirectory: File? = null, activeFrame: Int = 0) {
+        clearPlaybackPreviews()
+        cancelSelection()
         frame = activeFrame.coerceAtLeast(0)
+        referenceTransformActive = false
+        referenceTransformIsNewImage = false
+        referenceTransformImageBounds = null
         frames.clear()
         frameBitmaps.values.forEach { if (!it.isRecycled) it.recycle() }
         frameBitmaps.clear()
         frameBitmapFiles.values.forEach { if (it.exists()) it.delete() }
         frameBitmapFiles.clear()
         frameBitmapDirectory.listFiles()?.forEach { it.delete() }
+        backgroundFrameBitmaps.values.forEach { if (!it.isRecycled) it.recycle() }
+        backgroundFrameBitmaps.clear()
+        backgroundFrameBitmapFiles.values.forEach { if (it.exists()) it.delete() }
+        backgroundFrameBitmapFiles.clear()
+        backgroundFrameBitmapDirectory.listFiles()?.forEach { it.delete() }
+        thirdFrameBitmaps.values.forEach { if (!it.isRecycled) it.recycle() }
+        thirdFrameBitmaps.clear()
+        thirdFrameBitmapFiles.values.forEach { if (it.exists()) it.delete() }
+        thirdFrameBitmapFiles.clear()
+        thirdFrameBitmapDirectory.listFiles()?.forEach { it.delete() }
+        thirdVisibleByFrame.clear()
+        referenceFrameBitmaps.values.forEach { if (!it.isRecycled) it.recycle() }
+        referenceFrameBitmaps.clear()
+        referenceFrameBitmapFiles.values.forEach { if (it.exists()) it.delete() }
+        referenceFrameBitmapFiles.clear()
+        referenceFrameBitmapDirectory.listFiles()?.forEach { it.delete() }
+        referenceCollageBaseBitmaps.values.forEach { if (!it.isRecycled) it.recycle() }
+        referenceCollageBaseBitmaps.clear()
+        referenceCollageBaseFiles.values.forEach { if (it.exists()) it.delete() }
+        referenceCollageBaseFiles.clear()
+        referenceCollageBaseDirectory.listFiles()?.forEach { it.delete() }
+        referenceImageVisibleByFrame.clear()
+        referenceImageOpacityByFrame.clear()
+        referenceImageTransformXByFrame.clear()
+        referenceImageTransformYByFrame.clear()
+        referenceImageTransformScaleByFrame.clear()
+        referenceImageTransformRotationByFrame.clear()
+        foregroundVisibleByFrame.clear()
+        backgroundVisibleByFrame.clear()
+        backgroundPencil = false
+        backgroundEraser = false
+        eyedropperActive = false
+        eyedropperTouchInProgress = false
+        inProgressBackground = false
+        activeStylusPointerId = MotionEvent.INVALID_POINTER_ID
         notes.clear()
         noteColors.clear()
         importedImages.values.distinct().forEach { if (!it.isRecycled) it.recycle() }
         importedImages.clear()
-        brush = root.optDouble("brushSize", 4.0).toFloat().coerceIn(1f, 200f)
-        eraserBrush = root.optDouble("eraserSize", 20.0).toFloat().coerceIn(1f,200f)
-        color = root.optInt("brushColor", Color.BLACK)
-        if (root.has("hue") && root.has("saturation") && root.has("value")) {
-            hue=root.optDouble("hue",0.0).toFloat(); saturation=root.optDouble("saturation",1.0).toFloat(); value=root.optDouble("value",0.0).toFloat()
-        } else {
-            val hsv=FloatArray(3); Color.colorToHSV(color,hsv); hue=hsv[0]; saturation=hsv[1]; value=hsv[2]
-        }
-        brushOpacity = root.optInt("brushOpacity", 255).coerceIn(0, 255)
+        pencilSettings.size = root.optDouble("brushSize", 4.0).toFloat().coerceIn(1f, 200f)
+        eraserSettings.size = root.optDouble("eraserSize", 20.0).toFloat().coerceIn(1f, 200f)
+        pencilSettings.color = root.optInt("brushColor", Color.BLACK)
+        pencilSettings.opacity = root.optInt("brushOpacity", 255).coerceIn(0, 255)
+        // Versions before 0.9.77 shared pencil/eraser settings with the background tools.
+        eraserSettings.color = pencilSettings.color
+        eraserSettings.opacity = pencilSettings.opacity
+        backgroundPencilSettings.size = pencilSettings.size
+        backgroundPencilSettings.color = pencilSettings.color
+        backgroundPencilSettings.opacity = pencilSettings.opacity
+        backgroundEraserSettings.size = eraserSettings.size
+        backgroundEraserSettings.color = pencilSettings.color
+        backgroundEraserSettings.opacity = pencilSettings.opacity
         pressureSensitivity = root.optBoolean("pressureSensitivity", true)
+        root.optJSONObject("toolSettings")?.let { restoreToolSettings(it) }
+        paperColor = root.optInt("paperColor", Color.WHITE)
+        framePaperColors.clear()
         val array = root.optJSONArray("frames") ?: JSONArray()
         for (i in 0 until array.length()) {
             val frameObject = array.optJSONObject(i) ?: continue
             val index = frameObject.optInt("index", i)
+            if (frameObject.has("paperColor")) framePaperColors[index] = frameObject.optInt("paperColor", paperColor)
+            if (frameObject.has("foregroundVisible")) {
+                foregroundVisibleByFrame[index] = frameObject.optBoolean("foregroundVisible", true)
+            }
+            if (frameObject.has("backgroundVisible")) {
+                backgroundVisibleByFrame[index] = frameObject.optBoolean("backgroundVisible", true)
+            }
+            if (frameObject.has("thirdVisible")) thirdVisibleByFrame[index] = frameObject.optBoolean("thirdVisible", true)
+            if (frameObject.has("referenceImageVisible")) {
+                referenceImageVisibleByFrame[index] = frameObject.optBoolean("referenceImageVisible", true)
+            }
+            if (frameObject.has("referenceImageOpacity")) {
+                referenceImageOpacityByFrame[index] = frameObject.optInt("referenceImageOpacity", 100).coerceIn(0, 100)
+            }
+            if (frameObject.has("referenceTransformX")) referenceImageTransformXByFrame[index] = frameObject.optDouble("referenceTransformX", 0.0).toFloat()
+            if (frameObject.has("referenceTransformY")) referenceImageTransformYByFrame[index] = frameObject.optDouble("referenceTransformY", 0.0).toFloat()
+            if (frameObject.has("referenceTransformScale")) referenceImageTransformScaleByFrame[index] = frameObject.optDouble("referenceTransformScale", 1.0).toFloat().coerceIn(0.1f, 8f)
+            if (frameObject.has("referenceTransformRotation")) referenceImageTransformRotationByFrame[index] = frameObject.optDouble("referenceTransformRotation", 0.0).toFloat()
             val strokeArray = frameObject.optJSONArray("strokes") ?: JSONArray()
             val loadedStrokes = mutableListOf<Stroke>()
             for (j in 0 until strokeArray.length()) {
@@ -4867,6 +8022,101 @@ class DrawingView(context: android.content.Context) : View(context) {
                 } catch (_: Exception) { }
                 bakeLegacyFrame(index)
             }
+            val backgroundEntry = frameObject.optString("backgroundBitmapEntry", "")
+            if (backgroundEntry.isNotBlank() && assetDirectory != null) {
+                val safeFileName = File(backgroundEntry).name
+                val source = File(File(assetDirectory, "background"), safeFileName)
+                if (!source.isFile || source.length() <= 0L) {
+                    throw IllegalStateException("Falta el fondo del plano " + (index + 1))
+                }
+                backgroundFrameBitmapFiles[index] = source
+            }
+            val backgroundData = frameObject.optString("backgroundBitmap", "")
+            if (backgroundData.isNotBlank() && !backgroundFrameBitmapFiles.containsKey(index)) {
+                try {
+                    val encoded = Base64.decode(backgroundData, Base64.DEFAULT)
+                    if (index == frame) {
+                        val decoded = BitmapFactory.decodeByteArray(encoded, 0, encoded.size)
+                            ?: throw IllegalStateException("PNG de fondo inválido en el plano " + (index + 1))
+                        val normalized = if (decoded.width == 1920 && decoded.height == 1080 &&
+                            decoded.config == Bitmap.Config.ARGB_8888 && decoded.isMutable) decoded else {
+                            Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888).also { target ->
+                                Canvas(target).drawBitmap(decoded, null, Rect(0, 0, 1920, 1080),
+                                    Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+                                if (!decoded.isRecycled) decoded.recycle()
+                            }
+                        }
+                        backgroundFrameBitmaps[index] = normalized
+                    } else {
+                        val backgroundFile = backgroundFrameFile(index)
+                        FileOutputStream(backgroundFile).use { it.write(encoded) }
+                    }
+                } catch (e: Exception) {
+                    throw IllegalStateException("No se pudo recuperar el fondo del plano " + (index + 1) + ": " + e.message, e)
+                }
+            }
+            val thirdEntry = frameObject.optString("thirdLayerBitmapEntry", "")
+            if (thirdEntry.isNotBlank() && assetDirectory != null) {
+                val source = File(File(assetDirectory, "third_layer"), File(thirdEntry).name)
+                if (!source.isFile || source.length() <= 0L) throw IllegalStateException("Falta la tercera capa del plano " + (index + 1))
+                thirdFrameBitmapFiles[index] = source
+            }
+            val thirdData = frameObject.optString("thirdLayerBitmap", "")
+            if (thirdData.isNotBlank() && !thirdFrameBitmapFiles.containsKey(index)) {
+                val bytes = Base64.decode(thirdData, Base64.DEFAULT)
+                if (index == frame) thirdFrameBitmaps[index] = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.copy(Bitmap.Config.ARGB_8888, true) ?: throw IllegalStateException("PNG de la tercera capa inválido")
+                else FileOutputStream(thirdFrameFile(index)).use { it.write(bytes) }
+            }
+            val collageBaseEntry = frameObject.optString("referenceCollageBaseEntry", "")
+            if (collageBaseEntry.isNotBlank() && assetDirectory != null) {
+                val source = File(File(assetDirectory, "reference_collage"), File(collageBaseEntry).name)
+                if (!source.isFile || source.length() <= 0L) throw IllegalStateException("Falta el collage de imágenes del plano " + (index + 1))
+                referenceCollageBaseFiles[index] = source
+            }
+            val collageBaseData = frameObject.optString("referenceCollageBase", "")
+            if (collageBaseData.isNotBlank() && !referenceCollageBaseFiles.containsKey(index)) {
+                val bytes = Base64.decode(collageBaseData, Base64.DEFAULT)
+                if (index == frame) referenceCollageBaseBitmaps[index] = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.copy(Bitmap.Config.ARGB_8888, true)
+                    ?: throw IllegalStateException("PNG del collage inválido")
+                else FileOutputStream(collageBaseFile(index)).use { it.write(bytes) }
+            }
+            val referenceEntry = frameObject.optString("referenceImageEntry", "")
+            if (referenceEntry.isNotBlank() && assetDirectory != null) {
+                val safeFileName = File(referenceEntry).name
+                val source = File(File(assetDirectory, "reference"), safeFileName)
+                if (!source.isFile || source.length() <= 0L) {
+                    throw IllegalStateException("Falta la imagen de referencia del plano " + (index + 1))
+                }
+                referenceFrameBitmapFiles[index] = source
+            }
+            val referenceData = frameObject.optString("referenceImage", "")
+            if (referenceData.isNotBlank() && !referenceFrameBitmapFiles.containsKey(index)) {
+                try {
+                    val encoded = Base64.decode(referenceData, Base64.DEFAULT)
+                    if (index == frame) {
+                        val decoded = BitmapFactory.decodeByteArray(encoded, 0, encoded.size)
+                            ?: throw IllegalStateException("PNG de referencia inválido en el plano " + (index + 1))
+                        val normalized = if (decoded.width == 1920 && decoded.height == 1080 &&
+                            decoded.config == Bitmap.Config.ARGB_8888) {
+                            decoded
+                        } else {
+                            Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888).also { target ->
+                                Canvas(target).drawBitmap(decoded, null, Rect(0, 0, 1920, 1080),
+                                    Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+                                if (!decoded.isRecycled) decoded.recycle()
+                            }
+                        }
+                        referenceFrameBitmaps[index] = normalized
+                    } else {
+                        val referenceFile = referenceImageFile(index)
+                        FileOutputStream(referenceFile).use { it.write(encoded) }
+                    }
+                } catch (e: Exception) {
+                    throw IllegalStateException("No se pudo recuperar la imagen de referencia del plano " +
+                        (index + 1) + ": " + e.message, e)
+                }
+            }
+
             val noteArray = frameObject.optJSONArray("notes") ?: JSONArray()
             if (noteArray.length() > 0) {
                 notes[index] = mutableListOf(noteArray.optString(0))
@@ -4879,18 +8129,22 @@ class DrawingView(context: android.content.Context) : View(context) {
 
     fun drawFrameToCanvas(index: Int, canvas: Canvas) {
         bakeLegacyFrame(index)
+        canvas.drawRect(0f, 0f, 1920f, 1080f, Paint().apply { color = canvasPaperColor(index); style = Paint.Style.FILL })
+        drawReferenceImageLayer(canvas, index)
+        thirdBitmapFor(index, false)?.takeIf { isThirdVisible(index) }?.let { canvas.drawBitmap(it, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG)) }
+        backgroundBitmapFor(index, false)?.takeIf { isBackgroundVisible(index) }?.let { canvas.drawBitmap(it, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG)) }
         val frameBitmap = bitmapFor(index)
         canvas.drawBitmap(frameBitmap, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
         if (index != frame) {
+            spillThirdFrameBitmap(index)
+            spillReferenceImage(index)
+            spillCollageBase(index)
+            spillThirdFrameBitmap(index)
+            spillBackgroundFrameBitmap(index)
             spillFrameBitmap(index)
             bitmapFor(frame)
         }
-        notes[index]?.firstOrNull()?.let {
-            textPaint.textSize = 34f
-            textPaint.color = Color.RED
-            canvas.drawText(it, 24f, 1030f, textPaint)
-            textPaint.color = Color.DKGRAY
-        }
+        drawNote(canvas, index)
     }
 
     fun exportCurrent(output: OutputStream) {
@@ -4912,20 +8166,23 @@ class DrawingView(context: android.content.Context) : View(context) {
     private fun renderFrame(index: Int): Bitmap {
         val bitmap = Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
-        canvas.drawColor(Color.WHITE)
+        canvas.drawColor(canvasPaperColor(index))
         bakeLegacyFrame(index)
+        drawReferenceImageLayer(canvas, index)
+        thirdBitmapFor(index, false)?.takeIf { isThirdVisible(index) }?.let { canvas.drawBitmap(it, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG)) }
+        backgroundBitmapFor(index, createIfMissing = false)?.takeIf { isBackgroundVisible(index) }?.let {
+            canvas.drawBitmap(it, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
+        }
         val frameBitmap = bitmapFor(index)
         canvas.drawBitmap(frameBitmap, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
         if (index != frame) {
+            spillReferenceImage(index)
+            spillCollageBase(index)
+            spillBackgroundFrameBitmap(index)
             spillFrameBitmap(index)
             bitmapFor(frame)
         }
-        notes[index]?.firstOrNull()?.let {
-            textPaint.textSize = 34f
-            textPaint.color = Color.RED
-            canvas.drawText(it, 24f, 1030f, textPaint)
-            textPaint.color = Color.DKGRAY
-        }
+        drawNote(canvas, index)
         return bitmap
     }
 }

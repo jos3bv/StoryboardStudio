@@ -1,13 +1,10 @@
-name: Build BV Storyboarder APK
+name: Build BV Storyboarder APK # release 0.9.121
 
 on:
   workflow_dispatch:
   push:
     branches:
       - main
-      - master
-      - feature/three-drawing-layers-transform-bounds-0.9.102
-      - feature/uniform-five-icon-rows-0.9.117
 
 permissions:
   contents: read
@@ -56,13 +53,55 @@ jobs:
           java -version
           gradle --version
 
+      - name: Configure stable development signing key
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.android"
+          base64 --decode .github/keys/bv-storyboarder-debug.keystore.b64 > "$HOME/.android/debug.keystore"
+          chmod 600 "$HOME/.android/debug.keystore"
+
       - name: Build debug APK
         run: gradle --no-daemon --stacktrace :app:assembleDebug
+
+      - name: Run Android lint
+        shell: bash
+        run: |
+          set +e
+          gradle --no-daemon --stacktrace :app:lintDebug
+          result=$?
+          REPORT="app/build/intermediates/lint_intermediate_text_report/debug/lintReportDebug/lint-results-debug.txt"
+          if [ -f "$REPORT" ]; then
+            echo "----- Full Android lint report -----"
+            cat "$REPORT"
+          fi
+          exit "$result"
+
+      - name: Upload Android lint report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: BV-Storyboarder-lint-${{ github.run_id }}
+          path: |
+            app/build/reports/lint-results-debug.html
+            app/build/intermediates/lint_intermediate_text_report/debug/lintReportDebug/lint-results-debug.txt
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Rename APK to match version
+        shell: bash
+        run: |
+          set -euo pipefail
+          SOURCE_APK="app/build/outputs/apk/debug/app-debug.apk"
+          VERSIONED_APK="app/build/outputs/apk/debug/BV-Storyboarder-0.9.121.apk"
+          test -s "$SOURCE_APK"
+          mv "$SOURCE_APK" "$VERSIONED_APK"
+          test -s "$VERSIONED_APK"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: BV-Storyboarder-0.9.102-debug
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: BV-Storyboarder-0.9.121
+          path: app/build/outputs/apk/debug/BV-Storyboarder-0.9.121.apk
           if-no-files-found: error
           retention-days: 30
