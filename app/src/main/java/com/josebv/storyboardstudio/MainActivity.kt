@@ -3459,7 +3459,13 @@ class MainActivity : Activity() {
             sessionSaveQueued = false
             sessionSaveQueuedShowMessage = false
             if (saveAgain && !isFinishing && !isDestroyed) {
-                handler.postDelayed({ saveSession(queuedMessage) }, if (autosaveDirty) autosaveIdleDelayMs else 0L)
+                if (autosaveDirty) {
+                    autosaveScheduled = true
+                    handler.removeCallbacks(autosaveRunnable)
+                    handler.postDelayed(autosaveRunnable, autosaveIdleDelayMs)
+                } else {
+                    handler.post { saveSession(queuedMessage) }
+                }
             } else if (versionAutosaveDirty && !isFinishing && !isDestroyed) {
                 versionAutosaveScheduled = true
                 handler.removeCallbacks(versionAutosaveRunnable)
