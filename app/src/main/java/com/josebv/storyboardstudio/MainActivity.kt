@@ -86,6 +86,14 @@ private data class HistoryCheckpoint(
     val lastStrokePatch: StoredStrokeHistoryPatch?
 )
 
+private data class SaveBitmapEntry(val archivePath: String, val bitmap: Bitmap? = null, val file: File? = null)
+private data class ProjectSaveSnapshot(val manifest: String, val entries: List<SaveBitmapEntry>, val directory: File) {
+    fun dispose() {
+        entries.forEach { it.bitmap?.let { bitmap -> if (!bitmap.isRecycled) bitmap.recycle() } }
+        directory.deleteRecursively()
+    }
+}
+
 class MainActivity : Activity() {
     companion object { private const val REQUEST_IMAGE = 8042; private const val REQUEST_SRT = 8043; private const val REQUEST_SESSION = 8044 }
     private lateinit var drawing: DrawingView
@@ -112,6 +120,16 @@ class MainActivity : Activity() {
     private var autosaveDirty = false
     private var autosaveScheduled = false
     private var versionAutosaveDirty = false
+    private var projectSaveGeneration = 0L
+    private var sessionSaveInProgress = false
+    private var sessionSaveQueued = false
+    private var sessionSaveQueuedShowMessage = false
+    private val projectSaveExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "StoryboardProjectSave").apply {
+            isDaemon = true
+            priority = Thread.MIN_PRIORITY
+        }
+    }
     private var versionAutosaveScheduled = false
     private var lastAutosaveChangeUptime = 0L
     private val autosaveIntervalMs = 180_000L
@@ -538,30 +556,73 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun writeProjectArchive(destination: File) {
+    private fun createProjectSaveSnapshot(): ProjectSaveSnapshot {
+        val directory = File(cacheDir, "project_save_${SystemClock.uptimeMillis()}_${java.util.UUID.randomUUID()}")
+        if (!directory.mkdirs()) throw java.io.IOException("No se pudo preparar la instantánea del proyecto")
+        return try {
+            val manifest = buildSessionJson(includeBitmapData = false).toString()
+            ProjectSaveSnapshot(manifest, drawing.createSaveBitmapSnapshot(directory), directory)
+        } catch (error: Exception) {
+            directory.deleteRecursively()
+            throw error
+        }
+    }
+
+    private fun writeProjectArchive(destination: File, snapshot: ProjectSaveSnapshot) {
         val parent = destination.parentFile ?: throw IllegalStateException("Carpeta de destino inválida")
         if (!parent.exists() && !parent.mkdirs()) throw IllegalStateException("No se pudo crear la carpeta de guardado")
         val temp = File(parent, destination.name + ".writing")
-        if (temp.exists()) temp.delete()
-        val manifest = buildSessionJson(includeBitmapData = false)
-        ZipOutputStream(FileOutputStream(temp).buffered()).use { zip ->
-            zip.setLevel(Deflater.BEST_SPEED)
-            zip.putNextEntry(ZipEntry("manifest.json"))
-            zip.write(manifest.toString().toByteArray(Charsets.UTF_8))
-            zip.closeEntry()
-            drawing.writeFramePngEntries(zip)
-        }
-        val backup = File(parent, destination.name + ".bak")
-        if (backup.exists()) backup.delete()
-        if (destination.exists() && !destination.renameTo(backup)) {
-            temp.delete(); throw java.io.IOException("No se pudo proteger la sesión anterior")
-        }
-        if (!temp.renameTo(destination)) {
-            if (backup.exists()) backup.renameTo(destination)
+        if (temp.exists() && !temp.delete()) throw java.io.IOException("No se pudo limpiar el guardado temporal anterior")
+        try {
+            ZipOutputStream(FileOutputStream(temp).buffered()).use { zip ->
+                zip.setLevel(Deflater.BEST_SPEED)
+                zip.putNextEntry(ZipEntry("manifest.json"))
+                zip.write(snapshot.manifest.toByteArray(Charsets.UTF_8))
+                zip.closeEntry()
+                snapshot.entries.forEach { entry ->
+                    zip.putNextEntry(ZipEntry(entry.archivePath))
+                    when {
+                        entry.bitmap != null && !entry.bitmap.isRecycled -> {
+                            if (!entry.bitmap.compress(Bitmap.CompressFormat.PNG, 100, zip)) {
+                                throw java.io.IOException("No se pudo comprimir ${entry.archivePath}")
+                            }
+                        }
+                        entry.file != null && entry.file.isFile -> entry.file.inputStream().buffered().use { it.copyTo(zip, 64 * 1024) }
+                        else -> throw java.io.IOException("Falta un recurso de la instantánea: ${entry.archivePath}")
+                    }
+                    zip.closeEntry()
+                }
+            }
+            if (!temp.isFile || temp.length() <= 0L) throw java.io.IOException("El archivo temporal quedó vacío")
+            val backup = File(parent, destination.name + ".bak")
+            if (backup.exists() && !backup.delete()) throw java.io.IOException("No se pudo reemplazar el respaldo anterior")
+            if (destination.exists() && !destination.renameTo(backup)) throw java.io.IOException("No se pudo proteger la sesión anterior")
+            if (!temp.renameTo(destination)) {
+                if (backup.exists()) backup.renameTo(destination)
+                throw java.io.IOException("No se pudo finalizar el guardado")
+            }
+        } catch (error: Exception) {
             temp.delete()
-            throw java.io.IOException("No se pudo finalizar el guardado")
+            throw error
         }
-        // Keep one known-good backup; replace it only after the new archive is complete.
+    }
+
+    private fun writeProjectArchiveAsync(destination: File, onComplete: (Exception?) -> Unit) {
+        val snapshot = try { createProjectSaveSnapshot() } catch (error: Exception) {
+            onComplete(error)
+            return
+        }
+        try {
+            projectSaveExecutor.execute {
+                var failure: Exception? = null
+                try { writeProjectArchive(destination, snapshot) } catch (error: Exception) { failure = error }
+                finally { snapshot.dispose() }
+                handler.post { if (!isDestroyed) onComplete(failure) }
+            }
+        } catch (error: Exception) {
+            snapshot.dispose()
+            onComplete(error)
+        }
     }
 
     private fun readJsonValue(reader: JsonReader): Any? = when (reader.peek()) {
@@ -2970,14 +3031,24 @@ class MainActivity : Activity() {
             102 -> {
                 try {
                     val staged = File(cacheDir, "session_export_${SystemClock.uptimeMillis()}.sbd")
-                    writeProjectArchive(staged)
-                    contentResolver.openOutputStream(uri)?.use { output -> staged.inputStream().use { it.copyTo(output, 64 * 1024) } }
-                        ?: throw IllegalStateException("No se pudo crear el archivo")
-                    staged.delete()
-                    Toast.makeText(this, "Archivo de sesión guardado", Toast.LENGTH_LONG).show()
-                } catch (e: Exception) {
-                    setStatus("No se pudo exportar la sesión: ${e.message}")
-                }
+                    writeProjectArchiveAsync(staged) { error ->
+                        if (error != null) setStatus("No se pudo exportar la sesión: ${error.message}")
+                        else Thread({
+                            try {
+                                contentResolver.openOutputStream(uri)?.use { output ->
+                                    staged.inputStream().use { it.copyTo(output, 64 * 1024) }
+                                } ?: throw IllegalStateException("No se pudo crear el archivo")
+                                handler.post {
+                                    staged.delete()
+                                    if (!isDestroyed) Toast.makeText(this, "Archivo de sesión guardado", Toast.LENGTH_LONG).show()
+                                }
+                            } catch (exportError: Exception) {
+                                staged.delete()
+                                handler.post { if (!isDestroyed) setStatus("No se pudo exportar la sesión: ${exportError.message}") }
+                            }
+                        }, "StoryboardSessionExport").start()
+                    }
+                } catch (error: Exception) { setStatus("No se pudo exportar la sesión: ${error.message}") }
             }
             103 -> {
                 try {
@@ -3201,6 +3272,7 @@ class MainActivity : Activity() {
         autosaveDirty = true
         versionAutosaveDirty = true
         lastAutosaveChangeUptime = SystemClock.uptimeMillis()
+        projectSaveGeneration++
 
         // The 180-second interval starts with the first unsaved change and is not
         // reset by drawing. When due, saving waits for five continuous idle seconds.
@@ -3250,29 +3322,52 @@ class MainActivity : Activity() {
                 handler.postDelayed(this, if (drawing.isStrokeInProgress()) 500L else remainingQuietTime.coerceAtLeast(500L))
                 return
             }
+            if (sessionSaveInProgress) {
+                handler.postDelayed(this, 1_000L)
+                return
+            }
+            if (autosaveDirty || !sessionFile.isFile || sessionFile.length() <= 0L) {
+                saveSession(showMessage = false)
+                handler.postDelayed(this, 1_000L)
+                return
+            }
+            val versionGeneration = projectSaveGeneration
             try {
                 if (!autosaveVersionsDirectory.exists() && !autosaveVersionsDirectory.mkdirs()) {
                     throw java.io.IOException("No se pudo crear la carpeta de versiones de autoguardado")
                 }
-                if (autosaveDirty) saveSession(showMessage = false)
-                if (autosaveDirty) throw java.io.IOException("No se pudo actualizar el archivo principal antes de crear la versión")
-                if (!sessionFile.isFile || sessionFile.length() <= 0L) {
-                    throw java.io.IOException("No existe un autoguardado principal válido para copiar")
+                projectSaveExecutor.execute {
+                    var failure: Exception? = null
+                    try {
+                        val versionFile = File(autosaveVersionsDirectory, "version_${System.currentTimeMillis()}.sbd")
+                        val versionTemp = File(autosaveVersionsDirectory, versionFile.name + ".writing")
+                        sessionFile.copyTo(versionTemp, overwrite = true)
+                        if (!versionTemp.renameTo(versionFile)) {
+                            versionTemp.delete()
+                            throw java.io.IOException("No se pudo finalizar la versión histórica")
+                        }
+                        autosaveVersionsDirectory.listFiles()
+                            ?.filter { it.isFile && it.extension.equals("sbd", ignoreCase = true) }
+                            ?.sortedByDescending { it.lastModified() }
+                            ?.drop(5)
+                            ?.forEach { it.delete() }
+                    } catch (error: Exception) { failure = error }
+                    handler.post {
+                        if (isDestroyed) return@post
+                        if (failure == null && versionGeneration == projectSaveGeneration) {
+                            versionAutosaveDirty = false
+                            versionAutosaveScheduled = false
+                        } else {
+                            versionAutosaveScheduled = true
+                            handler.removeCallbacks(this)
+                            handler.postDelayed(this, if (failure == null) autosaveIntervalMs else 30_000L)
+                            if (failure != null) {
+                                android.util.Log.e("StoryboardStudio", "Versioned autosave failed", failure)
+                                setStatus("Error en versión de autoguardado: ${failure.message}")
+                            }
+                        }
+                    }
                 }
-                val snapshot = File(autosaveVersionsDirectory, "version_${System.currentTimeMillis()}.sbd")
-                val snapshotTemp = File(autosaveVersionsDirectory, snapshot.name + ".writing")
-                sessionFile.copyTo(snapshotTemp, overwrite = true)
-                if (!snapshotTemp.renameTo(snapshot)) {
-                    snapshotTemp.delete()
-                    throw java.io.IOException("No se pudo finalizar la versión histórica")
-                }
-                versionAutosaveDirty = false
-                versionAutosaveScheduled = false
-                autosaveVersionsDirectory.listFiles()
-                    ?.filter { it.isFile && it.extension.equals("sbd", ignoreCase = true) }
-                    ?.sortedByDescending { it.lastModified() }
-                    ?.drop(5)
-                    ?.forEach { it.delete() }
             } catch (error: Exception) {
                 android.util.Log.e("StoryboardStudio", "Versioned autosave failed", error)
                 setStatus("Error en versión de autoguardado: ${error.message}")
@@ -3324,28 +3419,51 @@ class MainActivity : Activity() {
         val durations = JSONArray()
         frameDurations.forEach { durations.put(it) }
         root.put("durations", durations)
-        root.put("drawing", drawing.toJson(includeBitmapData))
+        root.put("drawing", drawing.toJson(includeBitmapData, releaseInactiveBitmaps = false))
         root.put("audioUri", audioUri?.toString() ?: JSONObject.NULL)
         root.put("audioDurationMs", audioDurationMs)
         return root
     }
 
     private fun saveSession(showMessage: Boolean) {
-        if (!::drawing.isInitialized || restoringSession) return
-        try {
-            writeProjectArchive(sessionFile)
-            autosaveDirty = false
-            autosaveScheduled = false
-            handler.removeCallbacks(autosaveRunnable)
-            if (showMessage) Toast.makeText(this, "Sesión guardada", Toast.LENGTH_SHORT).show()
-        } catch (e: Exception) {
-            setStatus("Error al guardar sesión: ${e.message}")
-            android.util.Log.e("StoryboardStudio", "Session save failed", e)
-            autosaveScheduled = false
-            if (autosaveDirty && !isFinishing && !isDestroyed && !restoringSession) {
-                autosaveScheduled = true
-                handler.removeCallbacks(autosaveRunnable)
-                handler.postDelayed(autosaveRunnable, 30_000)
+        if (!::drawing.isInitialized || restoringSession || isDestroyed) return
+        if (sessionSaveInProgress) {
+            sessionSaveQueued = true
+            sessionSaveQueuedShowMessage = sessionSaveQueuedShowMessage || showMessage
+            return
+        }
+        sessionSaveInProgress = true
+        val savedGeneration = projectSaveGeneration
+        writeProjectArchiveAsync(sessionFile) { error ->
+            sessionSaveInProgress = false
+            if (error == null) {
+                if (savedGeneration == projectSaveGeneration) {
+                    autosaveDirty = false
+                    autosaveScheduled = false
+                    handler.removeCallbacks(autosaveRunnable)
+                } else autosaveDirty = true
+                if (showMessage) Toast.makeText(this, "Sesión guardada", Toast.LENGTH_SHORT).show()
+            } else {
+                setStatus("Error al guardar sesión: ${error.message}")
+                android.util.Log.e("StoryboardStudio", "Session save failed", error)
+                autosaveDirty = true
+                autosaveScheduled = false
+                if (!isFinishing && !isDestroyed && !restoringSession) {
+                    autosaveScheduled = true
+                    handler.removeCallbacks(autosaveRunnable)
+                    handler.postDelayed(autosaveRunnable, 30_000L)
+                }
+            }
+            val saveAgain = sessionSaveQueued || (error == null && autosaveDirty)
+            val queuedMessage = sessionSaveQueuedShowMessage
+            sessionSaveQueued = false
+            sessionSaveQueuedShowMessage = false
+            if (saveAgain && !isFinishing && !isDestroyed) {
+                handler.postDelayed({ saveSession(queuedMessage) }, if (autosaveDirty) autosaveIdleDelayMs else 0L)
+            } else if (versionAutosaveDirty && !isFinishing && !isDestroyed) {
+                versionAutosaveScheduled = true
+                handler.removeCallbacks(versionAutosaveRunnable)
+                handler.post(versionAutosaveRunnable)
             }
         }
     }
@@ -3433,19 +3551,18 @@ class MainActivity : Activity() {
 
     private fun saveLocalSnapshot() {
         try {
-            if (!sessionsDirectory.exists() && !sessionsDirectory.mkdirs()) {
-                throw IllegalStateException("No se pudo crear la carpeta de sesiones")
-            }
+            if (!sessionsDirectory.exists() && !sessionsDirectory.mkdirs()) throw IllegalStateException("No se pudo crear la carpeta de sesiones")
             val base = projectName.trim().ifBlank { "Storyboard" }
                 .replace(Regex("[^a-zA-Z0-9áéíóúÁÉÍÓÚñÑ_-]"), "_")
             val stamp = java.text.SimpleDateFormat("dd-MM-yyyy", java.util.Locale.US).format(java.util.Date())
             val file = File(sessionsDirectory, "${base}_$stamp.sbd")
-            writeProjectArchive(file)
-            setStatus("Sesión guardada: ${sessionsDirectory.absolutePath}")
-            Toast.makeText(this, "Sesión guardada en Documentos/BVStoryBoarder/Sessions/${file.name}", Toast.LENGTH_LONG).show()
-        } catch (e: Exception) {
-            setStatus("No se pudo guardar la copia: ${e.message}")
-        }
+            writeProjectArchiveAsync(file) { error ->
+                if (error == null) {
+                    setStatus("Sesión guardada: ${sessionsDirectory.absolutePath}")
+                    Toast.makeText(this, "Sesión guardada en Documentos/BVStoryBoarder/Sessions/${file.name}", Toast.LENGTH_LONG).show()
+                } else setStatus("No se pudo guardar la copia: ${error.message}")
+            }
+        } catch (error: Exception) { setStatus("No se pudo guardar la copia: ${error.message}") }
     }
 
     private fun showLocalSessionsDialog() {
@@ -3828,6 +3945,7 @@ class MainActivity : Activity() {
         lastHistoryCheckpoint = null
         historyExecutor.shutdownNow()
         historyCompactionExecutor.shutdownNow()
+        projectSaveExecutor.shutdown()
         activeSessionAssetDirectory?.deleteRecursively()
         activeSessionAssetDirectory = null
         stopPlayback()
@@ -7901,7 +8019,7 @@ class DrawingView(context: android.content.Context) : View(context) {
         invalidate()
     }
 
-    fun toJson(includeBitmapData: Boolean = true): JSONObject {
+    fun toJson(includeBitmapData: Boolean = true, releaseInactiveBitmaps: Boolean = true): JSONObject {
         val root = JSONObject()
         root.put("brushSize", pencilSettings.size.toDouble())
         root.put("eraserSize", eraserSettings.size.toDouble())
@@ -7985,7 +8103,8 @@ class DrawingView(context: android.content.Context) : View(context) {
             val referenceStored = referenceFrameBitmapFiles[index]
             val hasReference = referenceResident != null ||
                 (referenceStored != null && referenceStored.isFile && referenceStored.length() > 0L)
-            val collageBase = collageBaseFor(index, false)
+            val collageBase = if (includeBitmapData) collageBaseFor(index, false)
+                else referenceCollageBaseBitmaps[index]?.takeIf { !it.isRecycled }
             val collageBaseStored = referenceCollageBaseFiles[index]
             val hasCollageBase = collageBase != null || (collageBaseStored != null && collageBaseStored.isFile && collageBaseStored.length() > 0L)
             if (hasCollageBase) {
@@ -8028,7 +8147,7 @@ class DrawingView(context: android.content.Context) : View(context) {
             frameObject.put("notes", noteArray)
             noteColors[index]?.let { frameObject.put("noteColor", it) }
             frameArray.put(frameObject)
-            if (!includeBitmapData && index != frame) {
+            if (!includeBitmapData && releaseInactiveBitmaps && index != frame) {
                 spillFrameBitmap(index)
                 spillBackgroundFrameBitmap(index)
                 spillReferenceImage(index)
@@ -8123,6 +8242,59 @@ class DrawingView(context: android.content.Context) : View(context) {
                 if (index != frame) spillReferenceImage(index)
             }
 
+        }
+    }
+
+    fun createSaveBitmapSnapshot(snapshotDirectory: File): List<SaveBitmapEntry> {
+        val entries = mutableListOf<SaveBitmapEntry>()
+        var fileCounter = 0
+        fun addBitmap(archivePath: String, bitmap: Bitmap?) {
+            if (bitmap == null || bitmap.isRecycled) return
+            val copy = bitmap.copy(Bitmap.Config.ARGB_8888, false)
+                ?: throw java.io.IOException("No se pudo capturar ${archivePath}")
+            entries.add(SaveBitmapEntry(archivePath, bitmap = copy))
+        }
+        fun addFile(archivePath: String, source: File?) {
+            if (source == null || !source.isFile || source.length() <= 0L) return
+            val snapshotFile = File(snapshotDirectory, "asset_${fileCounter++}.png")
+            try { android.system.Os.link(source.absolutePath, snapshotFile.absolutePath) }
+            catch (_: Exception) { source.copyTo(snapshotFile, overwrite = true) }
+            if (!snapshotFile.isFile || snapshotFile.length() <= 0L) throw java.io.IOException("No se pudo proteger el recurso ${archivePath}")
+            entries.add(SaveBitmapEntry(archivePath, file = snapshotFile))
+        }
+        try {
+            val indices = (frameBitmaps.keys + frameBitmapFiles.keys + frames.keys + notes.keys + importedImages.keys +
+                backgroundFrameBitmaps.keys + backgroundFrameBitmapFiles.keys + thirdFrameBitmaps.keys +
+                thirdFrameBitmapFiles.keys + thirdVisibleByFrame.keys + referenceFrameBitmaps.keys +
+                referenceFrameBitmapFiles.keys + referenceCollageBaseBitmaps.keys + referenceCollageBaseFiles.keys +
+                referenceImageVisibleByFrame.keys + referenceImageOpacityByFrame.keys + foregroundVisibleByFrame.keys +
+                backgroundVisibleByFrame.keys + framePaperColors.keys).toSet().sorted()
+            indices.forEach { index ->
+                bakeLegacyFrame(index)
+                val foreground = frameBitmaps[index]?.takeIf { !it.isRecycled }
+                if (foreground != null) addBitmap("frames/frame_${index}.png", foreground)
+                else {
+                    val stored = frameBitmapFiles[index]
+                    if (stored != null && stored.isFile && stored.length() > 0L) addFile("frames/frame_${index}.png", stored)
+                    else addBitmap("frames/frame_${index}.png", bitmapFor(index))
+                }
+                val background = backgroundFrameBitmaps[index]?.takeIf { !it.isRecycled }
+                if (background != null) addBitmap("frames/background/frame_${index}.png", background)
+                else addFile("frames/background/frame_${index}.png", backgroundFrameBitmapFiles[index])
+                val third = thirdFrameBitmaps[index]?.takeIf { !it.isRecycled }
+                if (third != null) addBitmap("frames/third_layer/frame_${index}.png", third)
+                else addFile("frames/third_layer/frame_${index}.png", thirdFrameBitmapFiles[index])
+                val reference = referenceFrameBitmaps[index]?.takeIf { !it.isRecycled }
+                if (reference != null) addBitmap("frames/reference/frame_${index}.png", reference)
+                else addFile("frames/reference/frame_${index}.png", referenceFrameBitmapFiles[index])
+                val collage = referenceCollageBaseBitmaps[index]?.takeIf { !it.isRecycled }
+                if (collage != null) addBitmap("frames/reference_collage/frame_${index}.png", collage)
+                else addFile("frames/reference_collage/frame_${index}.png", referenceCollageBaseFiles[index])
+            }
+            return entries
+        } catch (error: Exception) {
+            entries.forEach { it.bitmap?.let { bitmap -> if (!bitmap.isRecycled) bitmap.recycle() } }
+            throw error
         }
     }
 
