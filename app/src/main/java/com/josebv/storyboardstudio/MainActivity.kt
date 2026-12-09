@@ -893,15 +893,30 @@ class MainActivity : Activity() {
     // Apply immersive mode only after the app content is attached. Samsung may
     // recreate/show its window caption during initial layout and focus transitions.
     private fun enforceFullscreenWindow() {
-        window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+        // La app usa su propio encabezado como primera fila. No debe quedar
+        // ninguna barra del sistema ni caption bar por encima de ese encabezado.
+        window.setFlags(
+            WindowManager.LayoutParams.FLAG_FULLSCREEN,
+            WindowManager.LayoutParams.FLAG_FULLSCREEN
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             window.setDecorFitsSystemWindows(false)
-            window.insetsController?.hide(
-                android.view.WindowInsets.Type.statusBars() or
-                    android.view.WindowInsets.Type.navigationBars() or
-                    android.view.WindowInsets.Type.captionBar()
-            )
+            window.insetsController?.let { controller ->
+                controller.systemBarsBehavior =
+                    android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller.hide(
+                    android.view.WindowInsets.Type.systemBars() or
+                        android.view.WindowInsets.Type.captionBar()
+                )
+            }
         }
+        @Suppress("DEPRECATION")
         window.decorView.systemUiVisibility =
             View.SYSTEM_UI_FLAG_FULLSCREEN or
                 View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
