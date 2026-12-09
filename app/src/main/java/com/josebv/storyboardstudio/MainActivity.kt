@@ -178,11 +178,19 @@ class MainActivity : Activity() {
             priority = Thread.MIN_PRIORITY
         }
     }
+    private val historyCompactionExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "StoryboardHistoryCompact").apply {
+            isDaemon = true
+            priority = Thread.MIN_PRIORITY
+        }
+    }
     private data class PendingStrokeHistory(
         val patch: StoredStrokeHistoryPatch,
         val future: Future<*>
     )
     private val pendingStrokeHistory = ArrayDeque<PendingStrokeHistory>()
+    private var historyRevision = 0L
+    private var historyCompactionInProgress = false
 
     /** History checkpoints are ZIP streams of a small manifest plus PNG files.
      *  No full-project Base64 strings are created in memory. */
@@ -218,6 +226,7 @@ class MainActivity : Activity() {
     }
 
     private fun cleanupHistoryFiles() {
+        if (historyCompactionInProgress) return
         val retained = mutableSetOf<String>()
         fun retainPatch(patch: StoredStrokeHistoryPatch) {
             retained.add(patch.beforeFile.absolutePath)
@@ -252,6 +261,198 @@ class MainActivity : Activity() {
         }
         result.reverse()
         return result
+    }
+
+    private fun compactHistoryArchive(baseFile: File, patches: List<StoredStrokeHistoryPatch>): File {
+        val stamp = SystemClock.uptimeMillis()
+        val workDirectory = File(historyDirectory, "compact_work_$stamp")
+        val outputFile = File(historyDirectory, "history_compacted_$stamp.zip")
+        val tempFile = File(historyDirectory, outputFile.name + ".writing")
+        workDirectory.deleteRecursively()
+        if (!workDirectory.mkdirs()) throw java.io.IOException("No se pudo crear el área temporal de compactación")
+        try {
+            ZipInputStream(baseFile.inputStream().buffered()).use { input ->
+                while (true) {
+                    val entry = input.nextEntry ?: break
+                    val normalized = entry.name.replace('\\', '/')
+                    if (normalized.startsWith("/") || normalized.split('/').any { it == ".." }) {
+                        throw java.io.IOException("El historial contiene una ruta inválida")
+                    }
+                    val destination = File(workDirectory, normalized)
+                    val rootPath = workDirectory.canonicalPath + File.separator
+                    if (!destination.canonicalPath.startsWith(rootPath)) {
+                        throw java.io.IOException("Ruta de historial fuera del directorio temporal")
+                    }
+                    if (entry.isDirectory) destination.mkdirs() else {
+                        destination.parentFile?.mkdirs()
+                        FileOutputStream(destination).use { output -> input.copyTo(output, 64 * 1024) }
+                    }
+                    input.closeEntry()
+                }
+            }
+            patches.groupBy { it.frame to it.layer }.forEach { (key, layerPatches) ->
+                val frameIndex = key.first
+                val relativePath = when (key.second) {
+                    0 -> "frames/frame_${frameIndex}.png"
+                    1 -> "frames/background/frame_${frameIndex}.png"
+                    2 -> "frames/third_layer/frame_${frameIndex}.png"
+                    else -> throw java.io.IOException("Capa de historial desconocida: ${key.second}")
+                }
+                val targetFile = File(workDirectory, relativePath)
+                targetFile.parentFile?.mkdirs()
+                val target = if (targetFile.isFile) {
+                    val decoded = BitmapFactory.decodeFile(targetFile.absolutePath)
+                        ?: throw java.io.IOException("No se pudo leer la capa base durante la compactación")
+                    try {
+                        decoded.copy(Bitmap.Config.ARGB_8888, true)
+                            ?: throw java.io.IOException("No se pudo preparar la capa base para compactar")
+                    } finally {
+                        if (!decoded.isRecycled) decoded.recycle()
+                    }
+                } else {
+                    Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888)
+                }
+                val paint = Paint().apply {
+                    xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.SRC)
+                }
+                try {
+                    layerPatches.forEach { patch ->
+                        val image = BitmapFactory.decodeFile(patch.afterFile.absolutePath)
+                            ?: throw java.io.IOException("No se pudo leer un parche durante la compactación")
+                        try {
+                            Canvas(target).drawBitmap(image, patch.left.toFloat(), patch.top.toFloat(), paint)
+                        } finally {
+                            if (!image.isRecycled) image.recycle()
+                        }
+                    }
+                    val layerTemp = File(targetFile.parentFile, targetFile.name + ".compact")
+                    FileOutputStream(layerTemp).use { output ->
+                        if (!target.compress(Bitmap.CompressFormat.PNG, 100, output)) {
+                            throw java.io.IOException("No se pudo compactar una capa del historial")
+                        }
+                        output.flush()
+                    }
+                    val backup = File(targetFile.parentFile, targetFile.name + ".compact.bak")
+                    if (backup.exists()) backup.delete()
+                    if (targetFile.exists() && !targetFile.renameTo(backup)) {
+                        layerTemp.delete()
+                        throw java.io.IOException("No se pudo proteger una capa durante la compactación")
+                    }
+                    if (!layerTemp.renameTo(targetFile)) {
+                        if (backup.exists()) backup.renameTo(targetFile)
+                        layerTemp.delete()
+                        throw java.io.IOException("No se pudo finalizar una capa compactada")
+                    }
+                    backup.delete()
+                } finally {
+                    paint.xfermode = null
+                    if (!target.isRecycled) target.recycle()
+                }
+            }
+            ZipOutputStream(FileOutputStream(tempFile).buffered()).use { output ->
+                output.setLevel(Deflater.BEST_SPEED)
+                workDirectory.walkTopDown().filter { it.isFile }.forEach { file ->
+                    val relative = file.relativeTo(workDirectory).invariantSeparatorsPath
+                    output.putNextEntry(ZipEntry(relative))
+                    file.inputStream().buffered().use { it.copyTo(output, 64 * 1024) }
+                    output.closeEntry()
+                }
+            }
+            if (!tempFile.isFile || tempFile.length() <= 0L || !tempFile.renameTo(outputFile)) {
+                throw java.io.IOException("No se pudo finalizar el nuevo punto base del historial")
+            }
+            return outputFile
+        } catch (error: Exception) {
+            tempFile.delete()
+            outputFile.delete()
+            throw error
+        } finally {
+            workDirectory.deleteRecursively()
+        }
+    }
+
+    private fun maybeScheduleHistoryCompaction() {
+        if (historyCompactionInProgress || pendingStrokeHistory.isNotEmpty() ||
+            redoHistory.isNotEmpty() || undoHistory.size < maxHistorySteps) return
+        val oldest = undoHistory.firstOrNull() ?: return
+        val current = lastHistoryCheckpoint ?: return
+        val base = oldest.baseFile
+        if (current.baseFile != base || oldest.patchTail == null) return
+        val retained = undoHistory.toList() + current
+        if (retained.any { it.baseFile != base }) return
+        var chainLength = 0
+        var node = current.patchTail
+        while (node != null && chainLength <= maxHistorySteps) {
+            chainLength++
+            node = node.previous
+        }
+        if (chainLength <= maxHistorySteps) return
+        val cutNode = oldest.patchTail
+        fun descendsFromCut(tail: HistoryPatchNode?): Boolean {
+            var cursor = tail
+            while (cursor != null) {
+                if (cursor === cutNode) return true
+                cursor = cursor.previous
+            }
+            return false
+        }
+        if (retained.any { !descendsFromCut(it.patchTail) }) return
+        val prefixPatches = historyPatches(oldest)
+        if (prefixPatches.isEmpty()) return
+        val revision = historyRevision
+        historyCompactionInProgress = true
+        try {
+            historyCompactionExecutor.execute {
+                var compactedBase: File? = null
+                var failure: Exception? = null
+                try {
+                    compactedBase = compactHistoryArchive(base, prefixPatches)
+                } catch (error: Exception) {
+                    failure = error
+                    android.util.Log.w("StoryboardStudio", "History compaction skipped", error)
+                }
+                handler.post {
+                    val canCommit = failure == null && compactedBase != null &&
+                        historyRevision == revision && !isFinishing && !isDestroyed &&
+                        pendingStrokeHistory.isEmpty() && redoHistory.isEmpty() &&
+                        undoHistory.firstOrNull() === oldest && lastHistoryCheckpoint === current &&
+                        undoHistory.all { it.baseFile == base } && lastHistoryCheckpoint?.baseFile == base
+                    if (canCommit) {
+                        try {
+                            val rebuilt = java.util.IdentityHashMap<HistoryPatchNode, HistoryPatchNode>()
+                            fun rebaseTail(source: HistoryPatchNode?): HistoryPatchNode? {
+                                if (source == null || source === cutNode) return null
+                                rebuilt[source]?.let { return it }
+                                val previous = source.previous
+                                    ?: throw IllegalStateException("La cadena no comparte el punto de compactación")
+                                val rebased = HistoryPatchNode(source.patch, rebaseTail(previous))
+                                rebuilt[source] = rebased
+                                return rebased
+                            }
+                            val newBase = compactedBase!!
+                            val rebasedUndo = undoHistory.map { checkpoint ->
+                                HistoryCheckpoint(newBase, rebaseTail(checkpoint.patchTail), checkpoint.lastStrokePatch)
+                            }
+                            val rebasedCurrent = HistoryCheckpoint(newBase, rebaseTail(current.patchTail), current.lastStrokePatch)
+                            undoHistory.clear()
+                            rebasedUndo.forEach { undoHistory.addLast(it) }
+                            lastHistoryCheckpoint = rebasedCurrent
+                            historyRevision++
+                        } catch (error: Exception) {
+                            compactedBase?.delete()
+                            android.util.Log.e("StoryboardStudio", "Could not rebase compacted history", error)
+                        }
+                    } else {
+                        compactedBase?.delete()
+                    }
+                    historyCompactionInProgress = false
+                    cleanupHistoryFiles()
+                }
+            }
+        } catch (error: Exception) {
+            historyCompactionInProgress = false
+            android.util.Log.w("StoryboardStudio", "Could not schedule history compaction", error)
+        }
     }
 
     private fun clearStaleHistoryFiles() {
@@ -1991,10 +2192,11 @@ class MainActivity : Activity() {
         awaitPendingStrokeHistory()
         handler.removeCallbacks(pendingHistoryRunnable)
         historyRecordPending = false
+        historyRevision++
         undoHistory.clear()
         redoHistory.clear()
         lastHistoryCheckpoint = null
-        historyDirectory.listFiles()?.forEach { it.delete() }
+        if (!historyCompactionInProgress) historyDirectory.listFiles()?.forEach { it.delete() }
         val baseline = File(historyDirectory, "history_baseline.zip")
         val isArchive = reuseAutosave && if (sessionFile.isFile && sessionFile.length() > 2L) {
             sessionFile.inputStream().use { input -> input.read() == 0x50 && input.read() == 0x4b }
@@ -2066,7 +2268,9 @@ class MainActivity : Activity() {
         // Persistent linked nodes make each stroke commit O(1).
         val node = HistoryPatchNode(patch, previous.patchTail)
         lastHistoryCheckpoint = HistoryCheckpoint(previous.baseFile, node, patch)
+        historyRevision++
         if (discardedRedo) cleanupHistoryFiles()
+        maybeScheduleHistoryCompaction()
     }
 
     private fun commitCompletedStrokeHistory() {
@@ -2113,7 +2317,9 @@ class MainActivity : Activity() {
         }
         clearHistoryFiles(redoHistory)
         lastHistoryCheckpoint = HistoryCheckpoint(next, null, null)
+        historyRevision++
         cleanupHistoryFiles()
+        maybeScheduleHistoryCompaction()
     }
 
     private var historyRecordPending = false
@@ -2184,6 +2390,7 @@ class MainActivity : Activity() {
             redoHistory.addLast(current)
             trimHistory(redoHistory)
             lastHistoryCheckpoint = previous
+            historyRevision++
             if (!directStrokeStep) cleanupHistoryFiles()
         } catch (e: Exception) {
             setStatus("No se pudo recuperar el historial: ${e.message}")
@@ -2209,7 +2416,9 @@ class MainActivity : Activity() {
             undoHistory.addLast(current)
             trimHistory(undoHistory)
             lastHistoryCheckpoint = next
+            historyRevision++
             if (!directStrokeStep) cleanupHistoryFiles()
+            maybeScheduleHistoryCompaction()
         } catch (e: Exception) {
             setStatus("No se pudo recuperar el historial: ${e.message}")
         }
@@ -3575,6 +3784,7 @@ class MainActivity : Activity() {
         clearHistoryFiles(redoHistory)
         lastHistoryCheckpoint = null
         historyExecutor.shutdownNow()
+        historyCompactionExecutor.shutdownNow()
         activeSessionAssetDirectory?.deleteRecursively()
         activeSessionAssetDirectory = null
         stopPlayback()
