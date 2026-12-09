@@ -7,7 +7,8 @@
 - Added consistent tracking callbacks to the custom slider so timeline zoom interaction starts and ends correctly.
 
 ## Loading feedback
-- The header indicator now covers SBD session saves (manual and automatic), local snapshots, versioned autosaves, session exports, PDF/PNG exports, imports, audio loading, and session recovery.
+- The header indicator covers SBD session saves (manual and automatic), local snapshots, versioned autosaves, session exports, PDF/PNG exports, imports, audio loading, and session recovery.
+- Manual session imports and recent-session recovery now copy and unpack session archives on a worker thread before applying the parsed project on the UI thread, so the loading strip remains visible while files are read.
 - Existing loading counters remain reference-counted so overlapping tasks do not hide the indicator prematurely.
 
 ## Frame navigation performance

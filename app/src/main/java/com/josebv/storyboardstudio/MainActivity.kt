@@ -735,6 +735,78 @@ class MainActivity : Activity() {
         catch (e: Exception) { extracted.deleteRecursively(); throw e }
     }
 
+    private fun finishSessionPackageLoad(
+        loaded: Pair<JSONObject, File>?,
+        failure: Exception?,
+        sourceFileToDelete: File?,
+        saveCurrent: Boolean,
+        saveSnapshot: Boolean,
+        successMessage: String
+    ) {
+        try {
+            if (isFinishing || isDestroyed) {
+                loaded?.second?.deleteRecursively()
+                return
+            }
+            val packageData = loaded ?: throw (failure ?: IllegalStateException("No se pudo leer la sesión"))
+            if (saveCurrent) saveSession(showMessage = false)
+            if (saveSnapshot) saveLocalSnapshot()
+            applySessionJson(packageData.first, File(packageData.second, "frames"))
+            resetHistory(reuseAutosave = false)
+            Toast.makeText(this, successMessage, Toast.LENGTH_SHORT).show()
+        } catch (error: Exception) {
+            loaded?.second?.takeIf { activeSessionAssetDirectory != it }?.deleteRecursively()
+            setStatus("No se pudo abrir la sesión: ${error.message}")
+            Toast.makeText(this, "Error al abrir la sesión: ${error.message}", Toast.LENGTH_LONG).show()
+        } finally {
+            sourceFileToDelete?.delete()
+            endHeaderLoading()
+        }
+    }
+
+    private fun loadSessionPackageAsync(
+        sourceFile: File,
+        saveCurrent: Boolean,
+        saveSnapshot: Boolean,
+        successMessage: String
+    ) {
+        beginHeaderLoading()
+        Thread({
+            var loaded: Pair<JSONObject, File>? = null
+            var failure: Exception? = null
+            try { loaded = readSessionPackage(sourceFile) }
+            catch (error: Exception) { failure = error }
+            handler.post {
+                finishSessionPackageLoad(loaded, failure, null, saveCurrent, saveSnapshot, successMessage)
+            }
+        }, "StoryboardSessionLoad").start()
+    }
+
+    private fun loadSessionFromUriAsync(
+        uri: Uri,
+        saveCurrent: Boolean,
+        saveSnapshot: Boolean,
+        successMessage: String
+    ) {
+        beginHeaderLoading()
+        val staged = File(cacheDir, "selected_session_${SystemClock.uptimeMillis()}.sbd")
+        Thread({
+            var loaded: Pair<JSONObject, File>? = null
+            var failure: Exception? = null
+            try {
+                contentResolver.openInputStream(uri)?.use { input ->
+                    FileOutputStream(staged).use { input.copyTo(it, 64 * 1024) }
+                } ?: throw IllegalStateException("No se pudo leer el archivo seleccionado")
+                loaded = readSessionPackage(staged)
+            } catch (error: Exception) {
+                failure = error
+            }
+            handler.post {
+                finishSessionPackageLoad(loaded, failure, staged, saveCurrent, saveSnapshot, successMessage)
+            }
+        }, "StoryboardSessionImport").start()
+    }
+
     private fun adoptSessionAssets(assetDirectory: File?) {
         val nextDirectory = assetDirectory?.parentFile
         val previous = activeSessionAssetDirectory
@@ -3055,27 +3127,17 @@ class MainActivity : Activity() {
         val uri = data.data!!
         when (requestCode) {
             REQUEST_SESSION -> {
-                beginHeaderLoading()
-                val staged = File(cacheDir, "selected_session_${SystemClock.uptimeMillis()}.sbd")
-                try {
-                    val persistableFlags = data.flags and
-                        (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
-                    if (persistableFlags != 0) {
-                        try { contentResolver.takePersistableUriPermission(uri, persistableFlags) } catch (_: Exception) { }
-                    }
-                    contentResolver.openInputStream(uri)?.use { input -> FileOutputStream(staged).use { input.copyTo(it, 64 * 1024) } }
-                        ?: throw IllegalStateException("No se pudo leer el archivo seleccionado")
-                    saveSession(showMessage = false)
-                    readSessionFile(staged)
-                    resetHistory(reuseAutosave = false)
-                    Toast.makeText(this, "Sesión abierta correctamente", Toast.LENGTH_SHORT).show()
-                } catch (e: Exception) {
-                    setStatus("No se pudo abrir la sesión: ${e.message}")
-                    Toast.makeText(this, "Error al abrir la sesión: ${e.message}", Toast.LENGTH_LONG).show()
-                } finally {
-                    staged.delete()
-                    endHeaderLoading()
+                val persistableFlags = data.flags and
+                    (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                if (persistableFlags != 0) {
+                    try { contentResolver.takePersistableUriPermission(uri, persistableFlags) } catch (_: Exception) { }
                 }
+                loadSessionFromUriAsync(
+                    uri,
+                    saveCurrent = true,
+                    saveSnapshot = false,
+                    successMessage = "Sesión abierta correctamente"
+                )
             }
             REQUEST_SRT -> {
                 beginHeaderLoading()
@@ -3202,25 +3264,15 @@ class MainActivity : Activity() {
                 } catch (error: Exception) { setStatus("No se pudo exportar la sesión: ${error.message}") }
             }
             103 -> {
-                beginHeaderLoading()
-                try {
-                    if (data.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0) {
-                        try { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (_: Exception) { }
-                    }
-                    val staged = File(cacheDir, "session_import_${SystemClock.uptimeMillis()}.sbd")
-                    contentResolver.openInputStream(uri)?.use { input -> FileOutputStream(staged).use { input.copyTo(it, 64 * 1024) } }
-                        ?: throw IllegalStateException("No se pudo leer el archivo")
-                    saveSession(showMessage = false)
-                    saveLocalSnapshot()
-                    readSessionFile(staged)
-                    staged.delete()
-                    resetHistory(reuseAutosave = false)
-                    Toast.makeText(this, "Sesión cargada", Toast.LENGTH_SHORT).show()
-                } catch (e: Exception) {
-                    setStatus("No se pudo abrir la sesión: ${e.message}")
-                } finally {
-                    endHeaderLoading()
+                if (data.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0) {
+                    try { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (_: Exception) { }
                 }
+                loadSessionFromUriAsync(
+                    uri,
+                    saveCurrent = true,
+                    saveSnapshot = true,
+                    successMessage = "Sesión cargada"
+                )
             }
         }
     }
@@ -3761,18 +3813,12 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this)
             .setTitle("Sesiones recientes")
             .setItems(labels) { _, which ->
-                beginHeaderLoading()
-                try {
-                    saveSession(showMessage = false)
-                    saveLocalSnapshot()
-                    readSessionFile(files[which])
-                    resetHistory(reuseAutosave = false)
-                    Toast.makeText(this, "Sesión abierta", Toast.LENGTH_SHORT).show()
-                } catch (e: Exception) {
-                    setStatus("No se pudo abrir la sesión: ${e.message}")
-                } finally {
-                    endHeaderLoading()
-                }
+                loadSessionPackageAsync(
+                    files[which],
+                    saveCurrent = true,
+                    saveSnapshot = true,
+                    successMessage = "Sesión abierta"
+                )
             }
             .setNegativeButton("Cancelar", null)
             .show()
