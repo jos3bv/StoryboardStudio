@@ -100,7 +100,8 @@ class MainActivity : Activity() {
     private lateinit var drawing: DrawingView
     private lateinit var timelineView: TimelineView
     private lateinit var status: TextView
-    private var headerLoadingBar: ProgressBar? = null
+    private var headerBrandLabel: TextView? = null
+    private var brandLoadingAnimator: android.animation.ValueAnimator? = null
     private var activeHeaderLoads = 0
     private lateinit var durationLabel: TextView
     private lateinit var playPauseButton: Button
@@ -1071,20 +1072,15 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL or Gravity.RIGHT
             setPadding(0, 0, dp(14), 0)
         }
+        headerBrandLabel = brand
         val brandColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, 0, dp(14), 0)
         }
         brand.gravity = Gravity.CENTER_VERTICAL or Gravity.RIGHT
-        brandColumn.addView(brand, LinearLayout.LayoutParams(-1, 0, 1f))
-        headerLoadingBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            isIndeterminate = true
-            visibility = if (activeHeaderLoads > 0) View.VISIBLE else View.GONE
-            indeterminateTintList = android.content.res.ColorStateList.valueOf(Color.rgb(65, 190, 225))
-            progressTintList = android.content.res.ColorStateList.valueOf(Color.rgb(65, 190, 225))
-        }
-        brandColumn.addView(headerLoadingBar, LinearLayout.LayoutParams(-1, dp(3)))
+        brandColumn.addView(brand, LinearLayout.LayoutParams(-1, -1))
+        updateBrandLoadingAnimation()
         top.addView(brandColumn, LinearLayout.LayoutParams(0, -1, 0.72f))
         headerContainer.addView(top, FrameLayout.LayoutParams(-1, -1))
         fullscreenHeader = headerContainer
@@ -1708,7 +1704,7 @@ class MainActivity : Activity() {
                     scheduleAutosave()
                 }
             }
-            pencilDock.addView(swatch, LinearLayout.LayoutParams(dp(42), dp(32)))
+            pencilDock.addView(swatch, LinearLayout.LayoutParams(dp(42), dp(42)))
         }
         while (recentColors.size < 7) recentColors.add(Color.GRAY)
         recentColors.take(7).forEachIndexed { index, color ->
@@ -1752,6 +1748,8 @@ class MainActivity : Activity() {
         fullscreenPencilDock = toolDockScroll
         canvasArea.addView(toolDockScroll, FrameLayout.LayoutParams(dp(42), -1, Gravity.LEFT or Gravity.CENTER_VERTICAL).apply {
             leftMargin = dp(10)
+            topMargin = dp(58)
+            bottomMargin = dp(58)
         })
         updateActiveToolButton()
 
@@ -2419,7 +2417,7 @@ class MainActivity : Activity() {
                     scheduleAutosave()
                 }
             }
-            dock.addView(chip, index, LinearLayout.LayoutParams(dp(42), dp(32)))
+            dock.addView(chip, index, LinearLayout.LayoutParams(dp(42), dp(42)))
         }
     }
 
@@ -2501,13 +2499,39 @@ class MainActivity : Activity() {
         if (::status.isInitialized) updateFrameStatus()
     }
 
+    private fun updateBrandLoadingAnimation() {
+        val brand = headerBrandLabel ?: return
+        if (activeHeaderLoads > 0) {
+            if (brandLoadingAnimator?.isRunning == true) return
+            brandLoadingAnimator = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 1050L
+                repeatCount = android.animation.ValueAnimator.INFINITE
+                repeatMode = android.animation.ValueAnimator.REVERSE
+                addUpdateListener { animator ->
+                    val fraction = animator.animatedValue as Float
+                    val color = android.animation.ArgbEvaluator().evaluate(
+                        fraction, Color.WHITE, Color.rgb(65, 190, 225)
+                    ) as Int
+                    brand.setTextColor(color)
+                    brand.alpha = 0.72f + fraction * 0.28f
+                }
+                start()
+            }
+        } else {
+            brandLoadingAnimator?.cancel()
+            brandLoadingAnimator = null
+            brand.setTextColor(Color.WHITE)
+            brand.alpha = 1f
+        }
+    }
+
     private fun beginHeaderLoading() {
         if (Looper.myLooper() != Looper.getMainLooper()) {
             handler.post { beginHeaderLoading() }
             return
         }
         activeHeaderLoads++
-        headerLoadingBar?.visibility = View.VISIBLE
+        updateBrandLoadingAnimation()
     }
 
     private fun endHeaderLoading() {
@@ -2516,7 +2540,7 @@ class MainActivity : Activity() {
             return
         }
         activeHeaderLoads = (activeHeaderLoads - 1).coerceAtLeast(0)
-        headerLoadingBar?.visibility = if (activeHeaderLoads > 0) View.VISIBLE else View.GONE
+        updateBrandLoadingAnimation()
     }
 
     private fun totalDuration(): Int = frameDurations.sum()
