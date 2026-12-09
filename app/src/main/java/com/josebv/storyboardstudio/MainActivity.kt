@@ -1596,7 +1596,7 @@ class MainActivity : Activity() {
         addCanvasIconButton(historyButtons, "ic_undo", "Deshacer") { undoGlobal() }
         addCanvasIconButton(historyButtons, "ic_redo", "Rehacer") { redoGlobal() }
         canvasArea.addView(historyButtons, FrameLayout.LayoutParams(-2, dp(48), Gravity.BOTTOM or Gravity.LEFT).apply {
-            leftMargin = dp(58)
+            leftMargin = dp(12)
             bottomMargin = dp(12)
         })
         val selectionActions = LinearLayout(this).apply {
@@ -1704,7 +1704,10 @@ class MainActivity : Activity() {
                     scheduleAutosave()
                 }
             }
-            pencilDock.addView(swatch, LinearLayout.LayoutParams(dp(34), dp(34)))
+            pencilDock.addView(swatch, LinearLayout.LayoutParams(dp(32), dp(32)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                setMargins(0, dp(1), 0, dp(1))
+            })
         }
         while (recentColors.size < 7) recentColors.add(Color.GRAY)
         recentColors.take(7).forEachIndexed { index, color ->
@@ -1714,6 +1717,7 @@ class MainActivity : Activity() {
             0xFFAAAAAA.toInt(), 0xFFD5D5D5.toInt(), Color.WHITE).forEachIndexed { index, color ->
             addFullscreenSwatch(color, "Escala de grises " + (index + 1))
         }
+        pencilDock.addView(View(this), LinearLayout.LayoutParams(1, dp(8)))
         fun addFullscreenPencil(toolId: Int, icon: String, description: String, action: () -> Unit) {
             val button = Button(this).apply {
                 text = ""
@@ -2417,7 +2421,10 @@ class MainActivity : Activity() {
                     scheduleAutosave()
                 }
             }
-            dock.addView(chip, index, LinearLayout.LayoutParams(dp(34), dp(34)))
+            dock.addView(chip, index, LinearLayout.LayoutParams(dp(32), dp(32)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                setMargins(0, dp(1), 0, dp(1))
+            })
         }
     }
 
@@ -2515,7 +2522,7 @@ class MainActivity : Activity() {
                 val matrix = android.graphics.Matrix()
                 brand.paint.shader = sweep
                 brandLoadingAnimator = android.animation.ValueAnimator.ofFloat(-width, width).apply {
-                    duration = 1350L
+                    duration = 3000L
                     repeatCount = android.animation.ValueAnimator.INFINITE
                     interpolator = android.view.animation.LinearInterpolator()
                     addUpdateListener { animator ->
