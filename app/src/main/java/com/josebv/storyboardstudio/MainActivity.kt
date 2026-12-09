@@ -1,6 +1,6 @@
 package com.josebv.storyboardstudio
 
-// BV Storyboarder 0.9.122 - stable alpha-selection compositing.
+// BV Storyboarder 0.9.125 - timeline responsiveness and loading feedback.
 
 import android.graphics.RectF
 import com.caverock.androidsvg.SVG
@@ -93,12 +93,15 @@ private data class ProjectSaveSnapshot(val manifest: String, val entries: List<S
         directory.deleteRecursively()
     }
 }
+private data class PendingHistorySnapshot(val file: File, val snapshot: ProjectSaveSnapshot, val generation: Long, val onComplete: () -> Unit)
 
 class MainActivity : Activity() {
     companion object { private const val REQUEST_IMAGE = 8042; private const val REQUEST_SRT = 8043; private const val REQUEST_SESSION = 8044 }
     private lateinit var drawing: DrawingView
     private lateinit var timelineView: TimelineView
     private lateinit var status: TextView
+    private var headerLoadingBar: ProgressBar? = null
+    private var activeHeaderLoads = 0
     private lateinit var durationLabel: TextView
     private lateinit var playPauseButton: Button
     private lateinit var shotLabel: TextView
@@ -175,6 +178,12 @@ class MainActivity : Activity() {
     private var fullscreenTimeline: View? = null
     private var fullscreenSliderRail: View? = null
     private var showPanelsButton: Button? = null
+    private var fullscreenCanvasArea: FrameLayout? = null
+    private var playbackToolbarParent: LinearLayout? = null
+    private var playbackControlsHolder: FrameLayout? = null
+    private val pendingHistorySnapshots = ArrayDeque<PendingHistorySnapshot>()
+    private var historySnapshotWriteInProgress = false
+    private var historyResetGeneration = 0L
     private var stylusSideButtonDown = false
 
     private val frameDurations = mutableListOf(3000)
@@ -873,6 +882,7 @@ class MainActivity : Activity() {
         }
 
         // Top menu: fixed visual proportions based on the 2000 x 1200 reference.
+        val headerContainer = FrameLayout(this)
         val top = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -936,8 +946,16 @@ class MainActivity : Activity() {
             setPadding(0, 0, dp(14), 0)
         }
         top.addView(brand, LinearLayout.LayoutParams(0, -1, 0.72f))
-        fullscreenHeader = top
-        root.addView(top, LinearLayout.LayoutParams(-1, dp(40)))
+        headerContainer.addView(top, FrameLayout.LayoutParams(-1, -1))
+        headerLoadingBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            isIndeterminate = true
+            visibility = if (activeHeaderLoads > 0) View.VISIBLE else View.GONE
+            indeterminateTintList = android.content.res.ColorStateList.valueOf(Color.rgb(65, 190, 225))
+            progressTintList = android.content.res.ColorStateList.valueOf(Color.rgb(65, 190, 225))
+        }
+        headerContainer.addView(headerLoadingBar, FrameLayout.LayoutParams(-1, dp(3), Gravity.BOTTOM))
+        fullscreenHeader = headerContainer
+        root.addView(headerContainer, LinearLayout.LayoutParams(-1, dp(40)))
         // Work area: left tool panel and a large central canvas.
         val work = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1451,6 +1469,7 @@ class MainActivity : Activity() {
             clipChildren = false
             clipToPadding = false
         }
+        fullscreenCanvasArea = canvasArea
         canvasArea.addView(drawing, FrameLayout.LayoutParams(-1, -1))
 
         val historyButtons = LinearLayout(this).apply {
@@ -1609,6 +1628,8 @@ class MainActivity : Activity() {
         }
         addIconCompactButton(playback, "ic_last_frame", "Ir al final") { seekToTimelinePosition(totalDuration()) }
         val playbackHolder = FrameLayout(this).apply { addView(playback, FrameLayout.LayoutParams(-1, dp(32), Gravity.CENTER)) }
+        playbackControlsHolder = playbackHolder
+        playbackToolbarParent = toolbar
         toolbar.addView(playbackHolder, LinearLayout.LayoutParams(0, dp(32), 1f))
 
         val zoomGroup = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
@@ -1673,6 +1694,17 @@ class MainActivity : Activity() {
         }
         timelineView = TimelineView(this).apply {
             onSelectFrame = { index -> selectFrame(index, true) }
+            onScrubStarted = {
+                stopPlayback()
+                drawing.startPlaybackPreview(currentFrame, playbackPrefetchIndices(currentFrame))
+            }
+            onScrubEnded = {
+                beginHeaderLoading()
+                handler.post {
+                    try { drawing.stopPlaybackPreview(currentFrame) }
+                    finally { endHeaderLoading() }
+                }
+            }
             onDurationChanged = { index, duration ->
                 if (index in frameDurations.indices) {
                     frameDurations[index] = duration
@@ -1697,7 +1729,7 @@ class MainActivity : Activity() {
                 val idx = frameAtTime(position)
                 if (idx != currentFrame) {
                     currentFrame = idx
-                    drawing.setFrame(currentFrame)
+                    drawing.setPlaybackPreviewFrame(currentFrame, playbackPrefetchIndices(currentFrame))
                     updatePaperColorIndicator()
                     updateFrameStatus()
                     timelineView.setSelectedFrame(currentFrame)
@@ -1778,6 +1810,17 @@ class MainActivity : Activity() {
 
     private fun setFullscreenMode(enabled: Boolean) {
         fullscreenMode = enabled
+        playbackControlsHolder?.let { holder ->
+            (holder.parent as? ViewGroup)?.removeView(holder)
+            if (enabled) {
+                fullscreenCanvasArea?.addView(holder, FrameLayout.LayoutParams(dp(208), dp(40), Gravity.BOTTOM or Gravity.RIGHT).apply {
+                    rightMargin = dp(12)
+                    bottomMargin = dp(12)
+                })
+            } else {
+                playbackToolbarParent?.addView(holder, LinearLayout.LayoutParams(0, dp(32), 1f))
+            }
+        }
         fullscreenHeader?.visibility = if (enabled) View.GONE else View.VISIBLE
         fullscreenSidebar?.visibility = if (enabled) View.GONE else View.VISIBLE
         fullscreenTimeline?.visibility = if (enabled) View.GONE else View.VISIBLE
@@ -2241,6 +2284,24 @@ class MainActivity : Activity() {
         if (::status.isInitialized) updateFrameStatus()
     }
 
+    private fun beginHeaderLoading() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            handler.post { beginHeaderLoading() }
+            return
+        }
+        activeHeaderLoads++
+        headerLoadingBar?.visibility = View.VISIBLE
+    }
+
+    private fun endHeaderLoading() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            handler.post { endHeaderLoading() }
+            return
+        }
+        activeHeaderLoads = (activeHeaderLoads - 1).coerceAtLeast(0)
+        headerLoadingBar?.visibility = if (activeHeaderLoads > 0) View.VISIBLE else View.GONE
+    }
+
     private fun totalDuration(): Int = frameDurations.sum()
 
     private fun frameStartTime(index: Int): Int = frameDurations.take(index.coerceIn(0, frameDurations.size)).sum()
@@ -2293,6 +2354,13 @@ class MainActivity : Activity() {
     // One full baseline plus incremental pixel patches. Each completed stroke
     // creates its own checkpoint; patch compression is kept off the drawing thread.
     private fun resetHistory(reuseAutosave: Boolean = true) {
+        historyResetGeneration++
+        while (pendingHistorySnapshots.isNotEmpty()) {
+            val pending = pendingHistorySnapshots.removeFirst()
+            pending.snapshot.dispose()
+            pending.file.delete()
+            pending.onComplete()
+        }
         awaitPendingStrokeHistory()
         handler.removeCallbacks(pendingHistoryRunnable)
         historyRecordPending = false
@@ -2409,6 +2477,12 @@ class MainActivity : Activity() {
 
     private fun recordHistory() {
         if (restoringHistory || !::drawing.isInitialized) return
+        if (historySnapshotWriteInProgress || pendingHistorySnapshots.isNotEmpty()) {
+            historyRecordPending = true
+            handler.removeCallbacks(pendingHistoryRunnable)
+            handler.postDelayed(pendingHistoryRunnable, 100L)
+            return
+        }
         awaitPendingStrokeHistory()
         val previous = lastHistoryCheckpoint
         val next = try { storeHistoryState() } catch (e: Exception) {
@@ -2426,6 +2500,78 @@ class MainActivity : Activity() {
         maybeScheduleHistoryCompaction()
     }
 
+    private fun recordHistoryAsync(onComplete: () -> Unit = {}) {
+        if (restoringHistory || !::drawing.isInitialized) { onComplete(); return }
+        val snapshot = try {
+            val directory = File(cacheDir, "history_snapshot_${SystemClock.uptimeMillis()}_${java.util.UUID.randomUUID()}")
+            if (!directory.mkdirs()) throw java.io.IOException("No se pudo preparar la instantánea del historial")
+            try {
+                val durations = JSONArray()
+                frameDurations.forEach { durations.put(it) }
+                val manifest = JSONObject().apply {
+                    put("durations", durations)
+                    put("drawing", drawing.toJson(includeBitmapData = false))
+                }.toString()
+                ProjectSaveSnapshot(manifest, drawing.createSaveBitmapSnapshot(directory), directory)
+            } catch (error: Exception) { directory.deleteRecursively(); throw error }
+        } catch (error: Exception) {
+            setStatus("No se pudo preparar el historial: ${error.message}")
+            onComplete()
+            return
+        }
+        val file = File(historyDirectory, "history_${SystemClock.uptimeMillis()}_${historyFileCounter++}.zip")
+        pendingHistorySnapshots.addLast(PendingHistorySnapshot(file, snapshot, historyResetGeneration, onComplete))
+        writeNextHistorySnapshot()
+    }
+
+    private fun writeNextHistorySnapshot() {
+        if (historySnapshotWriteInProgress) return
+        val pending = pendingHistorySnapshots.removeFirstOrNull() ?: return
+        historySnapshotWriteInProgress = true
+        try {
+            historyExecutor.execute {
+                var failure: Exception? = null
+                try { writeProjectArchive(pending.file, pending.snapshot) }
+                catch (error: Exception) { failure = error }
+                finally { pending.snapshot.dispose() }
+                handler.post {
+                    if (!isDestroyed) {
+                        if (pending.generation == historyResetGeneration) {
+                            commitCompletedStrokeHistory()
+                            if (failure == null) {
+                                lastHistoryCheckpoint?.let { undoHistory.addLast(it); trimHistory(undoHistory) }
+                                clearHistoryFiles(redoHistory)
+                                lastHistoryCheckpoint = HistoryCheckpoint(pending.file, null, null)
+                                historyRevision++
+                                cleanupHistoryFiles()
+                                maybeScheduleHistoryCompaction()
+                            } else {
+                                pending.file.delete()
+                                setStatus("No se pudo registrar el historial: ${failure?.message}")
+                            }
+                        } else {
+                            pending.file.delete()
+                            File(pending.file.parentFile, pending.file.name + ".bak").delete()
+                        }
+                        pending.onComplete()
+                    }
+                    historySnapshotWriteInProgress = false
+                    writeNextHistorySnapshot()
+                    if (!historySnapshotWriteInProgress && pendingHistorySnapshots.isEmpty() && historyRecordPending) {
+                        handler.removeCallbacks(pendingHistoryRunnable)
+                        handler.post(pendingHistoryRunnable)
+                    }
+                }
+            }
+        } catch (error: Exception) {
+            pending.snapshot.dispose()
+            pending.file.delete()
+            historySnapshotWriteInProgress = false
+            setStatus("No se pudo iniciar el historial: ${error.message}")
+            pending.onComplete()
+            writeNextHistorySnapshot()
+        }
+    }
     private var historyRecordPending = false
     private val pendingHistoryRunnable = Runnable { historyRecordPending = false; recordHistory() }
 
@@ -2476,6 +2622,10 @@ class MainActivity : Activity() {
     }
 
     private fun undoGlobal() {
+        if (historySnapshotWriteInProgress || pendingHistorySnapshots.isNotEmpty()) {
+            setStatus("Preparando el historial…")
+            return
+        }
         flushPendingHistory()
         if (undoHistory.isEmpty()) return
         val previous = undoHistory.last()
@@ -2502,6 +2652,10 @@ class MainActivity : Activity() {
     }
 
     private fun redoGlobal() {
+        if (historySnapshotWriteInProgress || pendingHistorySnapshots.isNotEmpty()) {
+            setStatus("Preparando el historial…")
+            return
+        }
         flushPendingHistory()
         if (redoHistory.isEmpty()) return
         val next = redoHistory.last()
@@ -2563,19 +2717,29 @@ class MainActivity : Activity() {
 
     private fun splitFrame(index: Int, firstDuration: Int) {
         if (index !in frameDurations.indices) return
-        val originalDuration = frameDurations[index]
-        val first = firstDuration.coerceIn(100, originalDuration - 100)
-        val second = originalDuration - first
-        val target = index + 1
-        drawing.duplicateFrame(index, target)
-        frameDurations[index] = first
-        frameDurations.add(target, second)
-        currentFrame = target
-        drawing.setFrame(currentFrame)
-        updateFrameStatus()
-        updateTimeline()
-        recordHistory()
-        scheduleAutosave()
+        beginHeaderLoading()
+        handler.post {
+            try {
+                if (index !in frameDurations.indices) { endHeaderLoading(); return@post }
+                val originalDuration = frameDurations[index]
+                if (originalDuration < 200) { endHeaderLoading(); return@post }
+                val first = firstDuration.coerceIn(100, originalDuration - 100)
+                val second = originalDuration - first
+                val target = index + 1
+                drawing.duplicateFrame(index, target)
+                frameDurations[index] = first
+                frameDurations.add(target, second)
+                currentFrame = target
+                drawing.setFrame(currentFrame)
+                updateFrameStatus()
+                updateTimeline()
+                scheduleAutosave()
+                recordHistoryAsync { endHeaderLoading() }
+            } catch (error: Exception) {
+                endHeaderLoading()
+                setStatus("No se pudo cortar el plano: ${error.message}")
+            }
+        }
     }
 
     private fun deleteFrame() {
@@ -2921,6 +3085,7 @@ class MainActivity : Activity() {
         val uri = data.data!!
         when (requestCode) {
             REQUEST_SESSION -> {
+                beginHeaderLoading()
                 val staged = File(cacheDir, "selected_session_${SystemClock.uptimeMillis()}.sbd")
                 try {
                     val persistableFlags = data.flags and
@@ -2937,9 +3102,13 @@ class MainActivity : Activity() {
                 } catch (e: Exception) {
                     setStatus("No se pudo abrir la sesión: ${e.message}")
                     Toast.makeText(this, "Error al abrir la sesión: ${e.message}", Toast.LENGTH_LONG).show()
-                } finally { staged.delete() }
+                } finally {
+                    staged.delete()
+                    endHeaderLoading()
+                }
             }
             REQUEST_SRT -> {
+                beginHeaderLoading()
                 val loading = showImportLoading()
                 Thread {
                     try {
@@ -2954,17 +3123,20 @@ class MainActivity : Activity() {
                                 Toast.makeText(this, "No se pudo importar el SRT: ${e.message}", Toast.LENGTH_LONG).show()
                             } finally {
                                 loading.dismiss()
+                                endHeaderLoading()
                             }
                         }
                     } catch (e: Exception) {
                         runOnUiThread {
                             loading.dismiss()
+                            endHeaderLoading()
                             Toast.makeText(this, "No se pudo importar el SRT: ${e.message}", Toast.LENGTH_LONG).show()
                         }
                     }
                 }.start()
             }
             REQUEST_IMAGE -> {
+                beginHeaderLoading()
                 if (data.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0) {
                     try {
                         contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -3007,11 +3179,13 @@ class MainActivity : Activity() {
                                 Toast.makeText(this, "No se pudo importar: ${e.message}", Toast.LENGTH_LONG).show()
                             } finally {
                                 loading.dismiss()
+                                endHeaderLoading()
                             }
                         }
                     } catch (e: Exception) {
                         runOnUiThread {
                             loading.dismiss()
+                            endHeaderLoading()
                             Toast.makeText(this, "No se pudo importar: ${e.message}", Toast.LENGTH_LONG).show()
                         }
                     }
@@ -3051,6 +3225,7 @@ class MainActivity : Activity() {
                 } catch (error: Exception) { setStatus("No se pudo exportar la sesión: ${error.message}") }
             }
             103 -> {
+                beginHeaderLoading()
                 try {
                     if (data.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0) {
                         try { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (_: Exception) { }
@@ -3066,6 +3241,8 @@ class MainActivity : Activity() {
                     Toast.makeText(this, "Sesión cargada", Toast.LENGTH_SHORT).show()
                 } catch (e: Exception) {
                     setStatus("No se pudo abrir la sesión: ${e.message}")
+                } finally {
+                    endHeaderLoading()
                 }
             }
         }
@@ -3155,6 +3332,11 @@ class MainActivity : Activity() {
     }
 
     private fun attachAudio(uri: Uri, persistPermission: Boolean, showProgress: Boolean = false) {
+        beginHeaderLoading()
+        var headerLoadingActive = true
+        fun finishHeaderLoading() {
+            if (headerLoadingActive) { headerLoadingActive = false; endHeaderLoading() }
+        }
         var taskProgress: TaskProgressUi? = null
         var playerPrepared = false
         var waveformFinished = false
@@ -3162,6 +3344,7 @@ class MainActivity : Activity() {
             if (playerPrepared && waveformFinished) {
                 taskProgress?.update?.invoke(100, "Audio cargado")
                 taskProgress?.dialog?.dismiss()
+                finishHeaderLoading()
             }
         }
         try {
@@ -3212,6 +3395,7 @@ class MainActivity : Activity() {
             }.start()
         } catch (e: Exception) {
             taskProgress?.dialog?.dismiss()
+            finishHeaderLoading()
             setStatus("No se pudo recuperar el audio: ${e.message}")
         }
     }
@@ -3718,6 +3902,7 @@ class MainActivity : Activity() {
         val backup = File(sessionFile.parentFile ?: filesDir, sessionFile.name + ".bak")
         val candidates = listOf(sessionFile, backup).filter { it.isFile && it.length() > 0L }
         if (candidates.isEmpty()) { resetHistory(); return }
+        beginHeaderLoading()
         val loading = showImportLoading()
         Thread {
             var loaded: Pair<JSONObject, File>? = null
@@ -3737,6 +3922,7 @@ class MainActivity : Activity() {
                 if (isFinishing || isDestroyed) {
                     loaded?.second?.deleteRecursively()
                     loading.dismiss()
+                    endHeaderLoading()
                     return@runOnUiThread
                 }
                 try {
@@ -3754,7 +3940,10 @@ class MainActivity : Activity() {
                     setStatus("No se pudo abrir la sesión: ${e.message}")
                     android.util.Log.e("StoryboardStudio", "Session apply failed", e)
                     resetHistory()
-                } finally { loading.dismiss() }
+                } finally {
+                    loading.dismiss()
+                    endHeaderLoading()
+                }
             }
         }.start()
     }
@@ -3972,6 +4161,8 @@ class TimelineView(context: android.content.Context) : View(context) {
     var onDurationChanged: ((Int, Int) -> Unit)? = null
     var onBoundaryChanged: ((Int, Int, Int) -> Unit)? = null
     var onSeek: ((Int) -> Unit)? = null
+    var onScrubStarted: (() -> Unit)? = null
+    var onScrubEnded: (() -> Unit)? = null
     var onMoveFrame: ((Int, Int) -> Unit)? = null
     var onResizeFinished: (() -> Unit)? = null
     var onSplitFrame: ((Int, Int) -> Unit)? = null
@@ -4474,6 +4665,7 @@ class TimelineView(context: android.content.Context) : View(context) {
                     parent?.requestDisallowInterceptTouchEvent(true)
                 } else if (nearPlayhead || event.y <= rulerHeight) {
                     gestureMode = GestureMode.SCRUB
+                    onScrubStarted?.invoke()
                     seekFromTimelineX(event.x)
                     parent?.requestDisallowInterceptTouchEvent(true)
                 } else if (activeIndex >= 0) {
@@ -4551,7 +4743,13 @@ class TimelineView(context: android.content.Context) : View(context) {
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 if (event.actionMasked == MotionEvent.ACTION_UP) {
                     if (gestureMode == GestureMode.SCRUB) seekFromTimelineX(event.x)
-                    else if (gestureMode == GestureMode.AUDIO_PENDING) seekFromTimelineX(downX)
+                    else if (gestureMode == GestureMode.AUDIO_PENDING) {
+                        onScrubStarted?.invoke()
+                        seekFromTimelineX(downX)
+                    }
+                }
+                if (gestureMode == GestureMode.SCRUB || gestureMode == GestureMode.AUDIO_PENDING) {
+                    onScrubEnded?.invoke()
                 }
                 if (gestureMode == GestureMode.RESIZE) onResizeFinished?.invoke()
                 if (gestureMode == GestureMode.MOVE && activeIndex >= 0 && dragTarget >= 0 && dragTarget != activeIndex) {
@@ -6576,22 +6774,43 @@ class DrawingView(context: android.content.Context) : View(context) {
         onHistoryAction?.invoke()
     }
 
+    private fun duplicateStoredFrameAsset(sourceFile: File?, directory: File, prefix: String): File? {
+        if (sourceFile == null || !sourceFile.isFile || sourceFile.length() <= 0L) return null
+        val destination = File(directory, prefix + java.util.UUID.randomUUID() + ".png")
+        return try {
+            try { android.system.Os.link(sourceFile.absolutePath, destination.absolutePath) }
+            catch (_: Exception) { sourceFile.copyTo(destination, overwrite = true) }
+            destination
+        } catch (error: Exception) {
+            destination.delete()
+            throw error
+        }
+    }
+
     fun duplicateFrame(source: Int, target: Int) {
         // Frame indices change: discard previews cached under the previous ordering.
         clearPlaybackPreviews()
         bakeLegacyFrame(source)
         val sourceBitmap = bitmapFor(source).copy(Bitmap.Config.ARGB_8888, true)
         val sourceBackgroundBitmap = backgroundFrameBitmaps[source]?.takeIf { !it.isRecycled }?.copy(Bitmap.Config.ARGB_8888, true)
-        val sourceThirdBitmap = thirdBitmapFor(source, createIfMissing = false)?.copy(Bitmap.Config.ARGB_8888, true)
+        val sourceBackgroundFile = if (sourceBackgroundBitmap == null) duplicateStoredFrameAsset(
+            backgroundFrameBitmapFiles[source], backgroundFrameBitmapDirectory, "background_duplicate_"
+        ) else null
+        val sourceThirdBitmap = thirdFrameBitmaps[source]?.takeIf { !it.isRecycled }?.copy(Bitmap.Config.ARGB_8888, true)
+        val sourceThirdFile = if (sourceThirdBitmap == null) duplicateStoredFrameAsset(
+            thirdFrameBitmapFiles[source], thirdFrameBitmapDirectory, "third_duplicate_"
+        ) else null
         val sourceThirdVisible = thirdVisibleByFrame[source] ?: true
-        val sourceBackgroundFile = backgroundFrameBitmapFiles[source]?.takeIf { it.isFile }?.let { sourceFile ->
-            File(backgroundFrameBitmapDirectory, "background_duplicate_" + java.util.UUID.randomUUID() + ".png").also {
-                sourceFile.copyTo(it, overwrite = true)
-            }
-        }
-        val sourceReferenceBitmap = referenceImageFor(source, createIfMissing = false)
+        val sourceReferenceBitmap = referenceFrameBitmaps[source]?.takeIf { !it.isRecycled }
             ?.copy(Bitmap.Config.ARGB_8888, true)
-        val sourceCollageBase = collageBaseFor(source, false)?.copy(Bitmap.Config.ARGB_8888, true)
+        val sourceReferenceFile = if (sourceReferenceBitmap == null) duplicateStoredFrameAsset(
+            referenceFrameBitmapFiles[source], referenceFrameBitmapDirectory, "reference_duplicate_"
+        ) else null
+        val sourceCollageBase = referenceCollageBaseBitmaps[source]?.takeIf { !it.isRecycled }
+            ?.copy(Bitmap.Config.ARGB_8888, true)
+        val sourceCollageBaseFile = if (sourceCollageBase == null) duplicateStoredFrameAsset(
+            referenceCollageBaseFiles[source], referenceCollageBaseDirectory, "collage_duplicate_"
+        ) else null
         val sourceReferenceVisible = isReferenceImageVisible(source)
         val sourceReferenceOpacity = referenceImageOpacity(source)
         val sourceTransformX = referenceImageTransformXByFrame[source] ?: 0f
@@ -6610,10 +6829,13 @@ class DrawingView(context: android.content.Context) : View(context) {
         sourceBackgroundBitmap?.let { backgroundFrameBitmaps[target] = it }
         sourceBackgroundFile?.let { backgroundFrameBitmapFiles[target] = it }
         sourceThirdBitmap?.let { thirdFrameBitmaps[target] = it }
+        sourceThirdFile?.let { thirdFrameBitmapFiles[target] = it }
         thirdVisibleByFrame[target] = sourceThirdVisible
         sourceCollageBase?.let { referenceCollageBaseBitmaps[target] = it }
-        sourceReferenceBitmap?.let {
-            referenceFrameBitmaps[target] = it
+        sourceCollageBaseFile?.let { referenceCollageBaseFiles[target] = it }
+        sourceReferenceBitmap?.let { referenceFrameBitmaps[target] = it }
+        sourceReferenceFile?.let { referenceFrameBitmapFiles[target] = it }
+        if (sourceReferenceBitmap != null || sourceReferenceFile != null) {
             referenceImageVisibleByFrame[target] = sourceReferenceVisible
             referenceImageOpacityByFrame[target] = sourceReferenceOpacity
             referenceImageTransformXByFrame[target] = sourceTransformX
