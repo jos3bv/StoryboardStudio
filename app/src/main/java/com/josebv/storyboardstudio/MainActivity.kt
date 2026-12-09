@@ -1720,6 +1720,7 @@ class MainActivity : Activity() {
         addFullscreenPencil(4, "ic_pencil_3", "Lápiz de capa 3") { drawing.setThirdPencil(true) }
         fullscreenPencilDock = pencilDock
         val colorDock = LinearLayout(this).apply {
+            visibility = View.GONE
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             setPadding(dp(3), dp(3), dp(3), dp(3))
@@ -4571,7 +4572,7 @@ class TimelineView(context: android.content.Context) : View(context) {
     }
 
     private fun applyZoomScale(requestedScale: Float) {
-        val nextScale = requestedScale.coerceIn(8f, 147f)
+        val nextScale = requestedScale.coerceIn(8f, maxPixelsPerSecond)
         if (abs(nextScale - pixelsPerSecond) < 0.001f) return
 
         val scroll = parent as? HorizontalScrollView
@@ -4638,15 +4639,15 @@ class TimelineView(context: android.content.Context) : View(context) {
 
     fun changeZoom(factor: Float): Int {
         applyZoomScale(pixelsPerSecond * factor)
-        return (((pixelsPerSecond - 8f) / (147f - 8f)) * 100f).toInt().coerceIn(0, 100)
+        return (((pixelsPerSecond - 8f) / (maxPixelsPerSecond - 8f)) * 100f).toInt().coerceIn(0, 100)
     }
 
     fun zoomToFitAll(): Int {
         val scroll = parent as? HorizontalScrollView
         val viewport = (scroll?.width ?: width).toFloat().coerceAtLeast(1f)
         val totalSeconds = max(durations.sum(), audioDurationMs).coerceAtLeast(1) / 1000f
-        pixelsPerSecond = (viewport / totalSeconds).coerceIn(8f, 147f)
-        val progress = (((pixelsPerSecond - 8f) / (147f - 8f)) * 100f).toInt().coerceIn(0, 100)
+        pixelsPerSecond = (viewport / totalSeconds).coerceIn(8f, maxPixelsPerSecond)
+        val progress = (((pixelsPerSecond - 8f) / (maxPixelsPerSecond - 8f)) * 100f).toInt().coerceIn(0, 100)
         invalidateStaticTimeline()
         requestLayout()
         invalidate()
@@ -4655,7 +4656,7 @@ class TimelineView(context: android.content.Context) : View(context) {
     }
 
     fun setZoomProgress(progress: Int) {
-        val nextScale = 8f + (progress.coerceIn(0, 100) / 100f) * (147f - 8f)
+        val nextScale = 8f + (progress.coerceIn(0, 100) / 100f) * (maxPixelsPerSecond - 8f)
         applyZoomScale(nextScale)
     }
 
