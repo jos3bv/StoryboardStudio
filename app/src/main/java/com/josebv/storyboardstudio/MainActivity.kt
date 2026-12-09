@@ -2923,6 +2923,7 @@ class MainActivity : Activity() {
     }
 
     private fun addFrame() {
+        setStatus("Plano agregado")
         frameDurations.add(3000)
         currentFrame = frameDurations.lastIndex
         drawing.setFrame(currentFrame)
@@ -2933,6 +2934,7 @@ class MainActivity : Activity() {
     }
 
     private fun duplicateFrame() {
+        setStatus("Plano duplicado")
         val target = currentFrame + 1
         drawing.duplicateFrame(currentFrame, target)
         frameDurations.add(target, frameDurations[currentFrame])
@@ -2964,6 +2966,7 @@ class MainActivity : Activity() {
                 frameDurations.add(target, second)
                 currentFrame = target
                 drawing.setFrame(currentFrame)
+                setStatus("Plano cortado")
                 updateFrameStatus()
                 updateTimeline()
                 scheduleAutosave()
@@ -2995,6 +2998,7 @@ class MainActivity : Activity() {
                 drawing.removeFrame(currentFrame)
                 currentFrame = currentFrame.coerceAtMost(frameDurations.lastIndex)
                 drawing.setFrame(currentFrame)
+                setStatus("Plano eliminado")
                 updateFrameStatus()
                 updateTimeline()
                 recordHistory()
@@ -3018,6 +3022,7 @@ class MainActivity : Activity() {
         drawing.moveFrame(from, to)
         currentFrame = to
         drawing.setFrame(currentFrame)
+        setStatus("Plano movido")
         updateFrameStatus()
         updateTimeline()
         recordHistory()
@@ -3848,7 +3853,10 @@ class MainActivity : Activity() {
                     autosaveScheduled = false
                     handler.removeCallbacks(autosaveRunnable)
                 } else autosaveDirty = true
-                if (showMessage) Toast.makeText(this, "Sesión guardada", Toast.LENGTH_SHORT).show()
+                if (showMessage) {
+                    setStatus("Sesión guardada")
+                    Toast.makeText(this, "Sesión guardada", Toast.LENGTH_SHORT).show()
+                }
             } else {
                 setStatus("Error al guardar sesión: ${error.message}")
                 android.util.Log.e("StoryboardStudio", "Session save failed", error)
