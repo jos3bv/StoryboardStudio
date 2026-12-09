@@ -1,6 +1,6 @@
 package com.josebv.storyboardstudio
 
-// BV Storyboarder 0.9.127 - restore original app/version identity in the existing top header.
+// BV Storyboarder 0.9.128 - remove the extra app identity tab; preserve the existing header.
 
 import android.graphics.RectF
 import com.caverock.androidsvg.SVG
@@ -1009,17 +1009,6 @@ class MainActivity : Activity() {
             setPadding(0, 0, dp(8), 0)
         }
         top.addView(status, LinearLayout.LayoutParams(0, -1, 1f))
-        // App identity stays inside the original top header; do not create a second title bar.
-        val brand = TextView(this).apply {
-            text = "BV'Storyboarder  v${packageManager.getPackageInfo(packageName, 0).versionName}"
-            setTextColor(Color.WHITE)
-            textSize = 16f
-            typeface = Typeface.create("sans-serif", Typeface.BOLD)
-            gravity = Gravity.CENTER_VERTICAL or Gravity.RIGHT
-            setPadding(0, 0, dp(14), 0)
-            maxLines = 1
-        }
-        top.addView(brand, LinearLayout.LayoutParams(0, -1, 0.72f))
         headerContainer.addView(top, FrameLayout.LayoutParams(-1, -1))
         headerLoadingBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             isIndeterminate = true
