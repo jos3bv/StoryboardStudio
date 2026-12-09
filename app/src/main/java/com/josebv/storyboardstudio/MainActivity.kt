@@ -182,7 +182,7 @@ class MainActivity : Activity() {
     private var playbackToolbarParent: LinearLayout? = null
     private var playbackControlsHolder: FrameLayout? = null
     private val fullscreenPencilButtons = mutableListOf<Pair<Int, Button>>()
-    private var fullscreenPencilDock: LinearLayout? = null
+    private var fullscreenPencilDock: View? = null
     private var fullscreenColorDock: LinearLayout? = null
     private val pendingHistorySnapshots = ArrayDeque<PendingHistorySnapshot>()
     private var historySnapshotWriteInProgress = false
@@ -1062,16 +1062,6 @@ class MainActivity : Activity() {
             setPadding(0, 0, dp(8), 0)
         }
         top.addView(status, LinearLayout.LayoutParams(0, -1, 1f))
-        headerLoadingBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            isIndeterminate = true
-            visibility = if (activeHeaderLoads > 0) View.VISIBLE else View.GONE
-            indeterminateTintList = android.content.res.ColorStateList.valueOf(Color.rgb(65, 190, 225))
-            progressTintList = android.content.res.ColorStateList.valueOf(Color.rgb(65, 190, 225))
-        }
-        top.addView(headerLoadingBar, LinearLayout.LayoutParams(dp(42), dp(3)).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            setMargins(dp(5), 0, dp(5), 0)
-        })
         // Original application identity, kept inside the existing header row.
         val brand = TextView(this).apply {
             text = "BV'Storyboarder  v${packageManager.getPackageInfo(packageName, 0).versionName}"
@@ -1081,7 +1071,21 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL or Gravity.RIGHT
             setPadding(0, 0, dp(14), 0)
         }
-        top.addView(brand, LinearLayout.LayoutParams(0, -1, 0.72f))
+        val brandColumn = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, dp(14), 0)
+        }
+        brand.gravity = Gravity.CENTER_VERTICAL or Gravity.RIGHT
+        brandColumn.addView(brand, LinearLayout.LayoutParams(-1, 0, 1f))
+        headerLoadingBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            isIndeterminate = true
+            visibility = if (activeHeaderLoads > 0) View.VISIBLE else View.GONE
+            indeterminateTintList = android.content.res.ColorStateList.valueOf(Color.rgb(65, 190, 225))
+            progressTintList = android.content.res.ColorStateList.valueOf(Color.rgb(65, 190, 225))
+        }
+        brandColumn.addView(headerLoadingBar, LinearLayout.LayoutParams(-1, dp(3)))
+        top.addView(brandColumn, LinearLayout.LayoutParams(0, -1, 0.72f))
         headerContainer.addView(top, FrameLayout.LayoutParams(-1, -1))
         fullscreenHeader = headerContainer
         root.addView(headerContainer, LinearLayout.LayoutParams(-1, dp(40)))
@@ -1687,13 +1691,32 @@ class MainActivity : Activity() {
         val pencilDock = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setPadding(dp(3), dp(3), dp(3), dp(3))
-            background = android.graphics.drawable.GradientDrawable().apply {
-                setColor(0xCC353535.toInt())
-                cornerRadius = dp(8).toFloat()
-                setStroke(dp(1), 0x665E5E5E)
+            setPadding(0, 0, 0, 0)
+            background = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
+        }
+        // Color history and grayscale swatches share one uninterrupted tool column.
+        fun addFullscreenSwatch(color: Int, description: String) {
+            val swatch = View(this).apply {
+                setBackgroundColor(color)
+                contentDescription = description
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    drawing.setColor(color)
+                    inlineColorPicker?.setColor(color)
+                    updateSelectedColorIndicator()
+                    scheduleAutosave()
+                }
             }
-            visibility = View.GONE
+            pencilDock.addView(swatch, LinearLayout.LayoutParams(dp(42), dp(32)))
+        }
+        while (recentColors.size < 7) recentColors.add(Color.GRAY)
+        recentColors.take(7).forEachIndexed { index, color ->
+            addFullscreenSwatch(color, "Color reciente " + (index + 1))
+        }
+        intArrayOf(Color.BLACK, 0xFF303030.toInt(), 0xFF555555.toInt(), 0xFF808080.toInt(),
+            0xFFAAAAAA.toInt(), 0xFFD5D5D5.toInt(), Color.WHITE).forEachIndexed { index, color ->
+            addFullscreenSwatch(color, "Escala de grises " + (index + 1))
         }
         fun addFullscreenPencil(toolId: Int, icon: String, description: String, action: () -> Unit) {
             val button = Button(this).apply {
@@ -1763,6 +1786,19 @@ class MainActivity : Activity() {
         })
         canvasArea.addView(pencilDock, FrameLayout.LayoutParams(-2, -2, Gravity.LEFT or Gravity.CENTER_VERTICAL).apply {
             leftMargin = dp(88)
+        })
+        fullscreenPencilDock = pencilDock
+        fullscreenColorDock = pencilDock
+        val toolDockScroll = android.widget.ScrollView(this).apply {
+            isFillViewport = false
+            isVerticalScrollBarEnabled = false
+            clipToPadding = false
+            addView(pencilDock, android.widget.ScrollView.LayoutParams(-1, -2))
+            visibility = View.GONE
+        }
+        fullscreenPencilDock = toolDockScroll
+        canvasArea.addView(toolDockScroll, FrameLayout.LayoutParams(dp(42), dp(520), Gravity.LEFT or Gravity.CENTER_VERTICAL).apply {
+            leftMargin = dp(10)
         })
         updateActiveToolButton()
 
@@ -2012,7 +2048,6 @@ class MainActivity : Activity() {
             }
         }
         fullscreenPencilDock?.visibility = if (enabled) View.VISIBLE else View.GONE
-        fullscreenColorDock?.visibility = if (enabled) View.VISIBLE else View.GONE
         fullscreenHeader?.visibility = if (enabled) View.GONE else View.VISIBLE
         fullscreenSidebar?.visibility = if (enabled) View.GONE else View.VISIBLE
         fullscreenTimeline?.visibility = if (enabled) View.GONE else View.VISIBLE
@@ -2416,23 +2451,22 @@ class MainActivity : Activity() {
     }
 
     private fun refreshFullscreenColorDock() {
-        val recentColumn = fullscreenColorDock?.getChildAt(0) as? LinearLayout ?: return
-        recentColumn.removeAllViews()
+        val dock = fullscreenColorDock ?: return
+        if (dock.childCount < 17) return
+        dock.removeViews(0, 7)
         while (recentColors.size < 7) recentColors.add(Color.GRAY)
         recentColors.take(7).forEachIndexed { index, color ->
             val chip = View(this).apply {
-                background = android.graphics.drawable.GradientDrawable().apply {
-                    setColor(color); cornerRadius = dp(2).toFloat(); setStroke(dp(1), 0x665E5E5E)
-                }
+                setBackgroundColor(color)
                 contentDescription = "Color reciente " + (index + 1)
                 setOnClickListener {
-                    drawing.setColor(color); inlineColorPicker?.setColor(color)
-                    updateSelectedColorIndicator(); scheduleAutosave()
+                    drawing.setColor(color)
+                    inlineColorPicker?.setColor(color)
+                    updateSelectedColorIndicator()
+                    scheduleAutosave()
                 }
             }
-            recentColumn.addView(chip, LinearLayout.LayoutParams(dp(32), dp(32)).apply {
-                setMargins(dp(1), dp(1), dp(1), dp(1))
-            })
+            dock.addView(chip, index, LinearLayout.LayoutParams(dp(42), dp(32)))
         }
     }
 
