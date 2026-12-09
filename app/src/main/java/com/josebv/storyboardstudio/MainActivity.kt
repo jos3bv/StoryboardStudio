@@ -1,6 +1,6 @@
 package com.josebv.storyboardstudio
 
-// BV Storyboarder 0.9.128 - remove the extra app identity tab; preserve the existing header.
+// BV Storyboarder 0.9.129 - restore original header identity and keep Android system bars hidden.
 
 import android.graphics.RectF
 import com.caverock.androidsvg.SVG
@@ -879,10 +879,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        window.decorView.systemUiVisibility =
-            View.SYSTEM_UI_FLAG_FULLSCREEN or
-            View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
-            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+        hideSystemBars()
         buildInterface()
         if (Build.VERSION.SDK_INT >= 23 && checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(android.Manifest.permission.WRITE_EXTERNAL_STORAGE), 910)
@@ -891,6 +888,19 @@ class MainActivity : Activity() {
         }
     }
 
+    // Keep Android system bars hidden so the original app header remains the only top bar.
+    // Reapply immersive mode when focus returns from system UI gestures.
+    private fun hideSystemBars() {
+        window.decorView.systemUiVisibility =
+            View.SYSTEM_UI_FLAG_FULLSCREEN or
+            View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) hideSystemBars()
+    }
     private fun initializeSessionStorage() {
         prepareStorageFolders()
         clearStaleHistoryFiles()
@@ -1009,6 +1019,16 @@ class MainActivity : Activity() {
             setPadding(0, 0, dp(8), 0)
         }
         top.addView(status, LinearLayout.LayoutParams(0, -1, 1f))
+        // Original application identity, kept inside the existing header row.
+        val brand = TextView(this).apply {
+            text = "BV'Storyboarder  v${packageManager.getPackageInfo(packageName, 0).versionName}"
+            setTextColor(Color.WHITE)
+            textSize = 16f
+            typeface = Typeface.create("sans-serif", Typeface.BOLD)
+            gravity = Gravity.CENTER_VERTICAL or Gravity.RIGHT
+            setPadding(0, 0, dp(14), 0)
+        }
+        top.addView(brand, LinearLayout.LayoutParams(0, -1, 0.72f))
         headerContainer.addView(top, FrameLayout.LayoutParams(-1, -1))
         headerLoadingBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             isIndeterminate = true
