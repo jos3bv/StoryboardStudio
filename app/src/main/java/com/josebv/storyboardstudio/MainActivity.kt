@@ -290,7 +290,8 @@ class MainActivity : Activity() {
                     input.closeEntry()
                 }
             }
-            patches.groupBy { it.frame to it.layer }.forEach { (key, layerPatches) ->
+            val patchGroups = patches.groupBy { it.frame to it.layer }
+            patchGroups.forEach { (key, layerPatches) ->
                 val frameIndex = key.first
                 val relativePath = when (key.second) {
                     0 -> "frames/frame_${frameIndex}.png"
@@ -349,6 +350,44 @@ class MainActivity : Activity() {
                     if (!target.isRecycled) target.recycle()
                 }
             }
+            // The original base may not yet declare a background/third-layer PNG
+            // when the first stroke on that layer was recorded. Add archive references
+            // for every layer image that has just been materialized.
+            val manifestFile = File(workDirectory, "manifest.json")
+            val manifestRoot = JSONObject(manifestFile.readText(Charsets.UTF_8))
+            val drawingManifest = manifestRoot.optJSONObject("drawing")
+                ?: throw java.io.IOException("El punto base no contiene los datos del lienzo")
+            val frameArray = drawingManifest.optJSONArray("frames") ?: JSONArray().also {
+                drawingManifest.put("frames", it)
+            }
+            patchGroups.keys.forEach { key ->
+                val frameIndex = key.first
+                var frameObject: JSONObject? = null
+                for (index in 0 until frameArray.length()) {
+                    val candidate = frameArray.optJSONObject(index) ?: continue
+                    if (candidate.optInt("index", -1) == frameIndex) {
+                        frameObject = candidate
+                        break
+                    }
+                }
+                if (frameObject == null) {
+                    frameObject = JSONObject().apply {
+                        put("index", frameIndex)
+                        put("paperColor", drawingManifest.optInt("paperColor", Color.WHITE))
+                        put("foregroundVisible", true)
+                        put("backgroundVisible", true)
+                        put("thirdVisible", true)
+                    }
+                    frameArray.put(frameObject)
+                }
+                when (key.second) {
+                    0 -> frameObject.put("bitmapEntry", "frames/frame_${frameIndex}.png")
+                    1 -> frameObject.put("backgroundBitmapEntry", "background/frame_${frameIndex}.png")
+                    2 -> frameObject.put("thirdLayerBitmapEntry", "third_layer/frame_${frameIndex}.png")
+                }
+            }
+            FileOutputStream(manifestFile).buffered().use { it.write(manifestRoot.toString().toByteArray(Charsets.UTF_8)) }
+
             ZipOutputStream(FileOutputStream(tempFile).buffered()).use { output ->
                 output.setLevel(Deflater.BEST_SPEED)
                 workDirectory.walkTopDown().filter { it.isFile }.forEach { file ->
@@ -404,10 +443,10 @@ class MainActivity : Activity() {
         try {
             historyCompactionExecutor.execute {
                 var compactedBase: File? = null
-                var failure: Exception? = null
+                var failure: Throwable? = null
                 try {
                     compactedBase = compactHistoryArchive(base, prefixPatches)
-                } catch (error: Exception) {
+                } catch (error: Throwable) {
                     failure = error
                     android.util.Log.w("StoryboardStudio", "History compaction skipped", error)
                 }
@@ -431,7 +470,11 @@ class MainActivity : Activity() {
                             }
                             val newBase = compactedBase!!
                             val rebasedUndo = undoHistory.map { checkpoint ->
-                                HistoryCheckpoint(newBase, rebaseTail(checkpoint.patchTail), checkpoint.lastStrokePatch)
+                                HistoryCheckpoint(
+                                    newBase,
+                                    rebaseTail(checkpoint.patchTail),
+                                    if (checkpoint === oldest) null else checkpoint.lastStrokePatch
+                                )
                             }
                             val rebasedCurrent = HistoryCheckpoint(newBase, rebaseTail(current.patchTail), current.lastStrokePatch)
                             undoHistory.clear()
@@ -456,7 +499,7 @@ class MainActivity : Activity() {
     }
 
     private fun clearStaleHistoryFiles() {
-        try { historyDirectory.listFiles()?.forEach { it.delete() } }
+        try { historyDirectory.listFiles()?.forEach { if (it.isDirectory) it.deleteRecursively() else it.delete() } }
         catch (e: Exception) {
             android.util.Log.w("StoryboardStudio", "Could not clear temporary history", e)
         }
