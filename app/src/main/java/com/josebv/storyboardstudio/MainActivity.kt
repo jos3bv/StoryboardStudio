@@ -1742,51 +1742,6 @@ class MainActivity : Activity() {
         addFullscreenPencil(2, "ic_pencil_2", "Lápiz de fondo") { drawing.setBackgroundPencil(true) }
         addFullscreenPencil(4, "ic_pencil_3", "Lápiz de capa 3") { drawing.setThirdPencil(true) }
         fullscreenPencilDock = pencilDock
-        val colorDock = LinearLayout(this).apply {
-            visibility = View.GONE
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            setPadding(dp(3), dp(3), dp(3), dp(3))
-            background = android.graphics.drawable.GradientDrawable().apply {
-                setColor(0xCC353535.toInt()); cornerRadius = dp(8).toFloat()
-                setStroke(dp(1), 0x665E5E5E)
-            }
-        }
-        val recentDock = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER }
-        val grayDock = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER }
-        fun addFullscreenSwatch(parent: LinearLayout, color: Int, description: String) {
-            val swatch = View(this).apply {
-                background = android.graphics.drawable.GradientDrawable().apply {
-                    setColor(color); cornerRadius = dp(2).toFloat(); setStroke(dp(1), 0x665E5E5E)
-                }
-                contentDescription = description
-                isClickable = true; isFocusable = true
-                setOnClickListener {
-                    drawing.setColor(color); inlineColorPicker?.setColor(color)
-                    updateSelectedColorIndicator(); scheduleAutosave()
-                }
-            }
-            parent.addView(swatch, LinearLayout.LayoutParams(dp(32), dp(32)).apply {
-                setMargins(dp(1), dp(1), dp(1), dp(1))
-            })
-        }
-        while (recentColors.size < 7) recentColors.add(Color.GRAY)
-        recentColors.take(7).forEachIndexed { index, color ->
-            addFullscreenSwatch(recentDock, color, "Color reciente " + (index + 1))
-        }
-        intArrayOf(Color.BLACK, 0xFF303030.toInt(), 0xFF555555.toInt(), 0xFF808080.toInt(),
-            0xFFAAAAAA.toInt(), 0xFFD5D5D5.toInt(), Color.WHITE).forEachIndexed { index, color ->
-            addFullscreenSwatch(grayDock, color, "Escala de grises " + (index + 1))
-        }
-        colorDock.addView(recentDock)
-        colorDock.addView(grayDock, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(3) })
-        fullscreenColorDock = colorDock
-        canvasArea.addView(colorDock, FrameLayout.LayoutParams(-2, -2, Gravity.LEFT or Gravity.CENTER_VERTICAL).apply {
-            leftMargin = dp(10)
-        })
-        canvasArea.addView(pencilDock, FrameLayout.LayoutParams(-2, -2, Gravity.LEFT or Gravity.CENTER_VERTICAL).apply {
-            leftMargin = dp(88)
-        })
         fullscreenPencilDock = pencilDock
         fullscreenColorDock = pencilDock
         val toolDockScroll = android.widget.ScrollView(this).apply {
