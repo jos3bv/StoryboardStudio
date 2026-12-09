@@ -1704,9 +1704,9 @@ class MainActivity : Activity() {
                     scheduleAutosave()
                 }
             }
-            pencilDock.addView(swatch, LinearLayout.LayoutParams(dp(32), dp(32)).apply {
+            pencilDock.addView(swatch, LinearLayout.LayoutParams(dp(30), dp(30)).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
-                setMargins(0, dp(1), 0, dp(1))
+                setMargins(0, 0, 0, 0)
             })
         }
         while (recentColors.size < 7) recentColors.add(Color.GRAY)
@@ -2421,9 +2421,9 @@ class MainActivity : Activity() {
                     scheduleAutosave()
                 }
             }
-            dock.addView(chip, index, LinearLayout.LayoutParams(dp(32), dp(32)).apply {
+            dock.addView(chip, index, LinearLayout.LayoutParams(dp(30), dp(30)).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
-                setMargins(0, dp(1), 0, dp(1))
+                setMargins(0, 0, 0, 0)
             })
         }
     }
@@ -2522,7 +2522,7 @@ class MainActivity : Activity() {
                 val matrix = android.graphics.Matrix()
                 brand.paint.shader = sweep
                 brandLoadingAnimator = android.animation.ValueAnimator.ofFloat(-width, width).apply {
-                    duration = 3000L
+                    duration = 1000L
                     repeatCount = android.animation.ValueAnimator.INFINITE
                     interpolator = android.view.animation.LinearInterpolator()
                     addUpdateListener { animator ->
