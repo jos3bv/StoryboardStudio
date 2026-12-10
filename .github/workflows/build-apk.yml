@@ -1,4 +1,4 @@
-name: Build BV Storyboarder APK # release 0.9.142
+name: Build BV Storyboarder APK # release 0.9.143
 
 on:
   workflow_dispatch:
@@ -93,7 +93,7 @@ jobs:
         run: |
           set -euo pipefail
           SOURCE_APK="app/build/outputs/apk/debug/app-debug.apk"
-          VERSIONED_APK="app/build/outputs/apk/debug/BV-Storyboarder-0.9.142.apk"
+          VERSIONED_APK="app/build/outputs/apk/debug/BV-Storyboarder-0.9.143.apk"
           test -s "$SOURCE_APK"
           mv "$SOURCE_APK" "$VERSIONED_APK"
           test -s "$VERSIONED_APK"
@@ -101,7 +101,7 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: BV-Storyboarder-0.9.142
-          path: app/build/outputs/apk/debug/BV-Storyboarder-0.9.142.apk
+          name: BV-Storyboarder-0.9.143
+          path: app/build/outputs/apk/debug/BV-Storyboarder-0.9.143.apk
           if-no-files-found: error
           retention-days: 30

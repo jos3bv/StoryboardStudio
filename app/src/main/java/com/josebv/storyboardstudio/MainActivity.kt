@@ -1,6 +1,6 @@
 package com.josebv.storyboardstudio
 
-// BV Storyboarder 0.9.134 - enforce immersive fullscreen after window content is attached.
+// BV Storyboarder 0.9.143 - lasso perspective transform, anchored zoom and fullscreen controls.
 
 import android.graphics.RectF
 import com.caverock.androidsvg.SVG
@@ -184,6 +184,7 @@ class MainActivity : Activity() {
     private var playbackControlsHolder: FrameLayout? = null
     private val fullscreenPencilButtons = mutableListOf<Pair<Int, Button>>()
     private var fullscreenPencilDock: View? = null
+    private var fullscreenEyedropperButton: Button? = null
     private var fullscreenColorDock: LinearLayout? = null
     private val pendingHistorySnapshots = ArrayDeque<PendingHistorySnapshot>()
     private var historySnapshotWriteInProgress = false
@@ -1741,6 +1742,24 @@ class MainActivity : Activity() {
         addFullscreenPencil(0, "ic_pencil", "Lápiz de capa principal") { drawing.setEraser(false) }
         addFullscreenPencil(2, "ic_pencil_2", "Lápiz de fondo") { drawing.setBackgroundPencil(true) }
         addFullscreenPencil(4, "ic_pencil_3", "Lápiz de capa 3") { drawing.setThirdPencil(true) }
+        fullscreenEyedropperButton = Button(this).apply {
+            text = ""
+            contentDescription = "Cuentagotas"
+            isAllCaps = false
+            minWidth = 0; minimumWidth = 0; minHeight = 0; minimumHeight = 0
+            setPadding(0, 0, 0, 0)
+            gravity = Gravity.CENTER
+            background = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
+            elevation = 0f
+            stateListAnimator = null
+            setOnClickListener {
+                drawing.activateEyedropper()
+                updateActiveToolButton()
+                setStatus("Toca el lienzo para capturar un color")
+            }
+            setButtonIcon(this, "ic_eyedropper_custom", 24)
+        }
+        pencilDock.addView(fullscreenEyedropperButton, LinearLayout.LayoutParams(dp(34), dp(34)))
         fullscreenColorDock = pencilDock
         val toolDockScroll = android.widget.ScrollView(this).apply {
             isFillViewport = true
@@ -2010,7 +2029,7 @@ class MainActivity : Activity() {
         (fullscreenSliderRail?.layoutParams as? FrameLayout.LayoutParams)?.let { params ->
             // Canvas begins immediately below the header in normal mode and at
             // the screen edge in fullscreen; the same 6dp overlap aligns the track.
-            params.topMargin = -dp(6)
+            params.topMargin = if (enabled) dp(28) else -dp(6)
             fullscreenSliderRail?.layoutParams = params
         }
         showPanelsButton?.visibility = View.VISIBLE
@@ -2235,6 +2254,11 @@ class MainActivity : Activity() {
         }
         val activeTool = drawing.activeToolId()
         val activePencilLayer = if (activeTool == 1 || activeTool == 3 || activeTool == 5) activeTool - 1 else activeTool
+        fullscreenEyedropperButton?.let { button ->
+            val selected = drawing.isEyedropperActive()
+            button.tag = selected
+            button.compoundDrawables.getOrNull(1)?.alpha = if (selected) 255 else 128
+        }
         fullscreenPencilButtons.forEach { (toolId, button) ->
             val selected = activePencilLayer == toolId
             val eraserSelected = activeTool == toolId + 1
@@ -2513,16 +2537,19 @@ class MainActivity : Activity() {
             brand.post {
                 if (activeHeaderLoads <= 0 || brand.width <= 0) return@post
                 val width = brand.width.toFloat()
+                // TextView applies this shader only to the logo glyphs, so the sweep
+                // remains clipped to the brand mark instead of painting the whole header.
+                val sweepWidth = (width * 0.52f).coerceAtLeast(1f)
                 val sweep = android.graphics.LinearGradient(
-                    0f, 0f, width * 0.42f, 0f,
-                    intArrayOf(Color.WHITE, Color.WHITE, Color.rgb(65, 190, 225), Color.WHITE, Color.WHITE),
-                    floatArrayOf(0f, 0.32f, 0.5f, 0.68f, 1f),
+                    0f, 0f, sweepWidth, 0f,
+                    intArrayOf(Color.WHITE, Color.rgb(65, 190, 225), Color.WHITE),
+                    floatArrayOf(0f, 0.5f, 1f),
                     android.graphics.Shader.TileMode.CLAMP
                 )
                 val matrix = android.graphics.Matrix()
                 brand.paint.shader = sweep
-                brandLoadingAnimator = android.animation.ValueAnimator.ofFloat(-width, width).apply {
-                    duration = 1000L
+                brandLoadingAnimator = android.animation.ValueAnimator.ofFloat(-sweepWidth, width).apply {
+                    duration = 2000L
                     repeatCount = android.animation.ValueAnimator.INFINITE
                     interpolator = android.view.animation.LinearInterpolator()
                     addUpdateListener { animator ->
@@ -6226,6 +6253,17 @@ class DrawingView(context: android.content.Context) : View(context) {
         strokeWidth = 3f
         pathEffect = android.graphics.DashPathEffect(floatArrayOf(12f, 8f), 0f)
     }
+    private val selectionHandlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(35, 155, 235)
+        style = Paint.Style.FILL
+    }
+    private val selectionHandleBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        style = Paint.Style.STROKE
+        strokeWidth = 2.5f
+    }
+    private val selectionWarpMatrix = Matrix()
+    private val selectionOutlinePath = Path()
     private val lassoPath = Path()
     private val lassoPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.rgb(35, 155, 235)
@@ -6282,6 +6320,9 @@ class DrawingView(context: android.content.Context) : View(context) {
     private var selectedBackgroundPixels: Bitmap? = null
     private var selectedThirdPixels: Bitmap? = null
     private var selectionPixelBounds = RectF()
+    private var selectionRestorePath: Path? = null
+    private var selectionWarpCorners: Array<PointF>? = null
+    private var activeSelectionCorner = -1
     private var selectionCenterX = 0f
     private var selectionCenterY = 0f
     private var selectionTranslateX = 0f
@@ -7628,16 +7669,25 @@ class DrawingView(context: android.content.Context) : View(context) {
         drawNote(canvas, frame)
         val layer = canvas.save()
         if (hasSelection() && (selectedPixels != null || selectedBackgroundPixels != null || selectedThirdPixels != null)) {
-            canvas.save()
-            canvas.translate(selectionTranslateX, selectionTranslateY)
-            canvas.rotate(selectionRotation, selectionCenterX, selectionCenterY)
-            canvas.scale(selectionScale, selectionScale, selectionCenterX, selectionCenterY)
-            // Preserve the original layer order while the selection floats.
-            selectedThirdPixels?.let { canvas.drawBitmap(it, selectionPixelBounds.left, selectionPixelBounds.top, selectionBitmapPaint) }
-            selectedBackgroundPixels?.let { canvas.drawBitmap(it, selectionPixelBounds.left, selectionPixelBounds.top, selectionBitmapPaint) }
-            selectedPixels?.let { canvas.drawBitmap(it, selectionPixelBounds.left, selectionPixelBounds.top, selectionBitmapPaint) }
-            canvas.drawRect(selectionPixelBounds, selectionOutlinePaint)
-            canvas.restore()
+            // A four-point projective matrix maps the original rectangular crop to
+            // the independently movable corner pins without resampling source data.
+            val matrix = selectionBitmapMatrix()
+            if (matrix != null) {
+                selectedThirdPixels?.let { canvas.drawBitmap(it, matrix, selectionBitmapPaint) }
+                selectedBackgroundPixels?.let { canvas.drawBitmap(it, matrix, selectionBitmapPaint) }
+                selectedPixels?.let { canvas.drawBitmap(it, matrix, selectionBitmapPaint) }
+                drawSelectionCornerFrame(canvas, boardScale)
+            } else {
+                canvas.save()
+                canvas.translate(selectionTranslateX, selectionTranslateY)
+                canvas.rotate(selectionRotation, selectionCenterX, selectionCenterY)
+                canvas.scale(selectionScale, selectionScale, selectionCenterX, selectionCenterY)
+                selectedThirdPixels?.let { canvas.drawBitmap(it, selectionPixelBounds.left, selectionPixelBounds.top, selectionBitmapPaint) }
+                selectedBackgroundPixels?.let { canvas.drawBitmap(it, selectionPixelBounds.left, selectionPixelBounds.top, selectionBitmapPaint) }
+                selectedPixels?.let { canvas.drawBitmap(it, selectionPixelBounds.left, selectionPixelBounds.top, selectionBitmapPaint) }
+                canvas.drawRect(selectionPixelBounds, selectionOutlinePaint)
+                canvas.restore()
+            }
         } else if (hasSelection()) {
             canvas.save()
             canvas.translate(selectionTranslateX, selectionTranslateY)
@@ -7681,26 +7731,36 @@ class DrawingView(context: android.content.Context) : View(context) {
 
     fun confirmSelection(copySource: Boolean = false) {
         if (selectedPixels != null || selectedBackgroundPixels != null || selectedThirdPixels != null) {
-            val transformChanged = kotlin.math.abs(selectionTranslateX) > 0.01f ||
+            val baseCorners = selectionBaseCorners()
+            val warpCorners = selectionWarpCorners ?: baseCorners
+            val warpChanged = warpCorners.indices.any { index ->
+                kotlin.math.abs(warpCorners[index].x - baseCorners[index].x) > 0.01f ||
+                    kotlin.math.abs(warpCorners[index].y - baseCorners[index].y) > 0.01f
+            }
+            val transformChanged = warpChanged || kotlin.math.abs(selectionTranslateX) > 0.01f ||
                 kotlin.math.abs(selectionTranslateY) > 0.01f ||
                 kotlin.math.abs(selectionRotation) > 0.01f ||
                 kotlin.math.abs(selectionScale - 1f) > 0.001f
+            val selectionMatrix = selectionBitmapMatrix()
             fun applyLayerSelection(selection: Bitmap?, target: Bitmap?) {
                 if (selection == null || target == null) return
                 val targetCanvas = Canvas(target)
                 if (copySource) {
                     val restorePaint = Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC) }
+                    targetCanvas.save()
+                    selectionRestorePath?.let { targetCanvas.clipPath(it) }
                     targetCanvas.drawBitmap(selection, selectionPixelBounds.left, selectionPixelBounds.top, restorePaint)
+                    targetCanvas.restore()
                     restorePaint.xfermode = null
                 }
                 if (!copySource || transformChanged) {
-                    targetCanvas.save()
-                    targetCanvas.translate(selectionTranslateX, selectionTranslateY)
-                    targetCanvas.rotate(selectionRotation, selectionCenterX, selectionCenterY)
-                    targetCanvas.scale(selectionScale, selectionScale, selectionCenterX, selectionCenterY)
-                    targetCanvas.drawBitmap(selection, selectionPixelBounds.left, selectionPixelBounds.top,
-                        Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
-                    targetCanvas.restore()
+                    if (selectionMatrix != null) {
+                        targetCanvas.drawBitmap(selection, selectionMatrix,
+                            Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+                    } else {
+                        targetCanvas.drawBitmap(selection, selectionPixelBounds.left, selectionPixelBounds.top,
+                            Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+                    }
                 }
                 if (!selection.isRecycled) selection.recycle()
             }
@@ -7761,7 +7821,11 @@ class DrawingView(context: android.content.Context) : View(context) {
             if (selection == null) return
             if (target != null) {
                 val restorePaint = Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC) }
-                Canvas(target).drawBitmap(selection, selectionPixelBounds.left, selectionPixelBounds.top, restorePaint)
+                val targetCanvas = Canvas(target)
+                targetCanvas.save()
+                selectionRestorePath?.let { targetCanvas.clipPath(it) }
+                targetCanvas.drawBitmap(selection, selectionPixelBounds.left, selectionPixelBounds.top, restorePaint)
+                targetCanvas.restore()
                 restorePaint.xfermode = null
             }
             if (!selection.isRecycled) selection.recycle()
@@ -7791,6 +7855,85 @@ class DrawingView(context: android.content.Context) : View(context) {
     private fun resetPixelSelectionTransform() {
         selectionTranslateX = 0f; selectionTranslateY = 0f; selectionRotation = 0f; selectionScale = 1f
         selectionPixelBounds = RectF()
+        selectionRestorePath = null
+        selectionWarpCorners = null
+        activeSelectionCorner = -1
+    }
+
+    private fun selectionBaseCorners(): Array<PointF> = arrayOf(
+        PointF(selectionPixelBounds.left, selectionPixelBounds.top),
+        PointF(selectionPixelBounds.right, selectionPixelBounds.top),
+        PointF(selectionPixelBounds.right, selectionPixelBounds.bottom),
+        PointF(selectionPixelBounds.left, selectionPixelBounds.bottom)
+    )
+
+    private fun selectionAffinePoint(point: PointF): PointF {
+        val radians = Math.toRadians(selectionRotation.toDouble())
+        val cosine = kotlin.math.cos(radians).toFloat()
+        val sine = kotlin.math.sin(radians).toFloat()
+        val x = (point.x - selectionCenterX) * selectionScale
+        val y = (point.y - selectionCenterY) * selectionScale
+        return PointF(
+            selectionCenterX + x * cosine - y * sine + selectionTranslateX,
+            selectionCenterY + x * sine + y * cosine + selectionTranslateY
+        )
+    }
+
+    private fun selectionInverseAffinePoint(point: PointF): PointF {
+        val scale = selectionScale.coerceAtLeast(0.0001f)
+        val radians = Math.toRadians(-selectionRotation.toDouble())
+        val cosine = kotlin.math.cos(radians).toFloat()
+        val sine = kotlin.math.sin(radians).toFloat()
+        val x = (point.x - selectionCenterX - selectionTranslateX) / scale
+        val y = (point.y - selectionCenterY - selectionTranslateY) / scale
+        return PointF(selectionCenterX + x * cosine - y * sine, selectionCenterY + x * sine + y * cosine)
+    }
+
+    private fun selectionDisplayCorners(): Array<PointF> =
+        (selectionWarpCorners ?: selectionBaseCorners()).map { selectionAffinePoint(it) }.toTypedArray()
+
+    private fun selectionBitmapMatrix(): Matrix? {
+        val width = selectionPixelBounds.width()
+        val height = selectionPixelBounds.height()
+        if (width <= 0f || height <= 0f) return null
+        val corners = selectionDisplayCorners()
+        val source = floatArrayOf(0f, 0f, width, 0f, width, height, 0f, height)
+        val destination = FloatArray(8)
+        corners.forEachIndexed { index, point ->
+            destination[index * 2] = point.x
+            destination[index * 2 + 1] = point.y
+        }
+        return selectionWarpMatrix.takeIf { it.setPolyToPoly(source, 0, destination, 0, 4) }
+    }
+
+    private fun drawSelectionCornerFrame(canvas: Canvas, boardScale: Float) {
+        val corners = selectionDisplayCorners()
+        selectionOutlinePath.reset()
+        selectionOutlinePath.moveTo(corners[0].x, corners[0].y)
+        for (index in 1 until corners.size) selectionOutlinePath.lineTo(corners[index].x, corners[index].y)
+        selectionOutlinePath.close()
+        canvas.drawPath(selectionOutlinePath, selectionOutlinePaint)
+        val radius = (9f * resources.displayMetrics.density * 120f / (boardScale * viewportScale)).coerceIn(7f, 64f)
+        corners.forEach { point ->
+            canvas.drawCircle(point.x, point.y, radius, selectionHandlePaint)
+            canvas.drawCircle(point.x, point.y, radius, selectionHandleBorderPaint)
+        }
+    }
+
+    private fun hitSelectionCorner(point: PointF, boardScale: Float): Int {
+        if (selectedPixels == null && selectedBackgroundPixels == null && selectedThirdPixels == null) return -1
+        val radius = (22f * resources.displayMetrics.density * 120f / (boardScale * viewportScale)).coerceIn(16f, 100f)
+        val radiusSquared = radius * radius
+        val corners = selectionDisplayCorners()
+        var closest = -1
+        var closestDistance = Float.MAX_VALUE
+        corners.forEachIndexed { index, corner ->
+            val dx = corner.x - point.x
+            val dy = corner.y - point.y
+            val distance = dx * dx + dy * dy
+            if (distance < closestDistance) { closestDistance = distance; closest = index }
+        }
+        return closest.takeIf { it >= 0 && closestDistance <= radiusSquared } ?: -1
     }
 
     private fun selectionBounds(): RectF {
@@ -7859,6 +8002,7 @@ class DrawingView(context: android.content.Context) : View(context) {
             for (i in 1 until lassoPoints.size) lineTo(lassoPoints[i].x, lassoPoints[i].y)
             close()
         }
+        selectionRestorePath = Path(absoluteMaskPath)
         fun clearSelectedArea(source: Bitmap?) {
             if (source == null) return
             val eraseCanvas = Canvas(source)
@@ -7876,6 +8020,8 @@ class DrawingView(context: android.content.Context) : View(context) {
         releaseInProgressSurface()
         selectionPixelBounds = RectF(left.toFloat(), top.toFloat(), right.toFloat(), bottom.toFloat())
         selectionCenterX = selectionPixelBounds.centerX(); selectionCenterY = selectionPixelBounds.centerY()
+        selectionWarpCorners = selectionBaseCorners()
+        activeSelectionCorner = -1
         selectionTranslateX = 0f; selectionTranslateY = 0f; selectionRotation = 0f; selectionScale = 1f
         lassoPoints.clear()
         invalidate()
@@ -7926,13 +8072,31 @@ class DrawingView(context: android.content.Context) : View(context) {
         val angle = Math.toDegrees(kotlin.math.atan2(dy.toDouble(), dx.toDouble())).toFloat()
 
         if (previousSpan > 0f) {
-            viewportScale = (viewportScale * (span / previousSpan)).coerceIn(0.25f, 6f)
+            val oldScale = viewportScale
+            val oldRotation = viewportRotation
+            val oldPanX = viewportPanX
+            val oldPanY = viewportPanY
+            val nextScale = (oldScale * (span / previousSpan)).coerceIn(0.25f, 6f)
             var angleDelta = angle - previousAngle
             while (angleDelta > 180f) angleDelta -= 360f
             while (angleDelta < -180f) angleDelta += 360f
-            viewportRotation += angleDelta
-            viewportPanX += midX - previousMidX
-            viewportPanY += midY - previousMidY
+            val nextRotation = oldRotation + angleDelta
+            val oldRadians = Math.toRadians(oldRotation.toDouble())
+            val oldCos = kotlin.math.cos(oldRadians).toFloat()
+            val oldSin = kotlin.math.sin(oldRadians).toFloat()
+            val oldLocalX = (previousMidX - width / 2f - oldPanX) / oldScale
+            val oldLocalY = (previousMidY - height / 2f - oldPanY) / oldScale
+            val anchorX = width / 2f + oldCos * oldLocalX + oldSin * oldLocalY
+            val anchorY = height / 2f - oldSin * oldLocalX + oldCos * oldLocalY
+            val nextRadians = Math.toRadians(nextRotation.toDouble())
+            val nextCos = kotlin.math.cos(nextRadians).toFloat()
+            val nextSin = kotlin.math.sin(nextRadians).toFloat()
+            val relativeX = anchorX - width / 2f
+            val relativeY = anchorY - height / 2f
+            viewportScale = nextScale
+            viewportRotation = nextRotation
+            viewportPanX = midX - width / 2f - nextScale * (nextCos * relativeX - nextSin * relativeY)
+            viewportPanY = midY - height / 2f - nextScale * (nextSin * relativeX + nextCos * relativeY)
             invalidate()
         }
         previousSpan = span
@@ -8288,6 +8452,9 @@ class DrawingView(context: android.content.Context) : View(context) {
                     } else {
                         selectionLastX = event.x; selectionLastY = event.y
                         selectionLastSpan = 0f
+                        activeSelectionCorner = hitSelectionCorner(
+                            viewToDrawingPoint(event.x, event.y, left, top, boardScale), boardScale
+                        )
                     }
                     invalidate()
                     return true
@@ -8310,6 +8477,10 @@ class DrawingView(context: android.content.Context) : View(context) {
                         if ((last == null || kotlin.math.hypot((point.x-last.x).toDouble(), (point.y-last.y).toDouble()) >= 3.5) && lassoPoints.size < 1800) {
                             lassoPoints.add(point)
                         }
+                    } else if (hasSelection() && activeSelectionCorner >= 0 && event.pointerCount == 1) {
+                        val point = viewToDrawingPoint(event.x, event.y, left, top, boardScale)
+                        val basePoint = selectionInverseAffinePoint(point)
+                        selectionWarpCorners?.get(activeSelectionCorner)?.set(basePoint.x, basePoint.y)
                     } else if (hasSelection() && event.pointerCount >= 2) {
                         val p0 = viewToDrawingPoint(event.getX(0), event.getY(0), left, top, boardScale)
                         val p1 = viewToDrawingPoint(event.getX(1), event.getY(1), left, top, boardScale)
@@ -8333,8 +8504,21 @@ class DrawingView(context: android.content.Context) : View(context) {
                     invalidate()
                     return true
                 }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                MotionEvent.ACTION_UP -> {
                     if (lassoEnabled) finishLasso()
+                    activeSelectionCorner = -1
+                    parent?.requestDisallowInterceptTouchEvent(false)
+                    return true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    if (lassoEnabled) {
+                        lassoEnabled = false
+                        lassoPoints.clear()
+                        releaseInProgressSurface()
+                        onLassoStateChanged?.invoke(false)
+                        invalidate()
+                    }
+                    activeSelectionCorner = -1
                     parent?.requestDisallowInterceptTouchEvent(false)
                     return true
                 }
