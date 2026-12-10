@@ -95,6 +95,12 @@ private data class ProjectSaveSnapshot(val manifest: String, val entries: List<S
 }
 private data class PendingHistorySnapshot(val file: File, val snapshot: ProjectSaveSnapshot, val generation: Long, val onComplete: () -> Unit)
 
+private fun android.content.Context.showCenteredToast(message: CharSequence, duration: Int = Toast.LENGTH_SHORT) {
+    Toast.makeText(this, message, duration).apply {
+        setGravity(Gravity.CENTER, 0, 0)
+    }.show()
+}
+
 class MainActivity : Activity() {
     companion object { private const val REQUEST_IMAGE = 8042; private const val REQUEST_SRT = 8043; private const val REQUEST_SESSION = 8044 }
     private lateinit var drawing: DrawingView
@@ -752,11 +758,11 @@ class MainActivity : Activity() {
             if (saveSnapshot) saveLocalSnapshot()
             applySessionJson(packageData.first, File(packageData.second, "frames"))
             resetHistory(reuseAutosave = false)
-            Toast.makeText(this, successMessage, Toast.LENGTH_SHORT).show()
+            this.showCenteredToast(successMessage, Toast.LENGTH_SHORT)
         } catch (error: Exception) {
             loaded?.second?.takeIf { activeSessionAssetDirectory != it }?.deleteRecursively()
             setStatus("No se pudo abrir la sesión: ${error.message}")
-            Toast.makeText(this, "Error al abrir la sesión: ${error.message}", Toast.LENGTH_LONG).show()
+            this.showCenteredToast("Error al abrir la sesión: ${error.message}", Toast.LENGTH_LONG)
         } finally {
             sourceFileToDelete?.delete()
             endHeaderLoading()
@@ -965,7 +971,7 @@ class MainActivity : Activity() {
                 initializeSessionStorage()
             } else {
                 setStatus("Se necesita permiso de almacenamiento para usar Documentos/BVStoryBoarder")
-                Toast.makeText(this, "Autoriza el almacenamiento para guardar sesiones en Documentos/BVStoryBoarder", Toast.LENGTH_LONG).show()
+                this.showCenteredToast("Autoriza el almacenamiento para guardar sesiones en Documentos/BVStoryBoarder", Toast.LENGTH_LONG)
             }
         }
     }
@@ -1441,7 +1447,7 @@ class MainActivity : Activity() {
                     referenceTransformActions?.visibility = View.VISIBLE
                     referenceImageOpacitySlider?.isEnabled = false
                     referenceImageTransformButton?.isEnabled = false
-                } else Toast.makeText(this@MainActivity, "Primero carga una imagen", Toast.LENGTH_SHORT).show()
+                } else this@MainActivity.showCenteredToast("Primero carga una imagen", Toast.LENGTH_SHORT)
             }
         }
         imports.addView(referenceImageTransformButton, LinearLayout.LayoutParams(dp(34),dp(34)).apply { setMargins(0,0,dp(1),0) })
@@ -1454,7 +1460,7 @@ class MainActivity : Activity() {
         }
         referenceImageVisibilityButton = importButton("ic_visibility_custom", "Mostrar/Ocultar imagen de referencia", 28) {
             if (!drawing.hasReferenceImage()) {
-                Toast.makeText(this, "No hay una imagen de referencia cargada", Toast.LENGTH_SHORT).show()
+                this.showCenteredToast("No hay una imagen de referencia cargada", Toast.LENGTH_SHORT)
             } else {
                 drawing.toggleReferenceImageVisibility()
                 updateReferenceImageControls()
@@ -2542,7 +2548,7 @@ class MainActivity : Activity() {
                 val sweepWidth = (width * 0.52f).coerceAtLeast(1f)
                 val sweep = android.graphics.LinearGradient(
                     0f, 0f, sweepWidth, 0f,
-                    intArrayOf(Color.WHITE, Color.rgb(65, 190, 225), Color.WHITE),
+                    intArrayOf(Color.rgb(65, 190, 225), Color.WHITE, Color.rgb(65, 190, 225)),
                     floatArrayOf(0f, 0.5f, 1f),
                     android.graphics.Shader.TileMode.CLAMP
                 )
@@ -3037,7 +3043,7 @@ class MainActivity : Activity() {
 
     private fun deleteFrame() {
         if (frameDurations.size <= 1) {
-            Toast.makeText(this, "El proyecto debe conservar al menos un plano", Toast.LENGTH_SHORT).show()
+            this.showCenteredToast("El proyecto debe conservar al menos un plano", Toast.LENGTH_SHORT)
             return
         }
         AlertDialog.Builder(this)
@@ -3066,7 +3072,7 @@ class MainActivity : Activity() {
     private fun moveSelectedFrame(direction: Int) {
         val target = currentFrame + direction
         if (target !in frameDurations.indices) {
-            Toast.makeText(this, "La toma ya está en ese extremo", Toast.LENGTH_SHORT).show()
+            this.showCenteredToast("La toma ya está en ese extremo", Toast.LENGTH_SHORT)
             return
         }
         moveFrame(currentFrame, target)
@@ -3262,7 +3268,7 @@ class MainActivity : Activity() {
         saveLocalSnapshot()
         resetHistory()
         setStatus("SRT importado · ${blocks.size} planos creados")
-        Toast.makeText(this, "Sesión creada: $projectName · ${blocks.size} planos", Toast.LENGTH_LONG).show()
+        this.showCenteredToast("Sesión creada: $projectName · ${blocks.size} planos", Toast.LENGTH_LONG)
     }
 
     private data class TaskProgressUi(
@@ -3397,7 +3403,7 @@ class MainActivity : Activity() {
                             try {
                                 importSrtAsNewSession(displayName, parsedBlocks)
                             } catch (e: Exception) {
-                                Toast.makeText(this, "No se pudo importar el SRT: ${e.message}", Toast.LENGTH_LONG).show()
+                                this.showCenteredToast("No se pudo importar el SRT: ${e.message}", Toast.LENGTH_LONG)
                             } finally {
                                 loading.dismiss()
                                 endHeaderLoading()
@@ -3407,7 +3413,7 @@ class MainActivity : Activity() {
                         runOnUiThread {
                             loading.dismiss()
                             endHeaderLoading()
-                            Toast.makeText(this, "No se pudo importar el SRT: ${e.message}", Toast.LENGTH_LONG).show()
+                            this.showCenteredToast("No se pudo importar el SRT: ${e.message}", Toast.LENGTH_LONG)
                         }
                     }
                 }.start()
@@ -3450,10 +3456,10 @@ class MainActivity : Activity() {
                                 referenceImageTransformButton?.isEnabled = false
                                 referenceImageTransformButton?.let { CanvasFullscreenControls.updateToggleIcon(this@MainActivity, it, true) }
                                 scheduleAutosave()
-                                Toast.makeText(this, "Imagen de referencia incorporada al plano", Toast.LENGTH_SHORT).show()
+                                this.showCenteredToast("Imagen de referencia incorporada al plano", Toast.LENGTH_SHORT)
                             } catch (e: Exception) {
                                 bitmap.recycle()
-                                Toast.makeText(this, "No se pudo importar: ${e.message}", Toast.LENGTH_LONG).show()
+                                this.showCenteredToast("No se pudo importar: ${e.message}", Toast.LENGTH_LONG)
                             } finally {
                                 loading.dismiss()
                                 endHeaderLoading()
@@ -3463,7 +3469,7 @@ class MainActivity : Activity() {
                         runOnUiThread {
                             loading.dismiss()
                             endHeaderLoading()
-                            Toast.makeText(this, "No se pudo importar: ${e.message}", Toast.LENGTH_LONG).show()
+                            this.showCenteredToast("No se pudo importar: ${e.message}", Toast.LENGTH_LONG)
                         }
                     }
                 }.start()
@@ -3494,7 +3500,7 @@ class MainActivity : Activity() {
                                     handler.post {
                                         staged.delete()
                                         endHeaderLoading()
-                                        if (!isDestroyed) Toast.makeText(this, "Archivo de sesión guardado", Toast.LENGTH_LONG).show()
+                                        if (!isDestroyed) this.showCenteredToast("Archivo de sesión guardado", Toast.LENGTH_LONG)
                                     }
                                 } catch (exportError: Exception) {
                                     staged.delete()
@@ -3862,7 +3868,7 @@ class MainActivity : Activity() {
                     updateFrameStatus()
                     updateTimeline()
                     scheduleAutosave()
-                    Toast.makeText(this, "Nombre actualizado", Toast.LENGTH_SHORT).show()
+                    this.showCenteredToast("Nombre actualizado", Toast.LENGTH_SHORT)
                 }
             }
             .show()
@@ -3912,7 +3918,7 @@ class MainActivity : Activity() {
                 } else autosaveDirty = true
                 if (showMessage) {
                     setStatus("Sesión guardada")
-                    Toast.makeText(this, "Sesión guardada", Toast.LENGTH_SHORT).show()
+                    this.showCenteredToast("Sesión guardada", Toast.LENGTH_SHORT)
                 }
             } else {
                 setStatus("Error al guardar sesión: ${error.message}")
@@ -4036,7 +4042,7 @@ class MainActivity : Activity() {
             writeProjectArchiveAsync(file) { error ->
                 if (error == null) {
                     setStatus("Sesión guardada: ${sessionsDirectory.absolutePath}")
-                    Toast.makeText(this, "Sesión guardada en Documentos/BVStoryBoarder/Sessions/${file.name}", Toast.LENGTH_LONG).show()
+                    this.showCenteredToast("Sesión guardada en Documentos/BVStoryBoarder/Sessions/${file.name}", Toast.LENGTH_LONG)
                 } else setStatus("No se pudo guardar la copia: ${error.message}")
             }
         } catch (error: Exception) { setStatus("No se pudo guardar la copia: ${error.message}") }
@@ -4108,7 +4114,7 @@ class MainActivity : Activity() {
             startActivityForResult(intent, REQUEST_SESSION)
         } catch (e: Exception) {
             setStatus("No se pudo abrir el selector de archivos: ${e.message}")
-            Toast.makeText(this, "No se pudo abrir el selector de archivos", Toast.LENGTH_SHORT).show()
+            this.showCenteredToast("No se pudo abrir el selector de archivos", Toast.LENGTH_SHORT)
         }
     }
 
@@ -4316,12 +4322,12 @@ class MainActivity : Activity() {
                 progress.update(100, "Exportación completada")
                 runOnUiThread {
                     setStatus("PDF guardado en Documentos/BVStoryBoarder/Exports/${safeProjectFileName()}/PDF")
-                    Toast.makeText(this, "PDF exportado correctamente", Toast.LENGTH_LONG).show()
+                    this.showCenteredToast("PDF exportado correctamente", Toast.LENGTH_LONG)
                 }
             } catch (e: Exception) {
                 runOnUiThread {
                     setStatus("Error al exportar PDF: ${e.message}")
-                    Toast.makeText(this, "Falló la exportación PDF: ${e.message}", Toast.LENGTH_LONG).show()
+                    this.showCenteredToast("Falló la exportación PDF: ${e.message}", Toast.LENGTH_LONG)
                 }
             } finally {
                 try { document?.close() } catch (_: Exception) {}
@@ -4349,12 +4355,12 @@ class MainActivity : Activity() {
                 progress.update(100, "Exportación completada")
                 runOnUiThread {
                     setStatus("PNG guardado en Documentos/BVStoryBoarder/Exports/${safeProjectFileName()}/PNG")
-                    Toast.makeText(this, "Plano ${frameIndex + 1} exportado correctamente", Toast.LENGTH_LONG).show()
+                    this.showCenteredToast("Plano ${frameIndex + 1} exportado correctamente", Toast.LENGTH_LONG)
                 }
             } catch (e: Exception) {
                 runOnUiThread {
                     setStatus("Error al exportar PNG: ${e.message}")
-                    Toast.makeText(this, "Falló la exportación PNG: ${e.message}", Toast.LENGTH_LONG).show()
+                    this.showCenteredToast("Falló la exportación PNG: ${e.message}", Toast.LENGTH_LONG)
                 }
             } finally {
                 runOnUiThread { progress.dialog.dismiss(); endHeaderLoading() }
@@ -4387,12 +4393,12 @@ class MainActivity : Activity() {
                 progress.update(100, "Exportación completada")
                 runOnUiThread {
                     setStatus("$total PNG guardados en Documentos/BVStoryBoarder/Exports/${safeProjectFileName()}/PNG")
-                    Toast.makeText(this, "$total planos exportados correctamente", Toast.LENGTH_LONG).show()
+                    this.showCenteredToast("$total planos exportados correctamente", Toast.LENGTH_LONG)
                 }
             } catch (e: Exception) {
                 runOnUiThread {
                     setStatus("Error al exportar PNG: ${e.message}")
-                    Toast.makeText(this, "Falló la exportación: ${e.message}", Toast.LENGTH_LONG).show()
+                    this.showCenteredToast("Falló la exportación: ${e.message}", Toast.LENGTH_LONG)
                 }
             } finally {
                 runOnUiThread { progress.dialog.dismiss(); endHeaderLoading() }
@@ -4936,7 +4942,7 @@ class TimelineView(context: android.content.Context) : View(context) {
                     if (offsetMs >= 100 && offsetMs <= duration - 100) {
                         onSplitFrame?.invoke(activeIndex, offsetMs)
                     } else {
-                        Toast.makeText(context, "El corte debe dejar al menos 0,1 segundos en cada parte", Toast.LENGTH_SHORT).show()
+                        context.showCenteredToast("El corte debe dejar al menos 0,1 segundos en cada parte", Toast.LENGTH_SHORT)
                     }
                     gestureMode = GestureMode.NONE
                     parent?.requestDisallowInterceptTouchEvent(true)
@@ -8261,7 +8267,8 @@ class DrawingView(context: android.content.Context) : View(context) {
     ): Boolean {
         if (pointerIndex !in 0 until event.pointerCount || !isStylusTool(event.getToolType(pointerIndex))) return false
         val point = viewToDrawingPoint(event.getX(pointerIndex), event.getY(pointerIndex), left, top, boardScale)
-        if (point.x !in 0f..1920f || point.y !in 0f..1080f) return false
+        // Permite iniciar el trazo fuera del área visible del lienzo. El bitmap
+        // recorta naturalmente los píxeles externos y el segmento aparece al entrar.
 
         if (event.actionMasked == MotionEvent.ACTION_DOWN) requestUnbufferedDispatch(event)
         parent?.requestDisallowInterceptTouchEvent(true)
